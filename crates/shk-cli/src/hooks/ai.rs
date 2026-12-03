@@ -3037,10 +3037,10 @@ sandbox_mode = "danger-full-access"
         fs::create_dir_all(plugin.parent().unwrap()).unwrap();
         fs::write(&plugin, "export default { id: \"mine\" }\n").unwrap();
         fs::set_permissions(&plugin, fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(
-            fs::read(&plugin).is_err(),
-            "this test needs a file the process cannot read"
-        );
+        if fs::read(&plugin).is_ok() {
+            // Running as root: the file cannot be made unreadable.
+            return;
+        }
 
         let report = configure_ai_with_summaries(
             dir.path(),
