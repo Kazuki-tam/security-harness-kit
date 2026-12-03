@@ -3634,4 +3634,265 @@ sandbox_mode = "danger-full-access"
         assert!(!codex_off.contains("sandbox_mode"), "{codex_off}");
         assert!(!codex_off.contains("approval_policy"), "{codex_off}");
     }
+
+    #[test]
+    fn ai_config_global_relative_path_matches_each_tool() {
+        assert_eq!(
+            ai_config_global_relative_path(AiTool::ClaudeCode),
+            ".claude/settings.json"
+        );
+        assert_eq!(
+            ai_config_global_relative_path(AiTool::Cursor),
+            ".cursor/hooks.json"
+        );
+        assert_eq!(
+            ai_config_global_relative_path(AiTool::Codex),
+            CONFIG_REL_PATH
+        );
+        assert_eq!(
+            ai_config_global_relative_path(AiTool::Copilot),
+            ".copilot/hooks/shk-security.json"
+        );
+        assert_eq!(
+            ai_config_global_relative_path(AiTool::Antigravity),
+            ".gemini/config/hooks.json"
+        );
+        assert_eq!(
+            ai_config_global_relative_path(AiTool::Grok),
+            ".grok/hooks/shk-security.json"
+        );
+        assert_eq!(
+            ai_config_global_relative_path(AiTool::Windsurf),
+            ".codeium/windsurf/hooks.json"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = resolve_ai_config_path(AiTool::Copilot, dir.path(), true).unwrap();
+        assert!(
+            resolved.ends_with(Path::new(".copilot/hooks/shk-security.json")),
+            "{}",
+            resolved.display()
+        );
+    }
+
+    #[test]
+    fn remove_cursor_and_copilot_scan_hooks_preserve_user_entries_and_support_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let cursor_path = dir.path().join(".cursor/hooks.json");
+        assert_eq!(
+            remove_cursor_scan_hooks(&cursor_path, false).unwrap(),
+            "no Cursor hooks file"
+        );
+        fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cursor_path,
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "hooks": {
+                    "beforeShellExecution": [
+                        { "command": "echo user-cursor-hook" }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        apply_cursor(&cursor_path, false, false, false, false, None).unwrap();
+        let before_cursor = fs::read_to_string(&cursor_path).unwrap();
+
+        let cursor_dry = remove_cursor_scan_hooks(&cursor_path, true).unwrap();
+        assert!(
+            cursor_dry.starts_with("dry-run: would remove"),
+            "{cursor_dry}"
+        );
+        assert_eq!(fs::read_to_string(&cursor_path).unwrap(), before_cursor);
+
+        let cursor_removed = remove_cursor_scan_hooks(&cursor_path, false).unwrap();
+        assert!(
+            cursor_removed.contains("removed 6 managed Cursor hook entry(s)"),
+            "{cursor_removed}"
+        );
+        let cursor_after: Value =
+            serde_json::from_str(&fs::read_to_string(&cursor_path).unwrap()).unwrap();
+        assert_eq!(
+            cursor_after["hooks"]["beforeShellExecution"],
+            json!([{ "command": "echo user-cursor-hook" }])
+        );
+        assert_eq!(cursor_after["hooks"]["beforeReadFile"], json!([]));
+
+        let copilot_path = dir.path().join(".github/hooks/shk-security.json");
+        assert_eq!(
+            remove_copilot_scan_hooks(&copilot_path, false).unwrap(),
+            "no Copilot hooks file"
+        );
+        fs::create_dir_all(copilot_path.parent().unwrap()).unwrap();
+        fs::write(
+            &copilot_path,
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "hooks": {
+                    "preToolUse": [
+                        { "type": "command", "command": "echo user-copilot-hook" }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        apply_copilot(&copilot_path, false, false, false, None).unwrap();
+        let before_copilot = fs::read_to_string(&copilot_path).unwrap();
+
+        let copilot_dry = remove_copilot_scan_hooks(&copilot_path, true).unwrap();
+        assert!(
+            copilot_dry.starts_with("dry-run: would remove"),
+            "{copilot_dry}"
+        );
+        assert_eq!(fs::read_to_string(&copilot_path).unwrap(), before_copilot);
+
+        let copilot_removed = remove_copilot_scan_hooks(&copilot_path, false).unwrap();
+        assert!(
+            copilot_removed.contains("removed 5 managed Copilot hook entry(s)"),
+            "{copilot_removed}"
+        );
+        let copilot_after: Value =
+            serde_json::from_str(&fs::read_to_string(&copilot_path).unwrap()).unwrap();
+        assert_eq!(
+            copilot_after["hooks"]["preToolUse"],
+            json!([{ "type": "command", "command": "echo user-copilot-hook" }])
+        );
+        assert_eq!(copilot_after["hooks"]["UserPromptSubmit"], json!([]));
+    }
+
+    #[test]
+    fn install_ai_and_configure_ai_dry_run_and_remove_cover_all_tools() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let dry_install = install_ai_with_summaries(
+            dir.path(),
+            None,
+            InstallAiOptions {
+                audit: false,
+                log_blocked: false,
+                dry_run: true,
+                global: false,
+                fail_closed: false,
+                apply_deny: false,
+                apply_sandbox: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(dry_install.summaries.len(), AiTool::all().len());
+        assert!(
+            dry_install
+                .summaries
+                .iter()
+                .all(|line| line.contains("dry-run:")),
+            "{:?}",
+            dry_install.summaries
+        );
+        for tool in AiTool::all() {
+            assert!(
+                !dir.path().join(ai_config_relative_path(tool)).exists(),
+                "dry-run must not write {}",
+                ai_config_relative_path(tool)
+            );
+        }
+
+        let all_on = ConfigureAiOptions {
+            scan_hooks_claude_code: true,
+            scan_hooks_cursor: true,
+            scan_hooks_codex: true,
+            scan_hooks_copilot: true,
+            scan_hooks_antigravity: true,
+            scan_hooks_grok: true,
+            scan_hooks_opencode: true,
+            scan_hooks_windsurf: true,
+            ..configure_options()
+        };
+        configure_ai_with_summaries(dir.path(), all_on).unwrap();
+        for tool in AiTool::all() {
+            assert!(
+                dir.path().join(ai_config_relative_path(tool)).is_file(),
+                "expected config for {}",
+                ai_config_relative_path(tool)
+            );
+        }
+
+        let opencode_path = dir.path().join(OPENCODE_PLUGIN_REL_PATH);
+        let opencode_unchanged_dry = apply_opencode(&opencode_path, false, false, true).unwrap();
+        assert!(
+            opencode_unchanged_dry.starts_with("dry-run: unchanged "),
+            "{opencode_unchanged_dry}"
+        );
+
+        let dry_disable = configure_ai_with_summaries(
+            dir.path(),
+            ConfigureAiOptions {
+                dry_run: true,
+                ..configure_options()
+            },
+        )
+        .unwrap();
+        assert!(
+            dry_disable
+                .summaries
+                .iter()
+                .all(|line| line.contains("dry-run:")),
+            "{:?}",
+            dry_disable.summaries
+        );
+        assert!(opencode_path.is_file());
+
+        configure_ai_with_summaries(dir.path(), configure_options()).unwrap();
+        assert!(!opencode_path.exists());
+        let claude_after = fs::read_to_string(dir.path().join(".claude/settings.json")).unwrap();
+        assert!(!claude_after.contains("_shk_managed"), "{claude_after}");
+        let codex_after = fs::read_to_string(dir.path().join(CONFIG_REL_PATH)).unwrap();
+        assert!(!codex_after.contains(CODEX_MANAGED_START), "{codex_after}");
+    }
+
+    #[test]
+    fn configure_safety_handles_missing_files_and_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_path = dir.path().join(".claude/settings.json");
+        let codex_path = dir.path().join(CONFIG_REL_PATH);
+
+        assert_eq!(
+            configure_claude_safety(&claude_path, false, false, false, true).unwrap(),
+            "no Claude settings file"
+        );
+        assert_eq!(
+            configure_codex_sandbox(&codex_path, false, false).unwrap(),
+            "no Codex sandbox settings to remove"
+        );
+
+        let claude_dry = configure_claude_safety(&claude_path, true, true, true, true).unwrap();
+        assert!(
+            claude_dry.starts_with("dry-run: would sync"),
+            "{claude_dry}"
+        );
+        assert!(!claude_path.exists());
+
+        let codex_dry = configure_codex_sandbox(&codex_path, true, true).unwrap();
+        assert!(
+            codex_dry.starts_with("dry-run: would configure"),
+            "{codex_dry}"
+        );
+        assert!(!codex_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_conflict_summary_skips_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".opencode")).unwrap();
+
+        let target = dir.path().join(OPENCODE_PLUGIN_REL_PATH);
+        let summary = opencode_conflict_summary(&target, Some(dir.path()))
+            .unwrap()
+            .expect("symlink escape must be reported as skipped");
+        assert!(summary.contains(OPENCODE_SKIPPED), "{summary}");
+    }
 }
