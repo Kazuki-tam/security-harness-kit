@@ -423,7 +423,7 @@ reason = "Intentional test fixture"
 expires = "2026-12-31"
 ```
 
-`path` is optional and defaults to `**/*`. `expires` must be `YYYY-MM-DD`; an entry whose date cannot be parsed never expires.
+`path` is optional and defaults to `**/*`. `expires` must be `YYYY-MM-DD`; an entry whose date cannot be parsed is treated as expired (fail-safe), stops suppressing, and emits a `policy.allowlist_expired` warning.
 
 For Office document findings, match the internal entry label shown in reports:
 
