@@ -358,12 +358,12 @@ fn mask_non_utf8(
     };
     let (mut text, encode): (String, Encoder) = match utf16 {
         Some((body, little_endian)) => {
-            let pairs = body.chunks_exact(2);
+            let (pairs, remainder) = body.as_chunks::<2>();
             // An odd last byte is no code unit; it is kept as it is.
-            let tail = pairs.remainder().to_vec();
+            let tail = remainder.to_vec();
             let units = pairs
-                .map(|pair| {
-                    let pair = [pair[0], pair[1]];
+                .iter()
+                .map(|&pair| {
                     if little_endian {
                         u16::from_le_bytes(pair)
                     } else {
