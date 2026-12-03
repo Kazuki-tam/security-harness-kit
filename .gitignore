@@ -64,6 +64,7 @@ out/
 
 # shk: appended required patterns
 *.mobileprovision
+*.shk-map
 
 # Internal design notes stay local
 design/

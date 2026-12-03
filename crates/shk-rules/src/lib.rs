@@ -837,15 +837,12 @@ fn ja_address_valid(candidate: &str) -> bool {
         .iter()
         .take_while(|c| c.is_ascii_digit())
         .count();
-    if ascii_run == 4
+    let looks_like_iso_year = ascii_run == 4
         && matches!(
             chars.get(first_digit + ascii_run),
             Some('-' | '‐' | '－' | '−')
-        )
-    {
-        return false;
-    }
-    true
+        );
+    !looks_like_iso_year
 }
 
 /// `char::to_digit` only handles ASCII; the card regex's Unicode `\d` also
