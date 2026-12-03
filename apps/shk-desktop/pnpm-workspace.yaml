@@ -5,7 +5,7 @@ onlyBuiltDependencies:
   - esbuild
 
 # shk-managed npm-hardening
-minimumReleaseAge: 1440
+minimumReleaseAge: 10080
 
 # Advisories accepted for now. Each entry needs a reason and a condition for
 # removing it; `pnpm audit --audit-level high` gates CI.
