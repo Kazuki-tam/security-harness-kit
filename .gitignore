@@ -59,6 +59,10 @@ lcov.info
 dist/
 out/
 
+# Tauri regenerates this on every Linux build; only the committed
+# platform schemas are tracked.
+apps/shk-desktop/src-tauri/gen/schemas/linux-schema.json
+
 # ===== Claude Code =====
 .claude/memory/
 
