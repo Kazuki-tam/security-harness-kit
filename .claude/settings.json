@@ -5,11 +5,11 @@
         "_shk_managed": true,
         "hooks": [
           {
-            "command": "shk scan --hook-mode claude-code --log-blocked --post",
+            "command": "shk scan \"${CLAUDE_PROJECT_DIR:-.}\" --hook-mode claude-code --log-blocked --post",
             "type": "command"
           }
         ],
-        "matcher": "WebFetch|WebSearch|Bash|mcp__.*|Skill|Agent"
+        "matcher": "WebFetch|WebSearch|Bash|Grep|mcp__.*|Skill|Agent"
       }
     ],
     "PreToolUse": [
@@ -17,11 +17,12 @@
         "_shk_managed": true,
         "hooks": [
           {
-            "command": "shk scan --hook-mode claude-code --log-blocked",
+            "command": "shk scan \"${CLAUDE_PROJECT_DIR:-.}\" --hook-mode claude-code --log-blocked",
+            "onFailure": "block",
             "type": "command"
           }
         ],
-        "matcher": "Read|Write|Bash|WebFetch|mcp__.*"
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Grep|Glob|WebFetch|WebSearch|Agent|Task|mcp__.*"
       }
     ],
     "UserPromptSubmit": [
@@ -29,7 +30,8 @@
         "_shk_managed": true,
         "hooks": [
           {
-            "command": "shk scan --hook-mode claude-code --log-blocked --fail-on medium",
+            "command": "shk scan \"${CLAUDE_PROJECT_DIR:-.}\" --hook-mode claude-code --log-blocked --fail-on medium",
+            "onFailure": "block",
             "type": "command"
           }
         ]
@@ -104,7 +106,33 @@
       "Bash(yum:*)",
       "Bash(dnf:*)",
       "Bash(pacman:*)",
-      "Bash(brew:*)"
+      "Bash(brew:*)",
+      "Read(.zsh_history)",
+      "Read(**/.zsh_history)",
+      "Read(.bash_history)",
+      "Read(**/.bash_history)",
+      "Read(.sh_history)",
+      "Read(**/.sh_history)",
+      "Read(.history)",
+      "Read(**/.history)",
+      "Read(.local/share/fish/fish_history)",
+      "Read(**/.local/share/fish/fish_history)",
+      "Read(ConsoleHost_history.txt)",
+      "Read(Visual Studio Code Host_history.txt)",
+      "Read(**/PowerShell/PSReadLine/*_history.txt)",
+      "Write(.zsh_history)",
+      "Write(**/.zsh_history)",
+      "Write(.bash_history)",
+      "Write(**/.bash_history)",
+      "Write(.sh_history)",
+      "Write(**/.sh_history)",
+      "Write(.history)",
+      "Write(**/.history)",
+      "Write(.local/share/fish/fish_history)",
+      "Write(**/.local/share/fish/fish_history)",
+      "Write(ConsoleHost_history.txt)",
+      "Write(Visual Studio Code Host_history.txt)",
+      "Write(**/PowerShell/PSReadLine/*_history.txt)"
     ]
   }
 }
