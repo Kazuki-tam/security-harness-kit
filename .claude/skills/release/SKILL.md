@@ -131,6 +131,22 @@ workflow is re-enabled: `gh workflow enable release.yml`. Background in
     it had silently drifted to `v0.3.14` by the v0.6.3 release.
   - `.cursor/install-shk.sh` — `SHK_VERSION="${SHK_VERSION:-vX.Y.Z}"` for
     Cursor Cloud Agent Builds. Edit in place.
+- PR in the docs repository (`Kazuki-tam/shk-docs`), also only *after* the
+  release ships:
+  - `scripts/cloud-install-shk.sh` — `SHK_VERSION="X.Y.Z"` (bare, no `v`).
+    The Claude Code `SessionStart` hook runs it in cloud sessions and
+    reinstalls whenever `shk --version` differs, so a stale pin silently
+    downgrades `shk` there. Edit in place.
+- Refresh the managed AI hooks with the released binary, in this repository
+  and in `shk-docs`, so they match the new release's matchers and commands.
+  Install the released CLI first (`shk --version` must print the new
+  version), then in each repository re-run `shk hooks install-ai` for every
+  tool that already has shk hooks, with the same flags as the existing install
+  (this repository uses `--log-blocked`; `shk-docs` uses none). Confirm with
+  `shk doctor`: no "differs from the current one" matcher or command warnings
+  may remain. Changing hook files can be refused for an agent (it edits the
+  hooks that watch it); if so, hand the exact commands to the maintainer
+  instead of working around it.
 - A new CLI subcommand may only be enabled in ci.yml's smoke step after the
   release carrying it ships (same reason).
 - Desktop releases: sanity-check `desktop-latest/latest.json` points at the new

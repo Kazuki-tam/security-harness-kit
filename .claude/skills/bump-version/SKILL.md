@@ -64,6 +64,12 @@ sentence that names a specific past release, pin it.
 
 ## Notes
 
+- Pins that download a *released* binary are deliberately not bumped here,
+  because the release does not exist yet: `.github/workflows/ci.yml`,
+  `.github/workflows/shk.yml`, `.cursor/install-shk.sh`, `shk-docs`'s
+  `scripts/cloud-install-shk.sh`, and the managed AI hooks in both
+  repositories. Tell the user they are updated after the release ships, as
+  listed under "Follow-ups" in the `release` skill.
 - Do not edit `Cargo.lock` manually. It is updated automatically when `cargo build` runs.
 - The command fails if the new version is the same as the current version.
 - If a new file starts carrying a version string, add it to `BARE_VERSION_FILES` or
