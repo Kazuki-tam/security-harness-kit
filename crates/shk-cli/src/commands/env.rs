@@ -72,10 +72,17 @@ impl Drop for NativeEnvKeyMaterial {
     }
 }
 
-fn load_env_context(cwd: &Path) -> Result<(PathBuf, ProjectIdentity, EnvStores)> {
+type EnvStoreOpener<'a> = &'a dyn Fn(&ProjectIdentity, &Policy) -> Result<EnvStores>;
+type PseudonymizeStoreOpener<'a> =
+    &'a dyn Fn(&ProjectIdentity, &Policy) -> Result<(Box<dyn SecretStore>, SecretStoreBackend)>;
+
+fn load_env_context_with(
+    cwd: &Path,
+    open_stores: EnvStoreOpener<'_>,
+) -> Result<(PathBuf, ProjectIdentity, EnvStores)> {
     let (project_root, project) = load_env_project(cwd)?;
     let (policy, _) = Policy::load_from_dir(&project_root)?;
-    let stores = open_env_stores(&project, &policy)?;
+    let stores = open_stores(&project, &policy)?;
     Ok((project_root, project, stores))
 }
 
@@ -94,7 +101,15 @@ fn credential_store_label(stores: &EnvStores) -> &'static str {
 }
 
 pub fn dotenvx_import_keys(cwd: &Path, file: &Path) -> Result<()> {
-    let (_project_root, project, stores) = load_env_context(cwd)?;
+    dotenvx_import_keys_with(cwd, file, &open_env_stores)
+}
+
+fn dotenvx_import_keys_with(
+    cwd: &Path,
+    file: &Path,
+    open_stores: EnvStoreOpener<'_>,
+) -> Result<()> {
+    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     let body = Zeroizing::new(
         std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?,
     );
@@ -122,8 +137,12 @@ pub fn dotenvx_import_keys(cwd: &Path, file: &Path) -> Result<()> {
 }
 
 pub fn encrypt(cwd: &Path, args: EnvEncryptArgs) -> Result<()> {
+    encrypt_with(cwd, args, &open_env_stores)
+}
+
+fn encrypt_with(cwd: &Path, args: EnvEncryptArgs, open_stores: EnvStoreOpener<'_>) -> Result<()> {
     ensure_regular_env_encrypt_input(&args.file)?;
-    let (_project_root, project, stores) = load_env_context(cwd)?;
+    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     let private_key_name = env_key_name(args.key.as_ref(), &args.env)?;
     if args.remove_source {
         ensure!(
@@ -164,8 +183,12 @@ pub fn encrypt(cwd: &Path, args: EnvEncryptArgs) -> Result<()> {
 }
 
 pub fn decrypt(cwd: &Path, args: EnvDecryptArgs) -> Result<()> {
+    decrypt_with(cwd, args, &open_env_stores)
+}
+
+fn decrypt_with(cwd: &Path, args: EnvDecryptArgs, open_stores: EnvStoreOpener<'_>) -> Result<()> {
     let output = &args.output;
-    let (_project_root, project, stores) = load_env_context(cwd)?;
+    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     let private_key_name = env_key_name(args.key.as_ref(), &args.env)?;
     let body = std::fs::read_to_string(&args.file)
         .with_context(|| format!("read {}", args.file.display()))?;
@@ -194,7 +217,11 @@ pub fn decrypt(cwd: &Path, args: EnvDecryptArgs) -> Result<()> {
 }
 
 pub fn run(cwd: &Path, args: EnvRunArgs) -> Result<()> {
-    let (_project_root, project, stores) = load_env_context(cwd)?;
+    run_with(cwd, args, &open_env_stores)
+}
+
+fn run_with(cwd: &Path, args: EnvRunArgs, open_stores: EnvStoreOpener<'_>) -> Result<()> {
+    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     let mut key_materials = read_native_env_run_keys(
         stores.native.as_ref(),
         stores.dotenvx.as_ref(),
@@ -216,9 +243,18 @@ pub fn run(cwd: &Path, args: EnvRunArgs) -> Result<()> {
 }
 
 pub fn key_import(cwd: &Path, args: EnvKeyImportArgs) -> Result<()> {
-    let (_project_root, project, stores) = load_env_context(cwd)?;
+    key_import_with(cwd, args, std::io::stdin(), &open_env_stores)
+}
+
+fn key_import_with(
+    cwd: &Path,
+    args: EnvKeyImportArgs,
+    stdin: impl Read,
+    open_stores: EnvStoreOpener<'_>,
+) -> Result<()> {
+    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     let private_key_name = env_key_name(args.key.as_ref(), &args.env)?;
-    let mut private_key = read_private_key_for_import(&private_key_name, args.stdin)?;
+    let mut private_key = read_private_key_for_import(&private_key_name, args.stdin, stdin)?;
     let result = import_native_env_key_with_store(
         stores.native.as_ref(),
         &project,
@@ -239,7 +275,11 @@ pub fn key_import(cwd: &Path, args: EnvKeyImportArgs) -> Result<()> {
 }
 
 pub fn key_list(cwd: &Path) -> Result<()> {
-    let (_project_root, project, stores) = load_env_context(cwd)?;
+    key_list_with(cwd, &open_env_stores)
+}
+
+fn key_list_with(cwd: &Path, open_stores: EnvStoreOpener<'_>) -> Result<()> {
+    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     let index = stores.native.list_keys(&project)?;
     if index.is_empty() {
         println!(
@@ -259,7 +299,15 @@ pub fn key_list(cwd: &Path) -> Result<()> {
 }
 
 pub fn key_delete(cwd: &Path, args: EnvKeyDeleteArgs) -> Result<()> {
-    let (_project_root, project, stores) = load_env_context(cwd)?;
+    key_delete_with(cwd, args, &open_env_stores)
+}
+
+fn key_delete_with(
+    cwd: &Path,
+    args: EnvKeyDeleteArgs,
+    open_stores: EnvStoreOpener<'_>,
+) -> Result<()> {
+    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     with_secret_store_lock(&project, "env-project", || {
         key_delete_with_store(
             stores.native.as_ref(),
@@ -271,6 +319,15 @@ pub fn key_delete(cwd: &Path, args: EnvKeyDeleteArgs) -> Result<()> {
 }
 
 pub fn key_migrate(cwd: &Path, args: EnvKeyMigrateArgs) -> Result<()> {
+    key_migrate_with(cwd, args, &open_env_stores, &open_pseudonymize_store)
+}
+
+fn key_migrate_with(
+    cwd: &Path,
+    args: EnvKeyMigrateArgs,
+    open_env: EnvStoreOpener<'_>,
+    open_pseudonymize: PseudonymizeStoreOpener<'_>,
+) -> Result<()> {
     let (project_root, project) = load_env_project(cwd)?;
     let lock_project = project.clone();
     with_secret_store_lock(&lock_project, "env-project", move || {
@@ -280,7 +337,7 @@ pub fn key_migrate(cwd: &Path, args: EnvKeyMigrateArgs) -> Result<()> {
         with_secret_store_lock(
             &operation_project,
             crate::commands::pseudonymize::OPERATION_LOCK,
-            move || key_migrate_locked(project_root, project, args),
+            move || key_migrate_locked(project_root, project, args, open_env, open_pseudonymize),
         )
     })
 }
@@ -289,6 +346,8 @@ fn key_migrate_locked(
     project_root: PathBuf,
     project: ProjectIdentity,
     args: EnvKeyMigrateArgs,
+    open_env: EnvStoreOpener<'_>,
+    open_pseudonymize: PseudonymizeStoreOpener<'_>,
 ) -> Result<()> {
     let (policy, policy_path) = Policy::load_from_dir(&project_root)?;
     let to_backend = args.to;
@@ -308,14 +367,14 @@ fn key_migrate_locked(
     target_policy.env.secret_store = to_backend.as_config_value().to_string();
     target_policy.validate_env_config(&project_root)?;
 
-    let source_stores = open_env_stores(&project, &policy)?;
-    let target_stores = open_env_stores(&project, &target_policy)?;
+    let source_stores = open_env(&project, &policy)?;
+    let target_stores = open_env(&project, &target_policy)?;
     // The pseudonymize key follows `env.secret_store` too. Left behind, the
     // next pseudonymize run would find no key in the new backend and create
     // another one: tokens would stop matching earlier output and existing
     // restore maps could no longer be decrypted.
-    let (source_pseudonymize, _) = open_pseudonymize_store(&project, &policy)?;
-    let (target_pseudonymize, _) = open_pseudonymize_store(&project, &target_policy)?;
+    let (source_pseudonymize, _) = open_pseudonymize(&project, &policy)?;
+    let (target_pseudonymize, _) = open_pseudonymize(&project, &target_policy)?;
     // Planned before anything is written, so a conflict stops the migration
     // with both backends untouched.
     let pseudonymize = plan_pseudonymize_migration(
@@ -802,11 +861,19 @@ fn public_to_private_key_name(public_key: &str) -> Option<String> {
 }
 
 pub fn key_export(cwd: &Path, args: EnvKeyExportArgs) -> Result<()> {
+    key_export_with(cwd, args, &open_env_stores)
+}
+
+fn key_export_with(
+    cwd: &Path,
+    args: EnvKeyExportArgs,
+    open_stores: EnvStoreOpener<'_>,
+) -> Result<()> {
     ensure!(
         args.instructions,
         "--instructions is required; raw key export is intentionally not supported"
     );
-    let (_project_root, project, stores) = load_env_context(cwd)?;
+    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     let private_key_name = env_key_name(args.key.as_ref(), &args.env)?;
     let status = stored_key_status(
         stores.native.as_ref(),
@@ -924,7 +991,11 @@ fn ensure_native_copy_matches_import(
 }
 
 pub fn dotenvx_list(cwd: &Path) -> Result<()> {
-    let (_project_root, project, stores) = load_env_context(cwd)?;
+    dotenvx_list_with(cwd, &open_env_stores)
+}
+
+fn dotenvx_list_with(cwd: &Path, open_stores: EnvStoreOpener<'_>) -> Result<()> {
+    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     let index = stores.dotenvx.list_keys(&project)?;
     if index.is_empty() {
         println!(
@@ -941,7 +1012,15 @@ pub fn dotenvx_list(cwd: &Path) -> Result<()> {
 }
 
 pub fn dotenvx_delete(cwd: &Path, args: DotenvxDeleteArgs) -> Result<()> {
-    let (_project_root, project, stores) = load_env_context(cwd)?;
+    dotenvx_delete_with(cwd, args, &open_env_stores)
+}
+
+fn dotenvx_delete_with(
+    cwd: &Path,
+    args: DotenvxDeleteArgs,
+    open_stores: EnvStoreOpener<'_>,
+) -> Result<()> {
+    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     with_secret_store_lock(&project, "env-project", || {
         dotenvx_delete_with_store(stores.dotenvx.as_ref(), &project, args)
     })
@@ -972,7 +1051,15 @@ fn dotenvx_delete_with_store(
 }
 
 pub fn dotenvx_run(cwd: &Path, args: DotenvxRunArgs) -> Result<()> {
-    let (_project_root, project, stores) = load_env_context(cwd)?;
+    dotenvx_run_with(cwd, args, &open_env_stores)
+}
+
+fn dotenvx_run_with(
+    cwd: &Path,
+    args: DotenvxRunArgs,
+    open_stores: EnvStoreOpener<'_>,
+) -> Result<()> {
+    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     let mut cmd = build_dotenvx_run_command(stores.dotenvx.as_ref(), &project, cwd, &args)?;
     let status = cmd.status().with_context(|| {
         format!(
@@ -1191,10 +1278,14 @@ fn is_same_existing_file(input: &Path, output: &Path) -> Result<bool> {
     }
 }
 
-fn read_private_key_for_import(private_key_name: &str, from_stdin: bool) -> Result<String> {
+fn read_private_key_for_import(
+    private_key_name: &str,
+    from_stdin: bool,
+    mut stdin: impl Read,
+) -> Result<String> {
     let mut input = String::new();
     if from_stdin {
-        std::io::stdin()
+        stdin
             .read_to_string(&mut input)
             .context("read private key from stdin")?;
     } else {
@@ -4315,5 +4406,1264 @@ mod tests {
         let path = dir.path().join(".env.keys");
         std::fs::write(&path, "DOTENV_PRIVATE_KEY=placeholder\n").unwrap();
         let _: Zeroizing<String> = read_migration_candidate(&path).unwrap();
+    }
+
+    struct SharedSecretStore(std::sync::Arc<dyn SecretStore>);
+
+    impl SecretStore for SharedSecretStore {
+        fn put(&self, project: &ProjectIdentity, key: &str, value: &str) -> Result<()> {
+            self.0.put(project, key, value)
+        }
+
+        fn get(&self, project: &ProjectIdentity, key: &str) -> Result<Option<String>> {
+            self.0.get(project, key)
+        }
+
+        fn delete(&self, project: &ProjectIdentity, key: &str) -> Result<()> {
+            self.0.delete(project, key)
+        }
+
+        fn list_keys(&self, project: &ProjectIdentity) -> Result<BTreeSet<String>> {
+            self.0.list_keys(project)
+        }
+
+        fn delete_if_value(
+            &self,
+            project: &ProjectIdentity,
+            key: &str,
+            expected: &str,
+        ) -> Result<bool> {
+            self.0.delete_if_value(project, key, expected)
+        }
+    }
+
+    fn shared_env_opener(
+        native: std::sync::Arc<dyn SecretStore>,
+        dotenvx: std::sync::Arc<dyn SecretStore>,
+        backend: SecretStoreBackend,
+    ) -> impl Fn(&ProjectIdentity, &Policy) -> Result<EnvStores> {
+        move |_, _| {
+            Ok(EnvStores {
+                native: Box::new(SharedSecretStore(std::sync::Arc::clone(&native))),
+                dotenvx: Box::new(SharedSecretStore(std::sync::Arc::clone(&dotenvx))),
+                backend,
+            })
+        }
+    }
+
+    fn write_migration_policy(dir: &Path, secret_store: &str) -> PathBuf {
+        let path = dir.join("shk.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[env]\nsecret_store = \"{secret_store}\"\nproject_id = \"acme/app\"\n\n[env.onepassword]\nvault = \"shk-project-keys\"\n"
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn shell_command(script: &str) -> Vec<String> {
+        vec!["sh".to_string(), "-c".to_string(), script.to_string()]
+    }
+
+    #[cfg(windows)]
+    fn shell_command(script: &str) -> Vec<String> {
+        vec!["cmd".to_string(), "/C".to_string(), script.to_string()]
+    }
+
+    #[cfg(unix)]
+    fn write_fake_dotenvx_bin(dir: &Path, name: &str, exit_code: i32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(windows)]
+    fn write_fake_dotenvx_bin(dir: &Path, name: &str, exit_code: i32) -> PathBuf {
+        let path = dir.join(format!("{name}.cmd"));
+        std::fs::write(&path, format!("@echo off\r\nexit /b {exit_code}\r\n")).unwrap();
+        path
+    }
+
+    struct FailingGetSecretStore {
+        unavailable: bool,
+    }
+
+    impl SecretStore for FailingGetSecretStore {
+        fn put(&self, _project: &ProjectIdentity, _key: &str, _value: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn get(&self, _project: &ProjectIdentity, _key: &str) -> Result<Option<String>> {
+            if self.unavailable {
+                Err(anyhow::Error::new(keyring::Error::NoStorageAccess(
+                    Box::new(std::io::Error::other("locked")),
+                )))
+            } else {
+                bail!("simulated credential store read failure")
+            }
+        }
+
+        fn delete(&self, _project: &ProjectIdentity, _key: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn list_keys(&self, _project: &ProjectIdentity) -> Result<BTreeSet<String>> {
+            Ok(BTreeSet::new())
+        }
+    }
+
+    struct IndexedMissingKeyStore {
+        keys: BTreeSet<String>,
+    }
+
+    impl SecretStore for IndexedMissingKeyStore {
+        fn put(&self, _project: &ProjectIdentity, _key: &str, _value: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn get(&self, _project: &ProjectIdentity, _key: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn delete(&self, _project: &ProjectIdentity, _key: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn list_keys(&self, _project: &ProjectIdentity) -> Result<BTreeSet<String>> {
+            Ok(self.keys.clone())
+        }
+    }
+
+    struct ScriptedRecheckStore {
+        inner: MockSecretStore,
+        on_get: Mutex<Vec<Result<Option<String>>>>,
+        delete_if_value_result: Option<bool>,
+    }
+
+    impl SecretStore for ScriptedRecheckStore {
+        fn put(&self, project: &ProjectIdentity, key: &str, value: &str) -> Result<()> {
+            self.inner.put(project, key, value)
+        }
+
+        fn get(&self, project: &ProjectIdentity, key: &str) -> Result<Option<String>> {
+            let mut queue = self.on_get.lock().unwrap();
+            if !queue.is_empty() {
+                return queue.remove(0);
+            }
+            self.inner.get(project, key)
+        }
+
+        fn delete(&self, project: &ProjectIdentity, key: &str) -> Result<()> {
+            self.inner.delete(project, key)
+        }
+
+        fn list_keys(&self, project: &ProjectIdentity) -> Result<BTreeSet<String>> {
+            self.inner.list_keys(project)
+        }
+
+        fn delete_if_value(
+            &self,
+            project: &ProjectIdentity,
+            key: &str,
+            expected: &str,
+        ) -> Result<bool> {
+            if let Some(result) = self.delete_if_value_result {
+                return Ok(result);
+            }
+            self.inner.delete_if_value(project, key, expected)
+        }
+    }
+
+    struct OnPutActionStore {
+        inner: MockSecretStore,
+        action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl SecretStore for OnPutActionStore {
+        fn put(&self, project: &ProjectIdentity, key: &str, value: &str) -> Result<()> {
+            self.inner.put(project, key, value)?;
+            if let Some(action) = self.action.lock().unwrap().take() {
+                action();
+            }
+            Ok(())
+        }
+
+        fn get(&self, project: &ProjectIdentity, key: &str) -> Result<Option<String>> {
+            self.inner.get(project, key)
+        }
+
+        fn delete(&self, project: &ProjectIdentity, key: &str) -> Result<()> {
+            self.inner.delete(project, key)
+        }
+
+        fn list_keys(&self, project: &ProjectIdentity) -> Result<BTreeSet<String>> {
+            self.inner.list_keys(project)
+        }
+
+        fn delete_if_value(
+            &self,
+            project: &ProjectIdentity,
+            key: &str,
+            expected: &str,
+        ) -> Result<bool> {
+            self.inner.delete_if_value(project, key, expected)
+        }
+    }
+
+    #[test]
+    fn dotenvx_import_list_delete_and_run_commands_work_with_injected_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let project = test_project(&canonical);
+        let native = std::sync::Arc::new(MockSecretStore::keyring());
+        let dotenvx = std::sync::Arc::new(MockSecretStore::keyring());
+        let open = shared_env_opener(
+            std::sync::Arc::clone(&native) as _,
+            std::sync::Arc::clone(&dotenvx) as _,
+            SecretStoreBackend::OnePassword,
+        );
+
+        dotenvx_list_with(dir.path(), &open).unwrap();
+        dotenvx_delete_with(
+            dir.path(),
+            DotenvxDeleteArgs {
+                all: false,
+                key: Some("DOTENV_PRIVATE_KEY".to_string()),
+                env: None,
+            },
+            &open,
+        )
+        .unwrap();
+
+        let empty_keys = dir.path().join("empty.keys");
+        std::fs::write(&empty_keys, "# no keys here\nAPP_MODE=demo\n").unwrap();
+        let empty_err = dotenvx_import_keys_with(dir.path(), &empty_keys, &open).unwrap_err();
+        assert!(
+            empty_err.to_string().contains("no DOTENV_PRIVATE_KEY*"),
+            "{empty_err}"
+        );
+
+        let keypair = Keypair::generate();
+        let keys_file = dir.path().join(".env.keys");
+        std::fs::write(
+            &keys_file,
+            format!("DOTENV_PRIVATE_KEY=\"{}\"\n", keypair.private_key()),
+        )
+        .unwrap();
+        dotenvx_import_keys_with(dir.path(), &keys_file, &open).unwrap();
+        assert_eq!(
+            dotenvx.list_keys(&project).unwrap(),
+            BTreeSet::from(["DOTENV_PRIVATE_KEY".to_string()])
+        );
+        dotenvx_list_with(dir.path(), &open).unwrap();
+
+        let ok_bin = write_fake_dotenvx_bin(dir.path(), "fake-dotenvx-ok", 0);
+        dotenvx_run_with(
+            dir.path(),
+            DotenvxRunArgs {
+                dotenvx_bin: ok_bin.to_string_lossy().into_owned(),
+                files: vec![],
+                keys: vec![],
+                envs: vec![],
+                command: vec!["echo".to_string(), "ok".to_string()],
+            },
+            &open,
+        )
+        .unwrap();
+
+        let fail_bin = write_fake_dotenvx_bin(dir.path(), "fake-dotenvx-fail", 5);
+        let exit_err = dotenvx_run_with(
+            dir.path(),
+            DotenvxRunArgs {
+                dotenvx_bin: fail_bin.to_string_lossy().into_owned(),
+                files: vec![],
+                keys: vec![],
+                envs: vec![],
+                command: vec!["echo".to_string(), "fail".to_string()],
+            },
+            &open,
+        )
+        .unwrap_err();
+        assert_eq!(crate::exit::code_for(&exit_err), 5);
+
+        let missing_bin_err = dotenvx_run_with(
+            dir.path(),
+            DotenvxRunArgs {
+                dotenvx_bin: dir
+                    .path()
+                    .join("nonexistent-dotenvx-bin")
+                    .to_string_lossy()
+                    .into_owned(),
+                files: vec![],
+                keys: vec![],
+                envs: vec![],
+                command: vec!["echo".to_string()],
+            },
+            &open,
+        )
+        .unwrap_err();
+        assert!(
+            missing_bin_err.to_string().contains("--dotenvx-bin"),
+            "{missing_bin_err}"
+        );
+
+        dotenvx_delete_with(
+            dir.path(),
+            DotenvxDeleteArgs {
+                all: true,
+                key: None,
+                env: None,
+            },
+            &open,
+        )
+        .unwrap();
+        assert!(dotenvx.list_keys(&project).unwrap().is_empty());
+    }
+
+    #[test]
+    fn encrypt_decrypt_run_and_key_commands_work_with_injected_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let project = test_project(&canonical);
+        let native = std::sync::Arc::new(MockSecretStore::keyring());
+        let dotenvx = std::sync::Arc::new(MockSecretStore::keyring());
+        let open = shared_env_opener(
+            std::sync::Arc::clone(&native) as _,
+            std::sync::Arc::clone(&dotenvx) as _,
+            SecretStoreBackend::Keyring,
+        );
+
+        key_list_with(dir.path(), &open).unwrap();
+        key_delete_with(
+            dir.path(),
+            EnvKeyDeleteArgs {
+                all: false,
+                key: Some("DOTENV_PRIVATE_KEY".to_string()),
+                env: None,
+            },
+            &open,
+        )
+        .unwrap();
+
+        let export_err = key_export_with(
+            dir.path(),
+            EnvKeyExportArgs {
+                env: "default".to_string(),
+                key: None,
+                instructions: false,
+            },
+            &open,
+        )
+        .unwrap_err();
+        assert!(
+            export_err.to_string().contains("--instructions"),
+            "{export_err}"
+        );
+
+        key_export_with(
+            dir.path(),
+            EnvKeyExportArgs {
+                env: "default".to_string(),
+                key: None,
+                instructions: true,
+            },
+            &open,
+        )
+        .unwrap();
+
+        let source = dir.path().join(".env.plain");
+        let encrypted_path = dir.path().join(".env.encrypted");
+        let decrypted_path = dir.path().join(".env.decrypted");
+        std::fs::write(&source, "APP_MODE=demo-value\n").unwrap();
+
+        let missing_decrypt_err = decrypt_with(
+            dir.path(),
+            EnvDecryptArgs {
+                file: source.clone(),
+                output: decrypted_path.clone(),
+                env: "default".to_string(),
+                key: None,
+                force: false,
+            },
+            &open,
+        )
+        .unwrap_err();
+        assert!(
+            missing_decrypt_err
+                .to_string()
+                .contains("no stored DOTENV_PRIVATE_KEY"),
+            "{missing_decrypt_err}"
+        );
+
+        let remove_in_place_err = encrypt_with(
+            dir.path(),
+            EnvEncryptArgs {
+                file: source.clone(),
+                output: None,
+                in_place: true,
+                env: "default".to_string(),
+                key: None,
+                force: false,
+                remove_source: true,
+            },
+            &open,
+        )
+        .unwrap_err();
+        assert!(
+            remove_in_place_err
+                .to_string()
+                .contains("--remove-source cannot be combined with --in-place"),
+            "{remove_in_place_err}"
+        );
+
+        let same_file_err = encrypt_with(
+            dir.path(),
+            EnvEncryptArgs {
+                file: source.clone(),
+                output: Some(source.clone()),
+                in_place: false,
+                env: "default".to_string(),
+                key: None,
+                force: true,
+                remove_source: true,
+            },
+            &open,
+        )
+        .unwrap_err();
+        assert!(
+            same_file_err.to_string().contains("different files"),
+            "{same_file_err}"
+        );
+
+        encrypt_with(
+            dir.path(),
+            EnvEncryptArgs {
+                file: source.clone(),
+                output: Some(encrypted_path.clone()),
+                in_place: false,
+                env: "default".to_string(),
+                key: None,
+                force: false,
+                remove_source: true,
+            },
+            &open,
+        )
+        .unwrap();
+        assert!(!source.exists());
+        assert!(encrypted_path.exists());
+
+        key_list_with(dir.path(), &open).unwrap();
+        key_export_with(
+            dir.path(),
+            EnvKeyExportArgs {
+                env: "default".to_string(),
+                key: Some("DOTENV_PRIVATE_KEY".to_string()),
+                instructions: true,
+            },
+            &open,
+        )
+        .unwrap();
+
+        decrypt_with(
+            dir.path(),
+            EnvDecryptArgs {
+                file: encrypted_path.clone(),
+                output: decrypted_path.clone(),
+                env: "default".to_string(),
+                key: None,
+                force: false,
+            },
+            &open,
+        )
+        .unwrap();
+        let decrypted = std::fs::read_to_string(&decrypted_path).unwrap();
+        assert!(decrypted.contains("APP_MODE='demo-value'"), "{decrypted}");
+
+        #[cfg(unix)]
+        let verify_script = "test \"$APP_MODE\" = \"demo-value\"";
+        #[cfg(windows)]
+        let verify_script = "if not \"%APP_MODE%\"==\"demo-value\" exit /b 1";
+        run_with(
+            dir.path(),
+            EnvRunArgs {
+                files: vec![encrypted_path.clone()],
+                keys: vec![],
+                envs: vec![],
+                command: shell_command(verify_script),
+            },
+            &open,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let fail_script = "exit 7";
+        #[cfg(windows)]
+        let fail_script = "exit /b 7";
+        let run_err = run_with(
+            dir.path(),
+            EnvRunArgs {
+                files: vec![encrypted_path.clone()],
+                keys: vec![],
+                envs: vec![],
+                command: shell_command(fail_script),
+            },
+            &open,
+        )
+        .unwrap_err();
+        assert_eq!(crate::exit::code_for(&run_err), 7);
+
+        let imported_keypair = Keypair::generate();
+        let empty_stdin_err = key_import_with(
+            dir.path(),
+            EnvKeyImportArgs {
+                env: "staging".to_string(),
+                key: None,
+                stdin: true,
+                force: false,
+            },
+            std::io::Cursor::new("   \n"),
+            &open,
+        )
+        .unwrap_err();
+        assert!(
+            empty_stdin_err.to_string().contains("is empty"),
+            "{empty_stdin_err}"
+        );
+
+        key_import_with(
+            dir.path(),
+            EnvKeyImportArgs {
+                env: "staging".to_string(),
+                key: None,
+                stdin: true,
+                force: false,
+            },
+            std::io::Cursor::new(format!("{}\n", imported_keypair.private_key())),
+            &open,
+        )
+        .unwrap();
+        assert!(
+            native
+                .list_keys(&project)
+                .unwrap()
+                .contains("DOTENV_PRIVATE_KEY_STAGING")
+        );
+
+        key_delete_with(
+            dir.path(),
+            EnvKeyDeleteArgs {
+                all: true,
+                key: None,
+                env: None,
+            },
+            &open,
+        )
+        .unwrap();
+        assert!(native.list_keys(&project).unwrap().is_empty());
+    }
+
+    #[test]
+    fn key_migrate_with_handles_success_idempotency_errors_and_rollbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let policy_path = write_migration_policy(dir.path(), "keyring");
+        let project = ProjectIdentity {
+            root: canonical,
+            project_id: Some("acme/app".to_string()),
+        };
+
+        let src_native = std::sync::Arc::new(MockSecretStore::keyring());
+        let src_dotenvx = std::sync::Arc::new(MockSecretStore::keyring());
+        let src_pseudo = std::sync::Arc::new(MockSecretStore::keyring());
+        let dst_native = std::sync::Arc::new(MockSecretStore::keyring());
+        let dst_dotenvx = std::sync::Arc::new(MockSecretStore::keyring());
+        let dst_pseudo = std::sync::Arc::new(MockSecretStore::keyring());
+
+        let make_openers = |sn: std::sync::Arc<dyn SecretStore>,
+                            sd: std::sync::Arc<dyn SecretStore>,
+                            sp: std::sync::Arc<dyn SecretStore>,
+                            dn: std::sync::Arc<dyn SecretStore>,
+                            dd: std::sync::Arc<dyn SecretStore>,
+                            dp: std::sync::Arc<dyn SecretStore>| {
+            let env_opener = move |_project: &ProjectIdentity, policy: &Policy| {
+                let backend: SecretStoreBackend = policy
+                    .env
+                    .secret_store
+                    .parse()
+                    .map_err(anyhow::Error::msg)?;
+                let (native, dotenvx) = match backend {
+                    SecretStoreBackend::Keyring => {
+                        (std::sync::Arc::clone(&sn), std::sync::Arc::clone(&sd))
+                    }
+                    SecretStoreBackend::OnePassword => {
+                        (std::sync::Arc::clone(&dn), std::sync::Arc::clone(&dd))
+                    }
+                };
+                Ok(EnvStores {
+                    native: Box::new(SharedSecretStore(native)),
+                    dotenvx: Box::new(SharedSecretStore(dotenvx)),
+                    backend,
+                })
+            };
+            let pseudo_opener = move |_project: &ProjectIdentity, policy: &Policy| {
+                let backend: SecretStoreBackend = policy
+                    .env
+                    .secret_store
+                    .parse()
+                    .map_err(anyhow::Error::msg)?;
+                let store = match backend {
+                    SecretStoreBackend::Keyring => std::sync::Arc::clone(&sp),
+                    SecretStoreBackend::OnePassword => std::sync::Arc::clone(&dp),
+                };
+                Ok((
+                    Box::new(SharedSecretStore(store)) as Box<dyn SecretStore>,
+                    backend,
+                ))
+            };
+            (env_opener, pseudo_opener)
+        };
+
+        let (open_env, open_pseudo) = make_openers(
+            std::sync::Arc::clone(&src_native) as _,
+            std::sync::Arc::clone(&src_dotenvx) as _,
+            std::sync::Arc::clone(&src_pseudo) as _,
+            std::sync::Arc::clone(&dst_native) as _,
+            std::sync::Arc::clone(&dst_dotenvx) as _,
+            std::sync::Arc::clone(&dst_pseudo) as _,
+        );
+
+        let same_err = key_migrate_with(
+            dir.path(),
+            EnvKeyMigrateArgs {
+                to: SecretStoreBackend::Keyring,
+            },
+            &open_env,
+            &open_pseudo,
+        )
+        .unwrap_err();
+        assert!(same_err.to_string().contains("is already"), "{same_err}");
+
+        let empty_err = key_migrate_with(
+            dir.path(),
+            EnvKeyMigrateArgs {
+                to: SecretStoreBackend::OnePassword,
+            },
+            &open_env,
+            &open_pseudo,
+        )
+        .unwrap_err();
+        assert!(
+            empty_err.to_string().contains("no keys found"),
+            "{empty_err}"
+        );
+
+        let keypair = Keypair::generate();
+        let material = NativeEnvKeyMaterial {
+            public_key: keypair.public_key(),
+            private_key: keypair.private_key(),
+        };
+        store_native_env_key(
+            src_native.as_ref(),
+            &project,
+            "DOTENV_PRIVATE_KEY",
+            &material,
+        )
+        .unwrap();
+        src_pseudo
+            .put(
+                &project,
+                crate::commands::pseudonymize::STORE_ITEM,
+                "pseudo-material",
+            )
+            .unwrap();
+
+        let failing_pseudo = std::sync::Arc::new(FailingPutSecretStore);
+        let (open_env_fail_p, open_pseudo_fail_p) = make_openers(
+            std::sync::Arc::clone(&src_native) as _,
+            std::sync::Arc::clone(&src_dotenvx) as _,
+            std::sync::Arc::clone(&src_pseudo) as _,
+            std::sync::Arc::clone(&dst_native) as _,
+            std::sync::Arc::clone(&dst_dotenvx) as _,
+            std::sync::Arc::clone(&failing_pseudo) as _,
+        );
+        let pseudo_err = key_migrate_with(
+            dir.path(),
+            EnvKeyMigrateArgs {
+                to: SecretStoreBackend::OnePassword,
+            },
+            &open_env_fail_p,
+            &open_pseudo_fail_p,
+        )
+        .unwrap_err();
+        assert!(
+            pseudo_err.to_string().contains("rolled back"),
+            "{pseudo_err:#}"
+        );
+        assert!(dst_native.list_keys(&project).unwrap().is_empty());
+
+        let corrupt_policy_path = policy_path.clone();
+        let corrupting_dst_pseudo = std::sync::Arc::new(OnPutActionStore {
+            inner: MockSecretStore::keyring(),
+            action: Mutex::new(Some(Box::new(move || {
+                std::fs::write(&corrupt_policy_path, "env = \"not-a-table\"\n").unwrap();
+            }))),
+        });
+        let (open_env_corrupt, open_pseudo_corrupt) = make_openers(
+            std::sync::Arc::clone(&src_native) as _,
+            std::sync::Arc::clone(&src_dotenvx) as _,
+            std::sync::Arc::clone(&src_pseudo) as _,
+            std::sync::Arc::clone(&dst_native) as _,
+            std::sync::Arc::clone(&dst_dotenvx) as _,
+            std::sync::Arc::clone(&corrupting_dst_pseudo) as _,
+        );
+        let policy_update_err = key_migrate_with(
+            dir.path(),
+            EnvKeyMigrateArgs {
+                to: SecretStoreBackend::OnePassword,
+            },
+            &open_env_corrupt,
+            &open_pseudo_corrupt,
+        )
+        .unwrap_err();
+        assert!(
+            policy_update_err.to_string().contains("rolled back"),
+            "{policy_update_err:#}"
+        );
+        assert!(dst_native.list_keys(&project).unwrap().is_empty());
+        assert!(
+            corrupting_dst_pseudo
+                .inner
+                .get(&project, crate::commands::pseudonymize::STORE_ITEM)
+                .unwrap()
+                .is_none()
+        );
+
+        write_migration_policy(dir.path(), "keyring");
+        key_migrate_with(
+            dir.path(),
+            EnvKeyMigrateArgs {
+                to: SecretStoreBackend::OnePassword,
+            },
+            &open_env,
+            &open_pseudo,
+        )
+        .unwrap();
+        assert_eq!(
+            Policy::load_from_dir(dir.path())
+                .unwrap()
+                .0
+                .env
+                .secret_store,
+            "1password"
+        );
+        assert_eq!(
+            dst_pseudo
+                .get(&project, crate::commands::pseudonymize::STORE_ITEM)
+                .unwrap()
+                .as_deref(),
+            Some("pseudo-material")
+        );
+
+        write_migration_policy(dir.path(), "keyring");
+        key_migrate_with(
+            dir.path(),
+            EnvKeyMigrateArgs {
+                to: SecretStoreBackend::OnePassword,
+            },
+            &open_env,
+            &open_pseudo,
+        )
+        .unwrap();
+        assert_eq!(
+            Policy::load_from_dir(dir.path())
+                .unwrap()
+                .0
+                .env
+                .secret_store,
+            "1password"
+        );
+    }
+
+    #[test]
+    fn migration_edge_cases_cover_recheck_rollback_and_policy_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = test_project(dir.path());
+        let migration = MigrationCopy {
+            native: vec![MigrationEntry {
+                key: "DOTENV_PRIVATE_KEY".to_string(),
+                source_value: Zeroizing::new("val".to_string()),
+                needs_write: true,
+            }],
+            dotenvx: vec![],
+            native_applied: vec![0],
+            dotenvx_applied: vec![],
+        };
+        let debug_str = format!("{migration:?}");
+        assert!(debug_str.contains("MigrationCopy") && debug_str.contains("found: 1"));
+        ensure_migration_has_keys(
+            &migration,
+            SecretStoreBackend::Keyring,
+            SecretStoreBackend::OnePassword,
+        )
+        .unwrap();
+
+        let from_missing = IndexedMissingKeyStore {
+            keys: BTreeSet::from(["DOTENV_PRIVATE_KEY".to_string()]),
+        };
+        let to_empty = MockSecretStore::keyring();
+        let planned = plan_store_migration(
+            "native env",
+            &from_missing,
+            &to_empty,
+            &project,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(planned.is_empty());
+
+        let from_present = MockSecretStore::keyring();
+        from_present
+            .put(&project, "DOTENV_PRIVATE_KEY", "val")
+            .unwrap();
+        let to_fail_get = FailingGetSecretStore { unavailable: false };
+        let plan_err = plan_store_migration(
+            "native env",
+            &from_present,
+            &to_fail_get,
+            &project,
+            &BTreeSet::new(),
+        )
+        .err()
+        .expect("plan should fail");
+        assert!(
+            plan_err
+                .to_string()
+                .contains("check destination native env key DOTENV_PRIVATE_KEY"),
+            "{plan_err:#}"
+        );
+
+        let entry = vec![MigrationEntry {
+            key: "DOTENV_PRIVATE_KEY".to_string(),
+            source_value: Zeroizing::new("val".to_string()),
+            needs_write: true,
+        }];
+        let matching_recheck = ScriptedRecheckStore {
+            inner: MockSecretStore::keyring(),
+            on_get: Mutex::new(vec![Ok(Some("val".to_string()))]),
+            delete_if_value_result: None,
+        };
+        let applied =
+            apply_store_migration("native env", &matching_recheck, &project, &entry).unwrap();
+        assert!(applied.is_empty());
+
+        let changed_recheck = ScriptedRecheckStore {
+            inner: MockSecretStore::keyring(),
+            on_get: Mutex::new(vec![Ok(Some("different".to_string()))]),
+            delete_if_value_result: None,
+        };
+        let changed_err =
+            apply_store_migration("native env", &changed_recheck, &project, &entry).unwrap_err();
+        assert!(
+            changed_err.to_string().contains("rolled back"),
+            "{changed_err:#}"
+        );
+
+        let err_recheck = ScriptedRecheckStore {
+            inner: MockSecretStore::keyring(),
+            on_get: Mutex::new(vec![Err(anyhow!("recheck io error"))]),
+            delete_if_value_result: None,
+        };
+        let recheck_err =
+            apply_store_migration("native env", &err_recheck, &project, &entry).unwrap_err();
+        assert!(
+            recheck_err.to_string().contains("rolled back"),
+            "{recheck_err:#}"
+        );
+
+        let changed_during_rollback = ScriptedRecheckStore {
+            inner: MockSecretStore::keyring(),
+            on_get: Mutex::new(vec![]),
+            delete_if_value_result: Some(false),
+        };
+        let rb_err =
+            rollback_store_migration(&changed_during_rollback, &project, &entry, &[0]).unwrap_err();
+        assert!(
+            rb_err.to_string().contains("because the value changed"),
+            "{rb_err:#}"
+        );
+
+        let combined: Result<()> =
+            migration_error_with_rollback(anyhow!("copy failed"), Err(anyhow!("delete failed")));
+        let combined_err = combined.unwrap_err();
+        assert!(
+            combined_err
+                .to_string()
+                .contains("additionally failed to roll back"),
+            "{combined_err:#}"
+        );
+
+        let from_native = MockSecretStore::keyring();
+        let from_dotenvx = MockSecretStore::keyring();
+        from_native
+            .put(&project, "DOTENV_PRIVATE_KEY", "n-val")
+            .unwrap();
+        from_dotenvx
+            .put(&project, "DOTENV_PRIVATE_KEY", "d-val")
+            .unwrap();
+        let to_native = MockSecretStore::keyring();
+        let to_dotenvx = FailingPutSecretStore;
+        let copy_err = copy_keys_between_stores(
+            dir.path(),
+            &project,
+            &from_native,
+            &from_dotenvx,
+            &to_native,
+            &to_dotenvx,
+        )
+        .unwrap_err();
+        assert!(copy_err.to_string().contains("rolled back"), "{copy_err:#}");
+        assert!(to_native.list_keys(&project).unwrap().is_empty());
+
+        let inline_policy = dir.path().join("inline.toml");
+        std::fs::write(&inline_policy, "env = { secret_store = \"keyring\" }\n").unwrap();
+        update_policy_secret_store(&inline_policy, "1password").unwrap();
+        assert!(
+            std::fs::read_to_string(&inline_policy)
+                .unwrap()
+                .contains("1password")
+        );
+
+        let bad_policy = dir.path().join("bad.toml");
+        std::fs::write(&bad_policy, "env = \"not-a-table\"\n").unwrap();
+        let bad_err = update_policy_secret_store(&bad_policy, "1password").unwrap_err();
+        assert!(
+            bad_err.to_string().contains("must be a TOML table"),
+            "{bad_err}"
+        );
+    }
+
+    #[test]
+    fn env_helpers_cover_discovery_parsing_validation_and_error_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = test_project(dir.path());
+        std::fs::write(
+            dir.path().join(".env.keys"),
+            "# comment\nNOT_AN_ASSIGNMENT\nDOTENV_PRIVATE_KEY_QA=placeholder\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".env.vault"), "DOTENV_VAULT=ignored\n").unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "# header comment\n\nNOT_AN_ASSIGNMENT\nDOTENV_PUBLIC_KEY_DEV=pubval\n",
+        )
+        .unwrap();
+        let candidates = discover_private_key_candidates(dir.path()).unwrap();
+        assert!(candidates.contains("DOTENV_PRIVATE_KEY_QA"));
+        assert!(candidates.contains("DOTENV_PRIVATE_KEY_DEV"));
+
+        let empty_val_err = parse_dotenvx_keys("DOTENV_PRIVATE_KEY=\n").unwrap_err();
+        assert!(
+            empty_val_err.to_string().contains("is empty"),
+            "{empty_val_err}"
+        );
+
+        assert_eq!(
+            parse_env_value(r#""a\rb\tc\$d""#).unwrap().as_str(),
+            "a\rb\tc$d"
+        );
+
+        let notes = dotenvx_readoption_notes(
+            &FailingGetSecretStore { unavailable: false },
+            &project,
+            &["DOTENV_PRIVATE_KEY".to_string()],
+        );
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].contains("warning: could not check"),
+            "{}",
+            notes[0]
+        );
+
+        let native = MockSecretStore::keyring();
+        let dotenvx = MockSecretStore::keyring();
+        let kp = Keypair::generate();
+        store_native_env_key(
+            &native,
+            &project,
+            "DOTENV_PRIVATE_KEY",
+            &NativeEnvKeyMaterial {
+                public_key: kp.public_key(),
+                private_key: "non-hex-stored-value".to_string(),
+            },
+        )
+        .unwrap();
+        ensure_native_copy_matches_import(
+            &native,
+            &project,
+            "DOTENV_PRIVATE_KEY",
+            "non-hex-stored-value",
+        )
+        .unwrap();
+
+        let status_native =
+            stored_key_status(&native, &dotenvx, &project, "DOTENV_PRIVATE_KEY").unwrap();
+        assert_eq!(status_native, KeyStoreStatus::Native);
+        dotenvx
+            .put(&project, "DOTENV_PRIVATE_KEY_IMPORTED", &kp.private_key())
+            .unwrap();
+        assert_eq!(
+            stored_key_status(&native, &dotenvx, &project, "DOTENV_PRIVATE_KEY_IMPORTED").unwrap(),
+            KeyStoreStatus::DotenvxImported
+        );
+        assert_eq!(
+            stored_key_status(&native, &dotenvx, &project, "DOTENV_PRIVATE_KEY_MISSING").unwrap(),
+            KeyStoreStatus::Missing
+        );
+        let instructions = key_export_instructions(
+            dir.path(),
+            "DOTENV_PRIVATE_KEY_IMPORTED",
+            "default",
+            Some("DOTENV_PRIVATE_KEY_IMPORTED"),
+            KeyStoreStatus::DotenvxImported,
+            SecretStoreBackend::OnePassword,
+        );
+        assert!(instructions.contains("shk env key import --key DOTENV_PRIVATE_KEY_IMPORTED"));
+        assert!(instructions.contains("imported dotenvx key"));
+        assert!(instructions.contains("1Password vault"));
+
+        let run_args = EnvRunArgs {
+            files: vec![dir.path().join(".env")],
+            keys: vec!["DOTENV_PRIVATE_KEY_CUSTOM".to_string()],
+            envs: vec!["prod".to_string()],
+            command: vec!["echo".to_string()],
+        };
+        assert_eq!(
+            native_run_targets(&run_args).unwrap(),
+            vec![
+                "DOTENV_PRIVATE_KEY_CUSTOM".to_string(),
+                "DOTENV_PRIVATE_KEY_PROD".to_string(),
+            ]
+        );
+        let missing_run_err = read_native_env_run_keys(
+            &MockSecretStore::keyring(),
+            &MockSecretStore::keyring(),
+            &project,
+            &run_args,
+        )
+        .err()
+        .expect("missing key should fail");
+        assert!(
+            missing_run_err.to_string().contains("no stored"),
+            "{missing_run_err}"
+        );
+        let unavail_run_err = read_native_env_run_keys(
+            &FailingGetSecretStore { unavailable: true },
+            &MockSecretStore::keyring(),
+            &project,
+            &run_args,
+        )
+        .err()
+        .expect("unavailable store should fail");
+        assert!(
+            unavail_run_err.to_string().contains("no stored"),
+            "{unavail_run_err:#}"
+        );
+        let other_run_err = read_native_env_run_keys(
+            &FailingGetSecretStore { unavailable: false },
+            &MockSecretStore::keyring(),
+            &project,
+            &run_args,
+        )
+        .err()
+        .expect("read error should fail");
+        assert!(
+            other_run_err.to_string().contains("read failure"),
+            "{other_run_err:#}"
+        );
+
+        assert_eq!(
+            comparable_path(dir.path(), Path::new("./sub/../.env")),
+            dir.path().join(".env")
+        );
+
+        let conflict_del = delete_targets(
+            DotenvxDeleteArgs {
+                all: false,
+                key: Some("DOTENV_PRIVATE_KEY".to_string()),
+                env: Some("prod".to_string()),
+            },
+            &BTreeSet::new(),
+        )
+        .unwrap_err();
+        assert!(
+            conflict_del.to_string().contains("only one"),
+            "{conflict_del}"
+        );
+
+        assert!(
+            native_delete_targets(
+                &MockSecretStore::keyring(),
+                &project,
+                EnvKeyDeleteArgs {
+                    all: false,
+                    key: None,
+                    env: None,
+                },
+                &BTreeSet::new(),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("pass --all")
+        );
+        assert!(
+            native_delete_targets(
+                &MockSecretStore::keyring(),
+                &project,
+                EnvKeyDeleteArgs {
+                    all: false,
+                    key: Some("DOTENV_PRIVATE_KEY".to_string()),
+                    env: Some("prod".to_string()),
+                },
+                &BTreeSet::new(),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("only one")
+        );
+        assert!(
+            native_delete_targets(
+                &MockSecretStore::keyring(),
+                &project,
+                EnvKeyDeleteArgs {
+                    all: false,
+                    key: Some("DOTENV_PRIVATE_KEY_ABSENT".to_string()),
+                    env: None,
+                },
+                &BTreeSet::new(),
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        assert_eq!(
+            env_key_name(Some(&"DOTENV_PRIVATE_KEY_CUSTOM".to_string()), "default").unwrap(),
+            "DOTENV_PRIVATE_KEY_CUSTOM"
+        );
+        let no_out_err = env_encrypt_output_path(&EnvEncryptArgs {
+            file: dir.path().join(".env"),
+            output: None,
+            in_place: false,
+            env: "default".to_string(),
+            key: None,
+            force: false,
+            remove_source: false,
+        })
+        .unwrap_err();
+        assert!(no_out_err.to_string().contains("--output or --in-place"));
+
+        let bad_store = MockSecretStore::keyring();
+        bad_store
+            .put(&project, "DOTENV_PRIVATE_KEY", "{not-json")
+            .unwrap();
+        assert!(
+            read_native_env_key(&bad_store, &project, "DOTENV_PRIVATE_KEY")
+                .err()
+                .expect("invalid json should fail")
+                .to_string()
+                .contains("parse stored")
+        );
+        bad_store
+            .put(
+                &project,
+                "DOTENV_PRIVATE_KEY_NOPUB",
+                r#"{"public_key":"","private_key":"x"}"#,
+            )
+            .unwrap();
+        assert!(
+            read_native_env_key(&bad_store, &project, "DOTENV_PRIVATE_KEY_NOPUB")
+                .err()
+                .expect("empty public key should fail")
+                .to_string()
+                .contains("no public key")
+        );
+        bad_store
+            .put(
+                &project,
+                "DOTENV_PRIVATE_KEY_NOPRIV",
+                r#"{"public_key":"x","private_key":""}"#,
+            )
+            .unwrap();
+        assert!(
+            read_native_env_key(&bad_store, &project, "DOTENV_PRIVATE_KEY_NOPRIV")
+                .err()
+                .expect("empty private key should fail")
+                .to_string()
+                .contains("no private key")
+        );
+        bad_store
+            .put(&project, "DOTENV_PRIVATE_KEY_BADHEX", "not-a-valid-key")
+            .unwrap();
+        assert!(
+            read_dotenvx_env_key(&bad_store, &project, "DOTENV_PRIVATE_KEY_BADHEX")
+                .err()
+                .expect("bad hex should fail")
+                .to_string()
+                .contains("derive public key")
+        );
+
+        let empty_decrypted = decrypt_dotenv_body("", &kp.private_key()).unwrap();
+        assert_eq!(empty_decrypted.as_slice(), b"\n");
+        assert!(
+            decrypt_dotenv_body("DOTENV_PRIVATE_KEY=abc\n", &kp.private_key())
+                .unwrap_err()
+                .to_string()
+                .contains("refusing to decrypt")
+        );
+        assert!(
+            decrypt_dotenv_env_pairs("APP=1\n", &[])
+                .unwrap_err()
+                .to_string()
+                .contains("at least one stored native env key")
+        );
+        let kp_material = NativeEnvKeyMaterial {
+            public_key: kp.public_key(),
+            private_key: kp.private_key(),
+        };
+        assert!(
+            decrypt_dotenv_env_pairs("DOTENV_PRIVATE_KEY=abc\n", &[kp_material])
+                .unwrap_err()
+                .to_string()
+                .contains("refusing to load")
+        );
+        let wrong_kp = Keypair::generate();
+        let encrypted_body =
+            encrypt_dotenv_body("APP=demo\n", "DOTENV_PUBLIC_KEY", &kp.public_key()).unwrap();
+        let wrong_material = NativeEnvKeyMaterial {
+            public_key: wrong_kp.public_key(),
+            private_key: wrong_kp.private_key(),
+        };
+        assert!(
+            decrypt_dotenv_env_pairs(&encrypted_body, &[wrong_material])
+                .unwrap_err()
+                .to_string()
+                .contains("decrypt APP")
+        );
+        assert!(
+            validate_dotenv_assignment_key("", 1)
+                .unwrap_err()
+                .to_string()
+                .contains("empty dotenv key")
+        );
+
+        let fresh_out = dir.path().join("fresh.env");
+        write_output(&fresh_out, b"APP=demo\n", false).unwrap();
+        assert_eq!(std::fs::read(&fresh_out).unwrap(), b"APP=demo\n");
     }
 }
