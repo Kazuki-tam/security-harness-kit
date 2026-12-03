@@ -399,6 +399,10 @@ fn scan_reports_unreadable_file_skips() {
     let file = dir.path().join("unreadable.txt");
     fs::write(&file, "nothing sensitive").unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&file).is_ok() {
+        // Running as root: the file cannot be made unreadable.
+        return;
+    }
 
     let res = scan_path(&file, default_scan_options()).expect("scan unreadable file");
     assert!(
