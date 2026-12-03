@@ -377,8 +377,8 @@ Exit codes:
 | Code | Meaning |
 |------|---------|
 | `0` | No findings at or above the active threshold, audit mode reported findings, or command completed successfully. |
-| `1` | Scan or MCP audit findings met or exceeded the active threshold. |
-| `2` | Blocking AI pre-hook triggered, or a scan/MCP audit runtime or configuration error occurred. |
+| `1` | Scan findings met or exceeded the active threshold. |
+| `2` | Blocking AI pre-hook triggered, or a scan runtime or configuration error occurred. |
 
 ## `shk allowlist suggest`
 
@@ -940,7 +940,7 @@ Action guard allow patterns apply to individual shell segments by default. A pat
 
 ## `shk ci init github`
 
-Generate a GitHub Actions workflow that installs `shk` from the bundled cargo-dist installer and runs `shk scan` on every pull request and push to `main`.
+Generate a GitHub Actions workflow that installs a verified `shk` release archive (`gh release download`, `sha256sum -c`, and `gh attestation verify`) and runs `shk scan` on every pull request and push to `main`.
 
 ```bash
 shk ci init github

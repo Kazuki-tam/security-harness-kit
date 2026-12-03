@@ -109,10 +109,10 @@ pub enum Commands {
         /// Follow symlinks during repository traversal.
         #[arg(long)]
         follow_symlinks: bool,
-        /// Interpret stdin as AI tool hook JSON (see `_llm-docs/cli-implementation-spec.md` §7.9).
+        /// Interpret stdin as AI tool hook JSON and emit tool-specific hook output.
         #[arg(long, value_enum)]
         hook_mode: Option<AiTool>,
-        /// Post-tool hook inbound scan — never blocks (spec §7.9).
+        /// Post-tool hook inbound scan — never blocks (always exits 0).
         #[arg(long, requires = "hook_mode")]
         post: bool,
         /// Audit-only scan: report findings but always exit 0.
@@ -1334,6 +1334,30 @@ mod tests {
                 cmd: PseudonymizeCmd::Restore { .. }
             }
         ));
+    }
+
+    #[test]
+    fn cli_help_omits_internal_spec_references() {
+        use clap::CommandFactory;
+
+        fn check_command(cmd: &mut clap::Command, path: &str) {
+            let help = cmd.render_long_help().to_string();
+            assert!(
+                !help.contains("_llm-docs"),
+                "internal doc path leaked into `{path} --help`:\n{help}"
+            );
+            assert!(
+                !help.contains("spec §"),
+                "internal spec reference leaked into `{path} --help`:\n{help}"
+            );
+            for sub in cmd.get_subcommands_mut() {
+                let sub_path = format!("{path} {}", sub.get_name());
+                check_command(sub, &sub_path);
+            }
+        }
+
+        let mut root = Cli::command();
+        check_command(&mut root, "shk");
     }
 }
 
