@@ -377,11 +377,27 @@ mod tests {
         assert!(is_sh_compatible_hook("#!/usr/bin/env zsh\n"));
         assert!(is_sh_compatible_hook("echo no shebang\n"));
         assert!(is_sh_compatible_hook(""));
+        assert!(is_sh_compatible_hook("#!\necho hi\n"));
+        assert!(is_sh_compatible_hook("#!   \necho hi\n"));
 
         assert!(!is_sh_compatible_hook("#!/usr/bin/env python3\nprint(1)\n"));
         assert!(!is_sh_compatible_hook("#!/usr/bin/python\n"));
         assert!(!is_sh_compatible_hook("#!/usr/bin/env node\n"));
         assert!(!is_sh_compatible_hook("#!/usr/bin/perl -w\n"));
+    }
+
+    #[test]
+    fn replace_managed_block_returns_unchanged_when_markers_missing_or_inverted() {
+        let block = format!("{MANAGED_START}{HOOK_BODY}{MANAGED_END}");
+
+        let no_markers = "#!/bin/sh\necho hi\n";
+        assert_eq!(replace_managed_block(no_markers, &block), no_markers);
+
+        let missing_end = "#!/bin/sh\n# shk-managed-start\nshk scan --staged\n";
+        assert_eq!(replace_managed_block(missing_end, &block), missing_end);
+
+        let inverted = "#!/bin/sh\n# shk-managed-end\n# shk-managed-start\n";
+        assert_eq!(replace_managed_block(inverted, &block), inverted);
     }
 
     #[test]
@@ -503,6 +519,8 @@ shk scan --staged\n\
             "#!/bin/sh\nif x; then\n  exit 1\nfi\n"
         ));
         assert!(!ends_unconditionally("f() {\n  exit 1\n}\n"));
+        assert!(!ends_unconditionally("#!/bin/sh\n  exit 1\n"));
+        assert!(!ends_unconditionally("#!/bin/sh\n\texec foo\n"));
         assert!(!ends_unconditionally("#!/bin/sh\nexec 2>&1\n"));
         assert!(!ends_unconditionally("#!/bin/sh\nexec >/dev/null\n"));
         assert!(!ends_unconditionally("#!/bin/sh\nexit_code=0\n"));
@@ -726,5 +744,98 @@ shk scan --staged\n\
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o644)).unwrap();
 
         assert!(!has_shk_pre_commit(repo.path()));
+    }
+
+    #[test]
+    fn install_fails_when_hooks_dir_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = install_pre_commit(dir.path()).expect_err("non-repo must fail");
+        assert!(err.to_string().contains("not a git repository?"), "{err:#}");
+
+        let missing = dir.path().join("does-not-exist");
+        let err = install_pre_commit(&missing).expect_err("missing path must fail");
+        assert!(err.to_string().contains("not a git repository?"), "{err:#}");
+    }
+
+    #[test]
+    fn install_fails_and_detection_is_false_when_pre_commit_is_not_a_regular_file() {
+        let repo = fake_repo();
+        let hook = repo.path().join(".git/hooks/pre-commit");
+        fs::create_dir(&hook).unwrap();
+
+        assert!(!has_shk_pre_commit(repo.path()));
+        let err = install_pre_commit(repo.path()).expect_err("directory hook must fail");
+        assert!(err.to_string().contains("not a regular file"), "{err:#}");
+    }
+
+    #[test]
+    fn install_is_idempotent_when_managed_block_is_already_current() {
+        let repo = fake_repo();
+        install_pre_commit(repo.path()).unwrap();
+        let hook = repo.path().join(".git/hooks/pre-commit");
+        let first = fs::read_to_string(&hook).unwrap();
+
+        install_pre_commit(repo.path()).unwrap();
+        let second = fs::read_to_string(&hook).unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(second.matches(MANAGED_START).count(), 1);
+        assert!(has_shk_pre_commit(repo.path()));
+    }
+
+    #[test]
+    fn install_refuses_non_posix_shebang_without_modifying_hook() {
+        let repo = fake_repo();
+        let hook = repo.path().join(".git/hooks/pre-commit");
+        let original = "#!/usr/bin/env python3\nprint('keep')\n";
+        fs::write(&hook, original).unwrap();
+
+        let err = install_pre_commit(repo.path()).expect_err("python hook must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("non-POSIX-shell shebang"), "{msg}");
+        assert!(msg.contains("#!/usr/bin/env python3"), "{msg}");
+        assert_eq!(fs::read_to_string(&hook).unwrap(), original);
+    }
+
+    #[test]
+    fn install_appends_newline_and_handles_unreachable_block_prefix() {
+        let repo = fake_repo();
+        let hook = repo.path().join(".git/hooks/pre-commit");
+        fs::write(&hook, "#!/bin/sh\necho hi\nexit 0").unwrap();
+
+        install_pre_commit(repo.path()).unwrap();
+        let body = fs::read_to_string(&hook).unwrap();
+        assert!(body.starts_with("#!/bin/sh\necho hi\nexit 0\n# shk-managed-start\n"));
+        assert!(has_shk_pre_commit(repo.path()));
+
+        // Re-running with an existing managed block preceded by `exit 0` stays idempotent.
+        install_pre_commit(repo.path()).unwrap();
+        assert_eq!(fs::read_to_string(&hook).unwrap(), body);
+    }
+
+    #[test]
+    fn subdirectory_of_enclosing_repo_does_not_inherit_parent_hooks_dir() {
+        let repo = git_repo();
+        let sub = repo.path().join("nested");
+        fs::create_dir(&sub).unwrap();
+
+        assert_eq!(effective_hooks_dir(&sub), sub.join(".git").join("hooks"));
+        let err = install_pre_commit(&sub).expect_err("nested dir without .git/hooks must fail");
+        assert!(err.to_string().contains("not a git repository?"), "{err:#}");
+        assert!(!repo.path().join(".git/hooks/pre-commit").exists());
+    }
+
+    #[test]
+    fn install_names_husky_hook_for_dot_husky_directory() {
+        let repo = git_repo();
+        git(repo.path(), &["config", "core.hooksPath", ".husky"]);
+        fs::create_dir_all(repo.path().join(".husky")).unwrap();
+
+        let message = managed_elsewhere(repo.path());
+
+        let user_hook = Path::new(".husky").join("pre-commit");
+        assert!(message.contains("husky's pre-commit file"), "{message}");
+        assert!(message.contains(user_hook.to_str().unwrap()), "{message}");
+        assert!(!repo.path().join(".husky/pre-commit").exists());
     }
 }
