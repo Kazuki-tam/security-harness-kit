@@ -4845,6 +4845,579 @@ mod tests {
         assert_eq!(report.summary.blocked_events, 0);
     }
 
+    fn create_minimal_pptx(path: &Path, text: &str) {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        zip.start_file("[Content_Types].xml", options).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#)
+            .unwrap();
+
+        zip.start_file("ppt/presentation.xml", options).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst/></p:presentation>"#)
+            .unwrap();
+
+        zip.start_file("ppt/slides/slide1.xml", options).unwrap();
+        write!(
+            zip,
+            r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn desktop_mask_file_rejects_missing_input_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = mask_file_for_desktop(None, &dir.path().join("missing.txt"), None).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn desktop_mask_file_masks_utf16be_and_rejects_invalid_shift_jis() {
+        let dir = tempfile::tempdir().unwrap();
+        let email = ["alice", "@", "example.com"].concat();
+        let text = format!("name,email\nAlice,{email}\n");
+        let mut utf16be = vec![0xfe, 0xff];
+        for unit in text.encode_utf16() {
+            utf16be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let utf16_path = dir.path().join("contacts.csv");
+        fs::write(&utf16_path, &utf16be).unwrap();
+
+        let result = mask_file_for_desktop(None, &utf16_path, None).unwrap();
+        assert_eq!(result.file_kind, "text");
+        assert!(!result.masked_content.contains(&email));
+        assert!(!result.findings.is_empty());
+
+        let broken_path = dir.path().join("broken.csv");
+        fs::write(&broken_path, [0x81u8]).unwrap();
+        let err = mask_file_for_desktop(None, &broken_path, None).unwrap_err();
+        assert!(err.to_string().contains("invalid Shift_JIS text"), "{err}");
+    }
+
+    #[test]
+    fn desktop_mask_file_masks_office_documents_preview_and_output() {
+        use crate::commands::pseudonymize::test_support::{create_docx, create_xlsx};
+
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let email = ["ada", "@", "example.com"].concat();
+        let body = format!("Contact: {email}");
+
+        let docx_path = project.path().join("memo.docx");
+        create_docx(&docx_path, &body);
+        let preview = mask_file_for_desktop(Some(project.path()), &docx_path, None).unwrap();
+        assert_eq!(preview.file_kind, "office");
+        assert!(preview.output_path.is_none());
+        assert!(!preview.masked_content.contains(&email));
+        assert!(!preview.findings.is_empty());
+
+        let masked_docx = project.path().join("memo.masked.docx");
+        let written_docx =
+            mask_file_for_desktop(Some(project.path()), &docx_path, Some(&masked_docx)).unwrap();
+        assert_eq!(written_docx.file_kind, "office");
+        assert_eq!(
+            written_docx.output_path.as_deref(),
+            Some(masked_docx.display().to_string().as_str())
+        );
+        assert!(masked_docx.is_file());
+        assert!(!written_docx.findings.is_empty());
+
+        let err = mask_file_for_desktop(
+            Some(project.path()),
+            &docx_path,
+            Some(&outside.path().join("escape.docx")),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("outside"), "{err}");
+
+        let xlsx_path = project.path().join("sheet.xlsx");
+        create_xlsx(&xlsx_path, "Email", &email);
+        let masked_xlsx = project.path().join("sheet.masked.xlsx");
+        let written_xlsx =
+            mask_file_for_desktop(Some(project.path()), &xlsx_path, Some(&masked_xlsx)).unwrap();
+        assert_eq!(written_xlsx.file_kind, "office");
+        assert!(masked_xlsx.is_file());
+        assert!(!written_xlsx.findings.is_empty());
+
+        let pptx_path = project.path().join("deck.pptx");
+        create_minimal_pptx(&pptx_path, &body);
+        let masked_pptx = project.path().join("deck.masked.pptx");
+        let written_pptx =
+            mask_file_for_desktop(Some(project.path()), &pptx_path, Some(&masked_pptx)).unwrap();
+        assert_eq!(written_pptx.file_kind, "office");
+        assert!(masked_pptx.is_file());
+        assert!(!written_pptx.findings.is_empty());
+
+        let bad_docx = project.path().join("corrupt.docx");
+        fs::write(&bad_docx, b"not a zip archive").unwrap();
+        assert!(mask_file_for_desktop(Some(project.path()), &bad_docx, None).is_err());
+    }
+
+    #[test]
+    fn clone_repository_validates_parent_name_and_existing_destination() {
+        let err = resolve_clone_parent("   ").unwrap_err();
+        assert!(
+            err.to_string().contains("clone destination is empty"),
+            "{err}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir
+            .path()
+            .ancestors()
+            .last()
+            .expect("tempdir has filesystem root");
+        let err = resolve_clone_parent(&root_path.display().to_string()).unwrap_err();
+        assert!(err.to_string().contains("filesystem root"), "{err}");
+
+        for bad_remote in ["https://example.com/.git", "https://example.com/.."] {
+            let err = repository_name_from_remote(bad_remote).unwrap_err();
+            assert!(err.to_string().contains("valid repository name"), "{err}");
+        }
+
+        fs::create_dir(dir.path().join("demo")).unwrap();
+        let err = clone_repository(
+            "https://example.com/org/demo.git",
+            &dir.path().display().to_string(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn desktop_serde_defaults_apply_when_optional_fields_are_omitted() {
+        let audit_opts: AuditReportOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(audit_opts.limit, 10);
+        assert!(!audit_opts.hide_paths);
+        assert!(audit_opts.since.is_none());
+        assert!(audit_opts.tool.is_none());
+        assert!(audit_opts.reason.is_none());
+
+        let ai_opts: ApplyAiHookSettingsOptions = serde_json::from_str(
+            r#"{"scanHooksClaudeCode":false,"scanHooksCursor":true,"scanHooksCodex":false,"claudeDeny":false,"claudeSandbox":false,"codexSandbox":false}"#,
+        )
+        .unwrap();
+        assert!(ai_opts.cursor_fail_closed);
+        assert!(ai_opts.scan_hooks_cursor);
+        assert!(!ai_opts.scan_hooks_windsurf);
+    }
+
+    #[test]
+    fn desktop_project_status_and_setup_actions_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_str = dir.path().display().to_string();
+
+        let cleared = clear_audit_log(&root_str).unwrap();
+        assert!(cleared.success);
+        assert!(cleared.message.contains("No audit log files"));
+
+        let err = install_pre_commit_hook(&root_str).unwrap_err();
+        assert!(err.to_string().contains("not a git repository"), "{err}");
+
+        fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        let err = install_pre_commit_hook(&root_str).unwrap_err();
+        assert!(err.to_string().contains("shk.toml"), "{err}");
+
+        let created = init_policy(
+            &root_str,
+            InitPolicyOptions {
+                strict: false,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(created.success);
+        assert!(dir.path().join("shk.toml").is_file());
+
+        let exists = init_policy(
+            &root_str,
+            InitPolicyOptions {
+                strict: false,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(!exists.success);
+        assert!(exists.message.contains("already exists"));
+
+        let forced = init_policy(
+            &root_str,
+            InitPolicyOptions {
+                strict: true,
+                force: true,
+            },
+        )
+        .unwrap();
+        assert!(forced.success);
+
+        let before = project_status(&root_str).unwrap();
+        assert!(before.policy.exists);
+        assert!(before.git.is_repo);
+        assert!(!before.hooks.pre_commit.installed);
+        assert!(
+            before
+                .recommended_fixes
+                .iter()
+                .any(|fix| fix.id == "git_pre_commit")
+        );
+
+        let installed = install_pre_commit_hook(&root_str).unwrap();
+        assert!(installed.success);
+        let after = project_status(&root_str).unwrap();
+        assert!(after.hooks.pre_commit.installed);
+        assert!(
+            !after
+                .recommended_fixes
+                .iter()
+                .any(|fix| fix.id == "git_pre_commit")
+        );
+    }
+
+    #[test]
+    fn desktop_install_ai_hooks_and_skills_preview_and_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_str = dir.path().display().to_string();
+
+        let hook_preview = install_ai_hooks(
+            &root_str,
+            InstallAiHooksOptions {
+                dry_run: true,
+                tool: Some("cursor".into()),
+                ..desktop_default_install_ai_hooks_options()
+            },
+        )
+        .unwrap();
+        assert!(hook_preview.success);
+        assert_eq!(hook_preview.message, "AI hook preview ready");
+
+        assert!(
+            install_ai_hooks(
+                &root_str,
+                InstallAiHooksOptions {
+                    dry_run: false,
+                    tool: Some("cursor".into()),
+                    ..desktop_default_install_ai_hooks_options()
+                },
+            )
+            .is_err()
+        );
+
+        let skill_preview = install_skills(
+            &root_str,
+            InstallSkillsOptions {
+                tool: Some("all".into()),
+                global: false,
+                dry_run: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(skill_preview.success);
+        assert_eq!(skill_preview.message, "Skills install preview ready");
+
+        fs::write(dir.path().join("shk.toml"), "").unwrap();
+
+        let hook_installed = install_ai_hooks(
+            &root_str,
+            InstallAiHooksOptions {
+                dry_run: false,
+                tool: Some("cursor".into()),
+                ..desktop_default_install_ai_hooks_options()
+            },
+        )
+        .unwrap();
+        assert!(hook_installed.success);
+        assert_eq!(hook_installed.message, "AI hooks installed");
+
+        let skill_installed = install_skills(
+            &root_str,
+            InstallSkillsOptions {
+                tool: Some("claude-code".into()),
+                global: false,
+                dry_run: false,
+                force: true,
+            },
+        )
+        .unwrap();
+        assert!(skill_installed.success);
+        assert_eq!(skill_installed.message, "Skills installed");
+
+        let err = install_skills(
+            &root_str,
+            InstallSkillsOptions {
+                tool: Some("unknown".into()),
+                global: false,
+                dry_run: true,
+                force: false,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown skill tool"), "{err}");
+    }
+
+    #[test]
+    fn desktop_recommended_fixes_validation_and_dispatch_cover_all_fix_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_str = dir.path().display().to_string();
+
+        let err = apply_recommended_fixes(
+            &root_str,
+            ApplyRecommendedFixesOptions {
+                fix_ids: vec![],
+                ignore_targets: vec![],
+                env_targets: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("at least one recommended fix"),
+            "{err}"
+        );
+
+        let policy_gated = [
+            "ignore",
+            "git_pre_commit",
+            "ai_hooks",
+            "ai_claude_deny",
+            "ai_claude_sandbox",
+            "ai_claude_hook_matcher",
+            "ai_codex_sandbox",
+            "workflows",
+            "env_encrypt",
+        ];
+        for fix_id in policy_gated {
+            let opts = ApplyRecommendedFixesOptions {
+                fix_ids: vec![fix_id.into()],
+                ignore_targets: vec![".gitignore".into()],
+                env_targets: None,
+            };
+            assert!(
+                validate_recommended_fixes(&opts, false).is_err(),
+                "{fix_id} must require policy in validate"
+            );
+            assert!(
+                apply_recommended_fix(dir.path(), fix_id, false, &opts).is_err(),
+                "{fix_id} must require policy in apply"
+            );
+        }
+
+        let empty_ignore_opts = ApplyRecommendedFixesOptions {
+            fix_ids: vec!["ignore".into()],
+            ignore_targets: vec![],
+            env_targets: None,
+        };
+        assert!(validate_recommended_fixes(&empty_ignore_opts, true).is_err());
+
+        let empty_env_opts = ApplyRecommendedFixesOptions {
+            fix_ids: vec!["env_encrypt".into()],
+            ignore_targets: vec![],
+            env_targets: Some(vec![]),
+        };
+        assert!(validate_recommended_fixes(&empty_env_opts, true).is_err());
+
+        let unknown_opts = ApplyRecommendedFixesOptions {
+            fix_ids: vec!["bogus".into()],
+            ignore_targets: vec![],
+            env_targets: None,
+        };
+        assert!(validate_recommended_fixes(&unknown_opts, true).is_err());
+        assert!(apply_recommended_fix(dir.path(), "bogus", true, &unknown_opts).is_err());
+
+        // Set up a project with git, policy, unhardened Codex config, and unhardened workflow.
+        fs::write(dir.path().join("shk.toml"), "").unwrap();
+        fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        fs::create_dir_all(dir.path().join(".codex")).unwrap();
+        fs::write(
+            dir.path().join(".codex/config.toml"),
+            "sandbox_mode = \"danger-full-access\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+        fs::write(
+            dir.path().join(".github/workflows/ci.yml"),
+            "on: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+
+        let before = build_project_status(dir.path());
+        assert!(
+            before
+                .doctor
+                .issues
+                .iter()
+                .any(|issue| issue.id == "ai_codex_sandbox")
+        );
+        assert!(
+            before
+                .recommended_fixes
+                .iter()
+                .any(|fix| fix.id == "ai_codex_sandbox")
+        );
+        assert!(!before.ai_safety_applied.codex_sandbox);
+
+        let result = apply_recommended_fixes(
+            &root_str,
+            ApplyRecommendedFixesOptions {
+                fix_ids: vec![
+                    "ignore".into(),
+                    "git_pre_commit".into(),
+                    "ai_hooks".into(),
+                    "ai_codex_sandbox".into(),
+                    "workflows".into(),
+                    "env_encrypt".into(),
+                    "npm_hardening".into(),
+                ],
+                ignore_targets: vec![".gitignore".into()],
+                env_targets: None,
+            },
+        )
+        .unwrap();
+        assert!(result.success);
+        assert!(result.message.contains("Applied 7 recommended fix(es)"));
+        assert!(
+            result
+                .details
+                .iter()
+                .any(|line| line.contains("No plaintext env files to encrypt"))
+        );
+        assert!(
+            result
+                .details
+                .iter()
+                .any(|line| line.contains("No package-manager project detected"))
+        );
+
+        let after = build_project_status(dir.path());
+        assert!(after.hooks.pre_commit.installed);
+        assert!(after.ai_safety_applied.codex_sandbox);
+        assert!(after.doctor.workflows_ok);
+
+        let err =
+            fix_doctor_ignore(&root_str, FixDoctorIgnoreOptions { targets: vec![] }).unwrap_err();
+        assert!(
+            err.to_string().contains("at least one ignore fix target"),
+            "{err}"
+        );
+
+        let already_ok = fix_doctor_ignore(
+            &root_str,
+            FixDoctorIgnoreOptions {
+                targets: vec![".gitignore".into()],
+            },
+        )
+        .unwrap();
+        assert!(already_ok.success);
+        assert!(already_ok.message.contains("already present"));
+
+        let already_hardened = fix_doctor_workflows(&root_str).unwrap();
+        assert!(already_hardened.success);
+        assert!(
+            already_hardened
+                .message
+                .contains("already set persist-credentials: false")
+        );
+    }
+
+    #[test]
+    fn desktop_doctor_status_reports_claude_matcher_combinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut checks = collect_project_check_status(dir.path());
+
+        checks.claude.pre_tool_matcher_ok = false;
+        checks.claude.post_tool_matcher_ok = false;
+        checks.claude.hook_on_failure_ok = true;
+        let both_outdated = build_doctor_status_from(&checks);
+        let msg = both_outdated
+            .issues
+            .iter()
+            .find(|issue| issue.id == "ai_claude_hook_matcher")
+            .unwrap()
+            .message
+            .as_str();
+        assert!(msg.contains("PreToolUse and PostToolUse"), "{msg}");
+
+        checks.claude.pre_tool_matcher_ok = true;
+        checks.claude.post_tool_matcher_ok = false;
+        let post_only = build_doctor_status_from(&checks);
+        let msg = post_only
+            .issues
+            .iter()
+            .find(|issue| issue.id == "ai_claude_hook_matcher")
+            .unwrap()
+            .message
+            .as_str();
+        assert!(msg.contains("PostToolUse matcher is outdated"), "{msg}");
+    }
+
+    #[test]
+    fn desktop_tool_parsers_cover_all_variants_and_reject_unknown() {
+        let ai_cases = [
+            ("claude-code", AiTool::ClaudeCode),
+            ("codex", AiTool::Codex),
+            ("copilot", AiTool::Copilot),
+            ("cursor", AiTool::Cursor),
+            ("antigravity", AiTool::Antigravity),
+            ("grok", AiTool::Grok),
+            ("opencode", AiTool::Opencode),
+            ("windsurf", AiTool::Windsurf),
+        ];
+        for (raw, expected) in ai_cases {
+            assert_eq!(parse_ai_tool(raw).unwrap(), expected);
+        }
+        assert!(parse_ai_tool("nope").is_err());
+
+        let skill_cases = [
+            ("claude-code", SkillTool::ClaudeCode),
+            ("codex", SkillTool::Codex),
+            ("copilot", SkillTool::Copilot),
+            ("cursor", SkillTool::Cursor),
+            ("antigravity", SkillTool::Antigravity),
+            ("grok", SkillTool::Grok),
+            ("opencode", SkillTool::Opencode),
+            ("windsurf", SkillTool::Windsurf),
+            ("all", SkillTool::All),
+        ];
+        for (raw, expected) in skill_cases {
+            assert_eq!(parse_skill_tool(raw).unwrap(), expected);
+        }
+        assert!(parse_skill_tool("nope").is_err());
+    }
+
+    #[test]
+    fn desktop_setup_rejects_home_directory() {
+        if let Some(home) = desktop_home_dir().and_then(|home| fs::canonicalize(home).ok()) {
+            let err = ensure_desktop_project_root_allowed(&home).unwrap_err();
+            assert!(err.to_string().contains("home directory"), "{err}");
+        }
+    }
+
+    #[test]
+    fn resolve_env_encrypt_target_paths_rejects_duplicate_and_missing_names() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".env"), "API_KEY=plain\n").unwrap();
+
+        let dup_err =
+            resolve_env_encrypt_target_paths(dir.path(), vec![".env".into(), ".env".into()])
+                .unwrap_err();
+        assert!(dup_err.to_string().contains("ambiguous"), "{dup_err}");
+
+        let missing_err =
+            resolve_env_encrypt_target_paths(dir.path(), vec![".env.production".into()])
+                .unwrap_err();
+        assert!(
+            missing_err.to_string().contains("ambiguous"),
+            "{missing_err}"
+        );
+    }
+
     mod pseudonymize_api {
         use super::*;
         use crate::commands::pseudonymize::NO_KEY_MESSAGE;
@@ -5481,6 +6054,48 @@ mod tests {
             assert_eq!(non_blank(Some("  ")), None);
             assert_eq!(non_blank(Some(" x ")), Some("x"));
             assert_eq!(source_label_for(Path::new("dir/file.csv")), "file.csv");
+        }
+
+        #[test]
+        fn column_plan_maps_every_column_source_and_custom_kind() {
+            let cases = [
+                (ColumnSource::Config, "config", Kind::Email, "email", None),
+                (ColumnSource::Cli, "cli", Kind::Phone, "phone", None),
+                (
+                    ColumnSource::Inferred,
+                    "inferred",
+                    Kind::Custom("member".into()),
+                    "custom",
+                    Some("member"),
+                ),
+                (ColumnSource::Rule, "rule", Kind::Name, "name", None),
+            ];
+            for (index, (source, expected_source, kind, expected_kind, expected_custom)) in
+                cases.into_iter().enumerate()
+            {
+                let plan = column_plan(&ResolvedColumn {
+                    index,
+                    name: format!("Col{index}"),
+                    kind,
+                    source,
+                    match_rate: Some(1.0),
+                });
+                assert_eq!(plan.source, expected_source);
+                assert_eq!(plan.kind, expected_kind);
+                assert_eq!(plan.custom_label.as_deref(), expected_custom);
+            }
+        }
+
+        #[test]
+        fn run_surfaces_classify_input_errors() {
+            let dir = project();
+            let root = dir.path();
+            let store = Arc::new(MemoryStore::default());
+            let open = opener(Arc::clone(&store));
+
+            let mut bad_inline = run_options(inline_options("hello", "table"), None);
+            bad_inline.input.format = Some("xlsx".into());
+            assert!(pseudonymize_run_with(root, bad_inline, &open).is_err());
         }
     }
 }
