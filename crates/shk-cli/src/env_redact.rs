@@ -664,8 +664,8 @@ mod signals {
     static INSTALLED: Mutex<()> = Mutex::new(());
 
     /// `si_code` of a signal sent with `kill`. Where the system does not
-    /// report it (macOS is said to report 0 for such a signal, not the value
-    /// in its headers), every `SIGINT` is handled as one from the terminal:
+    /// report it (macOS does not: observed on macOS 27 / arm64, where a `kill
+    /// -INT` sent to `shk` alone was not forwarded), every `SIGINT` is handled as one from the terminal:
     /// a Ctrl-C then still reaches the command once, and a `SIGINT` sent to
     /// `shk` alone is not forwarded while the command is in the terminal's
     /// foreground. `SIGTERM` is forwarded everywhere.
