@@ -4918,6 +4918,32 @@ mod tests {
         assert!(!preview.masked_content.contains(&email));
         assert!(!preview.findings.is_empty());
 
+        let assert_office_output_masked = |output_path: &Path, label: &str| {
+            assert!(output_path.is_file(), "{label} should be written");
+            let bytes = fs::read(output_path).unwrap();
+            let entries = shk_core::document_masker::extract_ooxml_text_entries(
+                label,
+                &bytes,
+                Policy::default().scan.max_file_size_bytes,
+            )
+            .unwrap()
+            .expect("masked office output should remain a valid OOXML container");
+            assert!(
+                !entries.is_empty(),
+                "{label} should contain extracted text entries"
+            );
+            assert!(
+                entries.iter().all(|entry| !entry.text.contains(&email)),
+                "{label} still contained raw email"
+            );
+            let rescan = mask_file_for_desktop(Some(project.path()), output_path, None).unwrap();
+            assert!(
+                rescan.findings.is_empty(),
+                "{label} should have no remaining findings: {:?}",
+                rescan.findings
+            );
+        };
+
         let masked_docx = project.path().join("memo.masked.docx");
         let written_docx =
             mask_file_for_desktop(Some(project.path()), &docx_path, Some(&masked_docx)).unwrap();
@@ -4926,8 +4952,8 @@ mod tests {
             written_docx.output_path.as_deref(),
             Some(masked_docx.display().to_string().as_str())
         );
-        assert!(masked_docx.is_file());
         assert!(!written_docx.findings.is_empty());
+        assert_office_output_masked(&masked_docx, "memo.masked.docx");
 
         let err = mask_file_for_desktop(
             Some(project.path()),
@@ -4943,8 +4969,8 @@ mod tests {
         let written_xlsx =
             mask_file_for_desktop(Some(project.path()), &xlsx_path, Some(&masked_xlsx)).unwrap();
         assert_eq!(written_xlsx.file_kind, "office");
-        assert!(masked_xlsx.is_file());
         assert!(!written_xlsx.findings.is_empty());
+        assert_office_output_masked(&masked_xlsx, "sheet.masked.xlsx");
 
         let pptx_path = project.path().join("deck.pptx");
         create_minimal_pptx(&pptx_path, &body);
@@ -4952,12 +4978,16 @@ mod tests {
         let written_pptx =
             mask_file_for_desktop(Some(project.path()), &pptx_path, Some(&masked_pptx)).unwrap();
         assert_eq!(written_pptx.file_kind, "office");
-        assert!(masked_pptx.is_file());
         assert!(!written_pptx.findings.is_empty());
+        assert_office_output_masked(&masked_pptx, "deck.masked.pptx");
 
         let bad_docx = project.path().join("corrupt.docx");
         fs::write(&bad_docx, b"not a zip archive").unwrap();
-        assert!(mask_file_for_desktop(Some(project.path()), &bad_docx, None).is_err());
+        let err = mask_file_for_desktop(Some(project.path()), &bad_docx, None).unwrap_err();
+        assert!(
+            err.to_string().contains("read .docx zip container"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -5034,7 +5064,12 @@ mod tests {
         )
         .unwrap();
         assert!(created.success);
-        assert!(dir.path().join("shk.toml").is_file());
+        let policy_path = dir.path().join("shk.toml");
+        assert!(policy_path.is_file());
+        let standard_template = shk_core::policy::default_policy_toml(false);
+        let strict_template = shk_core::policy::default_policy_toml(true);
+        assert_ne!(standard_template, strict_template);
+        assert_eq!(fs::read_to_string(&policy_path).unwrap(), standard_template);
 
         let exists = init_policy(
             &root_str,
@@ -5056,6 +5091,7 @@ mod tests {
         )
         .unwrap();
         assert!(forced.success);
+        assert_eq!(fs::read_to_string(&policy_path).unwrap(), strict_template);
 
         let before = project_status(&root_str).unwrap();
         assert!(before.policy.exists);
@@ -5097,17 +5133,17 @@ mod tests {
         assert!(hook_preview.success);
         assert_eq!(hook_preview.message, "AI hook preview ready");
 
-        assert!(
-            install_ai_hooks(
-                &root_str,
-                InstallAiHooksOptions {
-                    dry_run: false,
-                    tool: Some("cursor".into()),
-                    ..desktop_default_install_ai_hooks_options()
-                },
-            )
-            .is_err()
-        );
+        let err = install_ai_hooks(
+            &root_str,
+            InstallAiHooksOptions {
+                dry_run: false,
+                tool: Some("cursor".into()),
+                ..desktop_default_install_ai_hooks_options()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("shk.toml"), "{err}");
+        assert!(!dir.path().join(".cursor/hooks.json").exists());
 
         let skill_preview = install_skills(
             &root_str,
@@ -5121,6 +5157,7 @@ mod tests {
         .unwrap();
         assert!(skill_preview.success);
         assert_eq!(skill_preview.message, "Skills install preview ready");
+        assert!(!dir.path().join(".claude/skills/shk/SKILL.md").exists());
 
         fs::write(dir.path().join("shk.toml"), "").unwrap();
 
@@ -5135,6 +5172,7 @@ mod tests {
         .unwrap();
         assert!(hook_installed.success);
         assert_eq!(hook_installed.message, "AI hooks installed");
+        assert!(dir.path().join(".cursor/hooks.json").is_file());
 
         let skill_installed = install_skills(
             &root_str,
@@ -5148,6 +5186,7 @@ mod tests {
         .unwrap();
         assert!(skill_installed.success);
         assert_eq!(skill_installed.message, "Skills installed");
+        assert!(dir.path().join(".claude/skills/shk/SKILL.md").is_file());
 
         let err = install_skills(
             &root_str,
@@ -6093,9 +6132,29 @@ mod tests {
             let store = Arc::new(MemoryStore::default());
             let open = opener(Arc::clone(&store));
 
-            let mut bad_inline = run_options(inline_options("hello", "table"), None);
-            bad_inline.input.format = Some("xlsx".into());
-            assert!(pseudonymize_run_with(root, bad_inline, &open).is_err());
+            let pdf_req = run_options(
+                file_options(&root.join("doc.pdf")),
+                Some(&root.join("doc.pseudo.pdf")),
+            );
+            let err = pseudonymize_run_with(root, pdf_req, &open).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("PDF pseudonymization is not supported"),
+                "{err}"
+            );
+
+            let mut xlsx_csv_req = run_options(
+                file_options(&root.join("sheet.xlsx")),
+                Some(&root.join("sheet.pseudo.xlsx")),
+            );
+            xlsx_csv_req.input.format = Some("csv".into());
+            let err = pseudonymize_run_with(root, xlsx_csv_req, &open).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("`--format` only applies to CSV/TSV input, not xlsx"),
+                "{err}"
+            );
+            assert!(store.entries.lock().unwrap().is_empty());
         }
     }
 }
