@@ -812,6 +812,12 @@ pub struct EnvRunArgs {
     /// Only use DOTENV_PRIVATE_KEY_<ENV>. Use `default` for DOTENV_PRIVATE_KEY.
     #[arg(long = "env")]
     pub envs: Vec<String>,
+    /// Redact decrypted values in the command's stdout and stderr, even on a terminal.
+    #[arg(long, conflicts_with = "no_redact")]
+    pub redact: bool,
+    /// Do not redact decrypted values in the command's output (prints a warning).
+    #[arg(long)]
+    pub no_redact: bool,
     /// Command to run after env values are decrypted.
     #[arg(last = true, required = true)]
     pub command: Vec<String>,

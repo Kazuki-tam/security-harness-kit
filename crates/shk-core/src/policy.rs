@@ -509,6 +509,9 @@ pub struct EnvSection {
     pub project_id: Option<String>,
     #[serde(default)]
     pub onepassword: OnePasswordSection,
+    /// When `shk env run` replaces decrypted values in the child's output.
+    #[serde(default)]
+    pub redact_output: RedactOutput,
 }
 
 impl Default for EnvSection {
@@ -517,8 +520,24 @@ impl Default for EnvSection {
             secret_store: default_env_secret_store(),
             project_id: None,
             onepassword: OnePasswordSection::default(),
+            redact_output: RedactOutput::default(),
         }
     }
+}
+
+/// `[env].redact_output`: when `shk env run` redacts decrypted values in the
+/// child's stdout / stderr.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedactOutput {
+    /// Redact a stream that is not a terminal, and every stream when an AI
+    /// coding agent runs the command.
+    #[default]
+    Auto,
+    /// Redact both streams, terminal or not.
+    Always,
+    /// Never redact.
+    Never,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -913,6 +932,7 @@ required_patterns = [
 # [env]
 # secret_store = "keyring" # keyring | 1password
 # project_id = "acme/backend-api" # required when secret_store = "1password"
+# redact_output = "auto" # auto | always | never: redact decrypted values in `shk env run` output
 # [env.onepassword]
 # vault = "shk-project-keys" # required when secret_store = "1password"
 
@@ -1024,6 +1044,7 @@ required_patterns = [
 # [env]
 # secret_store = "keyring" # keyring | 1password
 # project_id = "acme/backend-api" # required when secret_store = "1password"
+# redact_output = "auto" # auto | always | never: redact decrypted values in `shk env run` output
 # [env.onepassword]
 # vault = "shk-project-keys" # required when secret_store = "1password"
 
@@ -1295,6 +1316,21 @@ format = "dotenv"
         assert_eq!(policy.env.secret_store, "keyring");
         assert!(policy.env.project_id.is_none());
         assert!(policy.env.onepassword.vault.is_none());
+        assert_eq!(policy.env.redact_output, RedactOutput::Auto);
+    }
+
+    #[test]
+    fn env_redact_output_accepts_known_values_only() {
+        for (raw, expected) in [
+            ("auto", RedactOutput::Auto),
+            ("always", RedactOutput::Always),
+            ("never", RedactOutput::Never),
+        ] {
+            let policy: Policy =
+                toml::from_str(&format!("[env]\nredact_output = \"{raw}\"\n")).unwrap();
+            assert_eq!(policy.env.redact_output, expected);
+        }
+        assert!(toml::from_str::<Policy>("[env]\nredact_output = \"sometimes\"\n").is_err());
     }
 
     #[test]

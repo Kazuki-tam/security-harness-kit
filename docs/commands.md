@@ -701,6 +701,40 @@ shk env run -f .env -- npm test
 
 `shk env run` accepts `-f, --file <file>` repeatedly and defaults to `.env` when no file is provided. It uses the default project key unless `--env` or `--key` is supplied. Unlike `shk env dotenvx run`, it does not invoke an external `dotenvx` binary and does not pass `DOTENV_PRIVATE_KEY*` into the child process.
 
+| `shk env run` option | Meaning |
+|--------|---------|
+| `-f, --file <file>` | Encrypted dotenv file to load. Repeat as needed. Defaults to `.env`. |
+| `--env <name>` | Only use `DOTENV_PRIVATE_KEY_<NAME>` (`default` for `DOTENV_PRIVATE_KEY`). Repeat as needed. |
+| `--key <DOTENV_PRIVATE_KEY*>` | Only use this exact private key variable. Repeat as needed. |
+| `--redact` | Redact decrypted values in the command's stdout and stderr, even on a terminal. |
+| `--no-redact` | Do not redact. Prints a warning on stderr; the action guard denies it when an AI agent runs it. |
+| `-- <command>` | Command to run. Required. |
+
+### Output redaction
+
+`shk env run` keeps decrypted values out of the command's output when that output goes to a pipe, a file, or an AI coding agent. Every value that was `encrypted:` in the loaded files is replaced with `[REDACTED:<KEY>]` before `shk` forwards the bytes:
+
+```bash
+shk env run -- sh -c 'echo "$API_KEY"' | cat
+# [REDACTED:API_KEY]
+```
+
+Each stream (stdout, stderr) is decided on its own by `[env].redact_output` in `shk.toml` (default `auto`); `--redact` and `--no-redact` override it:
+
+| Setting | A stream is redacted when |
+|---------|---------------------------|
+| `auto` | it is not a terminal (a pipe or a redirect), or an AI coding agent runs the command: `CLAUDECODE`, `CURSOR_AGENT`, `GEMINI_CLI`, `CODEX_SANDBOX`, or `CODEX_SANDBOX_NETWORK_DISABLED` is set (non-empty and not `0`). Agents may run commands in a pseudo-terminal, which looks like a terminal. |
+| `always` | always (same as `--redact`) |
+| `never` | never (same as `--no-redact`) |
+
+- Only values that were encrypted are redacted. Values left in plaintext in the file (`NODE_ENV=development`) pass through, as do values shorter than 8 bytes; `shk` prints how many short values it skipped (never the values) on stderr.
+- Matching is exact on bytes and leftmost-longest. It works across read boundaries, on multi-line values (PEM keys), and on non-UTF-8 output. Only a trailing fragment that could still become a value is held back; everything else is forwarded immediately, so progress output does not stall.
+- A redacted stream reaches the command as a pipe, so tools that detect a terminal may turn off colors or progress bars. With `auto` this only happens for an agent on a terminal. When stdout and stderr lead to the same place (`2>&1`, one terminal), the command gets one pipe for both so their order is kept (Unix; on Windows they always get separate pipes).
+- Values live only in memory for the run, in buffers `shk` zeroizes. Nothing derived from them (hashes, lists of values) is written anywhere.
+- The exit code is the command's. While a redacted command runs, `shk` ignores Ctrl-C (`SIGINT`), which the terminal delivers to the command as well, so the command's last output is still redacted; `SIGTERM` sent to `shk` is forwarded to the command (Unix; on Windows, Ctrl-C handling is unchanged). After the command exits, `shk` forwards output until the pipes close, or until nothing has arrived for 1 second (a background process can keep a pipe open).
+
+Redaction is defence in depth against accidental leaks such as debug logs, stack traces, and config dumps. It does not stop a command that transforms a value (`base64`) or writes it somewhere other than stdout / stderr. `shk env dotenvx run` does not redact: the external `dotenvx` binary decrypts there, so `shk` never holds the values. Use `shk env run` when output may reach an AI agent.
+
 ## `shk env key`
 
 Register local decryption keys and show safe team handoff instructions without committing `.env.keys`.
@@ -782,7 +816,7 @@ shk env dotenvx delete --all
 
 This command group stores dotenvx private keys in the env secret store configured by `[env].secret_store` in `shk.toml`. The default backend is the OS keyring (macOS Keychain, Windows Credential Manager, or Linux Secret Service / keyutils depending on platform support). When `secret_store = "1password"`, the same keys are stored as tagged 1Password items in the configured vault.
 
-`import-keys` reads only `DOTENV_PRIVATE_KEY` and `DOTENV_PRIVATE_KEY_<ENV>` entries from a `.env.keys`-style file. Raw key values are never printed. `run` reads the stored keys for the current project and invokes `dotenvx run -- <command>` with those values present only in the child process environment. `delete` requires an explicit target: `--all`, `--key <DOTENV_PRIVATE_KEY*>`, or `--env <name>`.
+`import-keys` reads only `DOTENV_PRIVATE_KEY` and `DOTENV_PRIVATE_KEY_<ENV>` entries from a `.env.keys`-style file. Raw key values are never printed. `run` reads the stored keys for the current project and invokes `dotenvx run -- <command>` with those values present only in the child process environment. Its output is not redacted; [`shk env run`](#output-redaction) redacts decrypted values. `delete` requires an explicit target: `--all`, `--key <DOTENV_PRIVATE_KEY*>`, or `--env <name>`.
 
 There is intentionally no raw-key export under `shk env dotenvx` because printing or writing raw private keys defeats the purpose of moving `.env.keys` into the configured secret store. Use `shk env key export --instructions` for safe handoff guidance that does not print key material.
 
@@ -934,7 +968,7 @@ See [Uninstall](installation.md#uninstall) for removing managed hooks, skills, g
 
 In pre-hook mode, `shk` also runs an action guard before content scanning. It blocks sensitive file access, environment dump commands, destructive filesystem operations, direct database mutation commands, privilege or system changes, external transfer commands, and package manager operations when they are visible in the hook payload. For `--hook-mode opencode` it also blocks OpenCode 2.x Code Mode `execute` code that uses `fetch` (category `external_transfer`; allow it with `CodeMode(fetch)`). Tune this with `[action_guard]` in `shk.toml`; `--audit` remains non-blocking, while `--log-blocked` records only the action category.
 
-For shell commands the guard goes by arguments as well as command names. A dotenv file other than a template may only be handed to a short list of commands that do not print it (`ls`, `stat`, `test`, `touch`, `rm`, `chmod`, `echo`, `git add`, `git status`, `dotenvx`, `shk`, …); every other command with a dotenv argument is denied (including `git log -- .env`, `git grep .env`, and `tar --exclude=.env`), as is an input redirection from a dotenv file, a `tokens/*.json` file, or a shell history file (`< .env`). `git`, `dotenvx`, and `shk` are only on the list for subcommands that do not print the file (`git diff`, `git add -p`, `dotenvx get`, `shk mask` are denied), and the command behind `dotenvx run --` or `shk env run --` is checked on its own. Writing to a dotenv file through an output redirection (`> .env`) is not a read. A project tool that loads the file itself, such as `docker compose --env-file .env up`, needs an allow entry: `allow = ["Bash(docker compose --env-file .env up)"]`. A script handed to a shell in a heredoc or here-string is scanned like a `-c` argument. One handed to Python, Node, Ruby, Perl, or PHP that way (with no script file or `-m` / `-c` / `-e` on the command line, so the heredoc is the program and not its input) is denied when it names a dotenv file or prints the whole environment in a plain form (`print(os.environ)`, `console.log(process.env)`); reading, copying, or testing variables is allowed. A shell without a script that sits directly behind a pipe or reads a redirected file (`… | bash`, `… | (bash)`, `bash < file`) cannot be analysed and is denied. A tool call that names a target path (`path`, `file_path`, `paths`, a search tool's `glob` / `include`) counts as a read unless the payload looks like a write; when the payload does not say that it reads, only dotenv files, `tokens/*.json`, and shell history are denied, not the broader name patterns. The body of a patch tool call (Codex `apply_patch`) is file content and is not read as a command.
+For shell commands the guard goes by arguments as well as command names. A dotenv file other than a template may only be handed to a short list of commands that do not print it (`ls`, `stat`, `test`, `touch`, `rm`, `chmod`, `echo`, `git add`, `git status`, `dotenvx`, `shk`, …); every other command with a dotenv argument is denied (including `git log -- .env`, `git grep .env`, and `tar --exclude=.env`), as is an input redirection from a dotenv file, a `tokens/*.json` file, or a shell history file (`< .env`). `git`, `dotenvx`, and `shk` are only on the list for subcommands that do not print the file (`git diff`, `git add -p`, `dotenvx get`, `shk mask` are denied), and the command behind `dotenvx run --` or `shk env run --` is checked on its own. `shk env run --no-redact` is denied: it leaves decrypted values in the command's output (see [Output redaction](#output-redaction)). Writing to a dotenv file through an output redirection (`> .env`) is not a read. A project tool that loads the file itself, such as `docker compose --env-file .env up`, needs an allow entry: `allow = ["Bash(docker compose --env-file .env up)"]`. A script handed to a shell in a heredoc or here-string is scanned like a `-c` argument. One handed to Python, Node, Ruby, Perl, or PHP that way (with no script file or `-m` / `-c` / `-e` on the command line, so the heredoc is the program and not its input) is denied when it names a dotenv file or prints the whole environment in a plain form (`print(os.environ)`, `console.log(process.env)`); reading, copying, or testing variables is allowed. A shell without a script that sits directly behind a pipe or reads a redirected file (`… | bash`, `… | (bash)`, `bash < file`) cannot be analysed and is denied. A tool call that names a target path (`path`, `file_path`, `paths`, a search tool's `glob` / `include`) counts as a read unless the payload looks like a write; when the payload does not say that it reads, only dotenv files, `tokens/*.json`, and shell history are denied, not the broader name patterns. The body of a patch tool call (Codex `apply_patch`) is file content and is not read as a command.
 
 Action guard allow patterns apply to individual shell segments by default. A pattern for the first command does not implicitly allow later `&&`, `||`, pipe, or semicolon-separated commands; a compound allow must include the separators and cover the complete trusted command.
 

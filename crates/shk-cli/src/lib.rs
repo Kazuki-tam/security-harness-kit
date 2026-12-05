@@ -7,6 +7,7 @@ mod commands;
 mod deps_fetch;
 pub mod desktop_api;
 mod doctor;
+mod env_redact;
 mod env_store;
 mod exit;
 mod fs_atomic;

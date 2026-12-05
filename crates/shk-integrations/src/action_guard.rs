@@ -4839,15 +4839,22 @@ fn git_subcommand<'w>(arguments: &[&'w str]) -> Option<&'w str> {
 }
 
 /// True for a command that prints stored secrets: dotenvx subcommands that
-/// output decrypted values or keys, `shk … --reveal` and `shk env decrypt`.
+/// output decrypted values or keys, `shk … --reveal`, `shk env decrypt`, and
+/// `shk env run --no-redact` (decrypted values left in the command's output).
 fn secret_reveal_command(cmd: &str, words: &[&str]) -> bool {
     let arguments = words.get(1..).unwrap_or_default();
     match cmd {
         "dotenvx" => subcommand_word(arguments)
             .is_some_and(|subcommand| DOTENVX_REVEALING_SUBCOMMANDS.contains(&subcommand)),
         "shk" => {
+            // `shk`'s own options; what follows `--` is the command it runs.
+            let own = arguments
+                .iter()
+                .position(|word| *word == "--")
+                .map_or(arguments, |end| &arguments[..end]);
             arguments.contains(&"--reveal")
                 || (arguments.contains(&"env") && arguments.contains(&"decrypt"))
+                || (own.contains(&"env") && own.contains(&"run") && own.contains(&"--no-redact"))
         }
         _ => false,
     }
@@ -9668,6 +9675,14 @@ mod tests {
             ("dotenvx get", "secret_dump_command"),
             ("shk env key show --reveal", "secret_dump_command"),
             (
+                "shk env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "shk env run -f .env.production --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            (
                 "shk env decrypt -f .env -o /dev/stdout",
                 "secret_dump_command",
             ),
@@ -9698,6 +9713,9 @@ mod tests {
             "caffeinate -t 60 ls .env",
             "watch -n 1 ls .env",
             "shk env run -- npm start",
+            "shk env run --redact -- npm start",
+            // An option of the command that `shk` runs, not of `shk`.
+            "shk env run -- my-tool --no-redact",
             "find . -name .env",
             "cat .env.example",
             "dotenvx run -f .env -- npm start",

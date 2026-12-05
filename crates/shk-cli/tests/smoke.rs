@@ -5964,6 +5964,38 @@ fn env_run_help_is_registered() {
     assert!(stdout.contains("--file"), "{stdout}");
     assert!(stdout.contains("--env"), "{stdout}");
     assert!(stdout.contains("--key"), "{stdout}");
+    assert!(stdout.contains("--redact"), "{stdout}");
+    assert!(stdout.contains("--no-redact"), "{stdout}");
+}
+
+#[test]
+fn env_run_rejects_redact_with_no_redact() {
+    let out = shk_cmd()
+        .args(["env", "run", "--redact", "--no-redact", "--", "true"])
+        .output()
+        .expect("env run");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[test]
+fn env_run_rejects_unknown_redact_output_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("shk.toml"),
+        "[env]\nredact_output = \"sometimes\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(".env"), "APP_MODE=demo\n").unwrap();
+    let out = shk_cmd()
+        .current_dir(dir.path())
+        .args(["env", "run", "--", "true"])
+        .output()
+        .expect("env run");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("redact_output"), "{stderr}");
 }
 
 #[test]

@@ -120,6 +120,7 @@ confirm = true
 # [env]
 # secret_store = "keyring" # keyring | 1password
 # project_id = "acme/backend-api" # required when secret_store = "1password"
+# redact_output = "auto" # auto | always | never: redact decrypted values in `shk env run` output
 # [env.onepassword]
 # vault = "shk-project-keys" # required when secret_store = "1password"
 ```
@@ -255,6 +256,7 @@ vault = "shk-project-keys"        # required before using or migrating to 1Passw
 | `env.secret_store` | `"keyring"` | Backend for native env keys, imported dotenvx keys, and pseudonymize keys. Supported values: `keyring`, `1password`. |
 | `env.project_id` | unset | Required when `secret_store = "1password"`. Stable, machine-independent project label used in 1Password item titles. Must not contain `:` or leading/trailing whitespace. `shk doctor env` can suggest a value from `git remote get-url origin` or the repository directory name. |
 | `env.onepassword.vault` | unset | Required when `secret_store = "1password"`. Vault name passed to the 1Password CLI (`op`). |
+| `env.redact_output` | `"auto"` | When `shk env run` replaces encrypted values in the command's stdout / stderr with `[REDACTED:<KEY>]`. `auto`: a stream that is not a terminal, and every stream when an AI coding agent runs the command. `always`: every stream. `never`: no stream. `--redact` / `--no-redact` override it. See [Output redaction](commands.md#output-redaction). |
 
 1Password item titles follow `shk:{project_id}:{segment}:{key}` where `{segment}` is `env` for native keys (`shk env encrypt`, `shk env key import`), `dotenvx` for imported dotenvx keys, or `pseudonymize` for `shk mask --pseudonymize` keys. Items are tagged `shk`. Raw key values never appear in `shk.toml`, JSON reports, or `.shk/audit.log`.
 
