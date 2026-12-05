@@ -5,7 +5,8 @@ use crate::args::{
 #[cfg(unix)]
 use crate::env_redact::reraise;
 use crate::env_redact::{
-    MIN_REDACT_LEN, OutputContext, RedactionSet, effective_setting, plan_streams, run_redacted,
+    MIN_REDACT_LEN, OutputContext, RedactionSet, effective_setting, notice, plan_streams,
+    run_redacted,
 };
 use crate::env_store::{
     EnvStores, ProjectIdentity, SecretStore, open_env_stores, open_pseudonymize_store,
@@ -248,7 +249,8 @@ fn run_with_output(
 ) -> Result<()> {
     let (project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     let (policy, _) = Policy::load_from_dir(&project_root)?;
-    let configured = policy.env_redact_output()?;
+    // Before any key is read: a mistyped setting fails early.
+    let setting = effective_setting(args.redact, args.no_redact, || policy.env_redact_output())?;
     let mut key_materials = read_native_env_run_keys(
         stores.native.as_ref(),
         stores.dotenvx.as_ref(),
@@ -261,11 +263,10 @@ fn run_with_output(
     }
 
     if args.no_redact {
-        eprintln!(
-            "shk env run: output redaction is off (--no-redact); decrypted values can appear in the command's output"
-        );
+        notice(format_args!(
+            "output redaction is off (--no-redact); decrypted values can appear in the command's output"
+        ));
     }
-    let setting = effective_setting(args.redact, args.no_redact, configured);
     let plan = plan_streams(setting, output);
     let redaction = RedactionSet::new(encrypted_values);
     // Not into stderr that a script captures or compares; an agent is told,
@@ -274,10 +275,10 @@ fn run_with_output(
         && redaction.skipped_short() > 0
         && (output.stderr_is_terminal || output.agent_detected)
     {
-        eprintln!(
-            "shk env run: {} encrypted value(s) shorter than {MIN_REDACT_LEN} bytes are not redacted",
+        notice(format_args!(
+            "{} encrypted value(s) shorter than {MIN_REDACT_LEN} bytes are not redacted",
             redaction.skipped_short()
-        );
+        ));
     }
 
     let context = || format!("run `{}`", args.command.join(" "));
@@ -289,10 +290,10 @@ fn run_with_output(
         // Output that is data for a file or another program has changed:
         // say so, since nothing else marks the run as different.
         if exit.replaced > 0 {
-            eprintln!(
-                "shk env run: replaced {} occurrence(s) of encrypted values in the command's output with [REDACTED:<KEY>]",
+            notice(format_args!(
+                "replaced {} occurrence(s) of encrypted values in the command's output with [REDACTED:<KEY>]",
                 exit.replaced
-            );
+            ));
         }
         #[cfg(unix)]
         if let Some(signal) = exit.signal_to_reraise() {

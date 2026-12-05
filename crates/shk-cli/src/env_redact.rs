@@ -35,9 +35,9 @@ pub(crate) const AGENT_ENV_VARS: &[&str] = &[
 
 const READ_CHUNK: usize = 8192;
 
-/// How long `shk` keeps forwarding after the command died of a signal that
-/// `shk` passed on, before it ends with that signal itself. A process the
-/// command started in the background may hold the pipes open for good.
+/// How long `shk` keeps forwarding after the command ended, when `shk` was
+/// sent `SIGINT` / `SIGTERM` while it ran, before `shk` ends too. A process
+/// the command started in the background may hold the pipes open for good.
 #[cfg(unix)]
 const SIGNAL_DRAIN: Duration = Duration::from_secs(1);
 
@@ -236,19 +236,26 @@ impl<'a> StreamRedactor<'a> {
     }
 }
 
-/// `--redact` / `--no-redact` win over `[env].redact_output`.
-pub(crate) fn effective_setting(
+/// `--redact` / `--no-redact` win over `[env].redact_output`, which is only
+/// read (and so only has to be valid) when neither is given.
+pub(crate) fn effective_setting<E>(
     redact: bool,
     no_redact: bool,
-    config: RedactOutput,
-) -> RedactOutput {
+    config: impl FnOnce() -> Result<RedactOutput, E>,
+) -> Result<RedactOutput, E> {
     if redact {
-        RedactOutput::Always
+        Ok(RedactOutput::Always)
     } else if no_redact {
-        RedactOutput::Never
+        Ok(RedactOutput::Never)
     } else {
-        config
+        config()
     }
+}
+
+/// Prints a line of `shk`'s own on stderr. A stderr that cannot be written
+/// (its reader is gone) must not end the run, as `eprintln!` would.
+pub(crate) fn notice(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "shk env run: {message}");
 }
 
 /// Which of the child's streams go through the redactor.
@@ -450,8 +457,8 @@ pub(crate) fn reraise(signal: libc::c_int) {
 /// pipe keeps `shk` forwarding (and redacting) its output. Returning earlier
 /// would close the pipe under that process, which then fails or dies on its
 /// next write. `shk` says so on stderr once, [`HELD_NOTICE_AFTER`] the exit.
-/// When the command died of a signal that `shk` passed on, it waits for the
-/// pipes at most [`SIGNAL_DRAIN`], so `shk` ends when asked to.
+/// When `shk` received `SIGINT` / `SIGTERM` while the command ran, it waits
+/// for the pipes at most [`SIGNAL_DRAIN`], so `shk` ends when asked to.
 pub(crate) fn run_redacted(
     cmd: Command,
     set: Arc<RedactionSet>,
@@ -460,10 +467,10 @@ pub(crate) fn run_redacted(
     stderr: Box<dyn Write + Send>,
 ) -> io::Result<RedactedExit> {
     run_redacted_with(cmd, set, plan, stdout, stderr, HELD_NOTICE_AFTER, || {
-        eprintln!(
-            "shk env run: the command has exited, but a process it started still holds its output open; \
+        notice(format_args!(
+            "the command has exited, but a process it started still holds its output open; \
              forwarding until that process closes it or exits (redirect its output to return at once)"
-        );
+        ));
     })
 }
 
@@ -577,13 +584,15 @@ fn run_redacted_with(
         signals.finish()
     };
     let status = child.wait()?;
+    // `shk` outlived a signal that asked it to stop, and the command has
+    // now ended, of that signal or after handling it.
     #[cfg(unix)]
-    let ending_with_signal = signal_to_reraise(&status, &received).is_some();
+    let asked_to_stop = !received.is_empty();
     #[cfg(not(unix))]
-    let ending_with_signal = false;
-    if ending_with_signal {
+    let asked_to_stop = false;
+    if asked_to_stop {
         // A pump still running after this is left behind: `shk` is about to
-        // end with the signal.
+        // end.
         #[cfg(unix)]
         pumps_end(Some(SIGNAL_DRAIN));
     } else {
@@ -1201,18 +1210,26 @@ mod tests {
 
     #[test]
     fn flags_override_config() {
+        let config = |setting| move || Ok::<_, String>(setting);
         assert_eq!(
-            effective_setting(true, false, RedactOutput::Never),
-            RedactOutput::Always
+            effective_setting(true, false, config(RedactOutput::Never)),
+            Ok(RedactOutput::Always)
         );
         assert_eq!(
-            effective_setting(false, true, RedactOutput::Always),
-            RedactOutput::Never
+            effective_setting(false, true, config(RedactOutput::Always)),
+            Ok(RedactOutput::Never)
         );
         assert_eq!(
-            effective_setting(false, false, RedactOutput::Always),
-            RedactOutput::Always
+            effective_setting(false, false, config(RedactOutput::Always)),
+            Ok(RedactOutput::Always)
         );
+        // An invalid configured value only matters when it is used.
+        let invalid = || Err::<RedactOutput, _>("invalid");
+        assert_eq!(
+            effective_setting(true, false, invalid),
+            Ok(RedactOutput::Always)
+        );
+        assert_eq!(effective_setting(false, false, invalid), Err("invalid"));
     }
 
     #[test]
@@ -1576,6 +1593,10 @@ mod tests {
     const TRAPPING: &str = "trap 'echo \"INT $DEMO_VALUE\"; exit 3' INT; \
                             trap 'echo \"TERM $DEMO_VALUE\"; exit 4' TERM; \
                             touch \"$READY\"; sleep 10 >/dev/null 2>&1 & wait";
+    /// Handles the signal and exits while a background process holds the pipe.
+    #[cfg(unix)]
+    const TRAPPING_WITH_ORPHAN: &str = "trap 'echo \"TERM $DEMO_VALUE\"; exit 4' TERM; \
+                                        sleep 30 & touch \"$READY\"; wait";
     /// Dies of the signal while a background process holds the pipe.
     #[cfg(unix)]
     const ORPHANING: &str = "sleep 30 & echo \"up $DEMO_VALUE\"; touch \"$READY\"; sleep 30";
@@ -1675,6 +1696,18 @@ mod tests {
             signal_case(libc::SIGTERM, ORPHANING),
             format!(
                 "None [{0}] Some({0}) up [REDACTED:DEMO_VALUE]\n",
+                libc::SIGTERM
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handled_signal_does_not_wait_for_a_background_process() {
+        assert_eq!(
+            signal_case(libc::SIGTERM, TRAPPING_WITH_ORPHAN),
+            format!(
+                "Some(4) [{}] None TERM [REDACTED:DEMO_VALUE]\n",
                 libc::SIGTERM
             )
         );
