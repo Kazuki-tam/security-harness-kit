@@ -3,8 +3,11 @@ use crate::args::{
     EnvKeyExportArgs, EnvKeyImportArgs, EnvKeyMigrateArgs, EnvRunArgs,
 };
 use crate::env_redact::{
-    MIN_REDACT_LEN, OutputContext, RedactionSet, effective_setting, plan_streams, run_redacted,
+    DrainLimits, MIN_REDACT_LEN, OutputContext, RedactionSet, effective_setting, plan_streams,
+    run_redacted,
 };
+#[cfg(unix)]
+use crate::env_redact::{reraise, signal_to_reraise};
 use crate::env_store::{
     EnvStores, ProjectIdentity, SecretStore, open_env_stores, open_pseudonymize_store,
     with_secret_store_lock,
@@ -272,12 +275,27 @@ fn run_with_output(
         );
     }
 
+    let context = || format!("run `{}`", args.command.join(" "));
     let status = if plan.any() && !redaction.is_empty() {
-        run_redacted(cmd, std::sync::Arc::new(redaction), plan, stdout, stderr)
+        let status = run_redacted(
+            cmd,
+            std::sync::Arc::new(redaction),
+            plan,
+            stdout,
+            stderr,
+            DrainLimits::default(),
+        )
+        .with_context(context)?;
+        // `shk` outlived a SIGINT / SIGTERM to let the command finish; end
+        // the way the command did, as `shk` would have without redaction.
+        #[cfg(unix)]
+        if let Some(signal) = signal_to_reraise(&status) {
+            reraise(signal);
+        }
+        status
     } else {
-        cmd.status()
-    }
-    .with_context(|| format!("run `{}`", args.command.join(" ")))?;
+        cmd.status().with_context(context)?
+    };
     if !status.success() {
         return Err(CliExit::silent(status.code().unwrap_or(2)).into());
     }

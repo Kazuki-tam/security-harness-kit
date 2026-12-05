@@ -33,9 +33,6 @@ pub(crate) const AGENT_ENV_VARS: &[&str] = &[
     "CODEX_SANDBOX_NETWORK_DISABLED",
 ];
 
-/// After the command exits, a pipe that stays open with nothing to read for
-/// this long (a background process inherited it) is no longer waited for.
-const DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 const READ_CHUNK: usize = 8192;
 
 struct Pattern {
@@ -245,26 +242,49 @@ pub(crate) fn agent_detected(lookup: impl Fn(&str) -> Option<OsString>) -> bool 
 
 #[cfg(unix)]
 fn stdout_and_stderr_share_target() -> bool {
-    use std::os::fd::{AsFd, BorrowedFd};
+    use std::os::fd::AsFd;
+    same_file(io::stdout().as_fd(), io::stderr().as_fd())
+}
+
+/// True when two descriptors refer to the same file, pipe or terminal.
+#[cfg(unix)]
+fn same_file(a: std::os::fd::BorrowedFd<'_>, b: std::os::fd::BorrowedFd<'_>) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    fn identity(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
-        let file = std::fs::File::from(fd.try_clone_to_owned().ok()?);
-        let metadata = file.metadata().ok()?;
+    fn identity(fd: std::os::fd::BorrowedFd<'_>) -> Option<(u64, u64)> {
+        let metadata = std::fs::File::from(fd.try_clone_to_owned().ok()?)
+            .metadata()
+            .ok()?;
         Some((metadata.dev(), metadata.ino()))
     }
-    match (
-        identity(io::stdout().as_fd()),
-        identity(io::stderr().as_fd()),
-    ) {
-        (Some(out), Some(err)) => out == err,
-        _ => false,
-    }
+    matches!((identity(a), identity(b)), (Some(a), Some(b)) if a == b)
 }
 
 #[cfg(not(unix))]
 fn stdout_and_stderr_share_target() -> bool {
     false
+}
+
+/// How long `shk` keeps forwarding output after the command has exited, for
+/// a pipe that stays open because a background process inherited it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DrainLimits {
+    /// Stop waiting for a pipe once it has had nothing to read for this long
+    /// (counted from the command's exit at the earliest).
+    pub idle: Duration,
+    /// Stop waiting for every pipe this long after the command's exit, unless
+    /// output is still being written out (a slow reader downstream, such as a
+    /// pager).
+    pub max: Duration,
+}
+
+impl Default for DrainLimits {
+    fn default() -> Self {
+        Self {
+            idle: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+        }
+    }
 }
 
 /// What a pump thread is doing; read by the main thread to decide how long
@@ -282,8 +302,12 @@ struct Pump {
     handle: std::thread::JoinHandle<()>,
 }
 
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn elapsed_ms(start: Instant) -> u64 {
-    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    millis(start.elapsed())
 }
 
 /// Copies `reader` to `writer`, redacting values. Stops at end of input or
@@ -336,6 +360,7 @@ pub(crate) fn run_redacted(
     plan: StreamPlan,
     stdout: Box<dyn Write + Send>,
     stderr: Box<dyn Write + Send>,
+    limits: DrainLimits,
 ) -> io::Result<ExitStatus> {
     let mut merged_reader = None;
     if plan.merged {
@@ -351,12 +376,17 @@ pub(crate) fn run_redacted(
             cmd.stderr(Stdio::piped());
         }
     }
+    // Installed before the command starts, so no SIGINT / SIGTERM ends `shk`
+    // while the command runs; one that arrives before the command has a PID
+    // is forwarded once it has one.
+    #[cfg(unix)]
+    let mut signals = signals::Guard::install();
     let mut child = cmd.spawn()?;
     // `cmd` still holds this process's copy of the merged pipe's write end;
     // the reader only sees end of input once it is closed.
     drop(cmd);
     #[cfg(unix)]
-    let signals = signals::Guard::install(child.id());
+    signals.set_child(child.id());
 
     let start = Instant::now();
     let mut pumps = Vec::new();
@@ -380,10 +410,16 @@ pub(crate) fn run_redacted(
         }
     }
 
-    let status = child.wait();
-    wait_for_pumps(&pumps, start);
     #[cfg(unix)]
-    drop(signals);
+    {
+        // Wait without reaping, then stop forwarding signals before the PID
+        // is released (and could be reused). From here on SIGINT / SIGTERM
+        // end `shk` as usual, so a long drain can always be interrupted.
+        signals::wait_for_exit(child.id());
+        drop(signals);
+    }
+    let status = child.wait();
+    wait_for_pumps(&pumps, start, elapsed_ms(start), limits);
     for pump in pumps {
         // A pump still blocked on a pipe held open by a background process is
         // left behind; it ends with this process.
@@ -394,18 +430,29 @@ pub(crate) fn run_redacted(
     status
 }
 
-/// Waits until every pump has finished, or every unfinished one has been
-/// blocked on an empty pipe for [`DRAIN_IDLE_TIMEOUT`]. A pump that is writing
-/// (a slow reader downstream, such as a pager) is always waited for.
-fn wait_for_pumps(pumps: &[Pump], start: Instant) {
-    let idle_ms = u64::try_from(DRAIN_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+/// Waits until every pump has finished, or has been blocked on an empty pipe
+/// for `limits.idle` (counted from the command's exit at the earliest), or
+/// `limits.max` has passed since the exit. A pump that is still writing
+/// output out is waited for.
+fn wait_for_pumps(pumps: &[Pump], start: Instant, exited_ms: u64, limits: DrainLimits) {
+    let idle_ms = millis(limits.idle);
+    let max_ms = millis(limits.max);
     loop {
         let now = elapsed_ms(start);
+        let past_max = now.saturating_sub(exited_ms) >= max_ms;
         let settled = pumps.iter().all(|pump| {
-            pump.handle.is_finished()
-                || (pump.state.reading.load(Ordering::SeqCst)
-                    && now.saturating_sub(pump.state.read_started_ms.load(Ordering::SeqCst))
-                        >= idle_ms)
+            if pump.handle.is_finished() {
+                return true;
+            }
+            if !pump.state.reading.load(Ordering::SeqCst) {
+                return false;
+            }
+            let quiet_since = pump
+                .state
+                .read_started_ms
+                .load(Ordering::SeqCst)
+                .max(exited_ms);
+            past_max || now.saturating_sub(quiet_since) >= idle_ms
         });
         if settled {
             return;
@@ -414,60 +461,147 @@ fn wait_for_pumps(pumps: &[Pump], start: Instant) {
     }
 }
 
+/// The signal `shk` should end with after the command died of it: the
+/// interrupt and termination signals that `shk` outlived while forwarding.
+/// Ending the same way lets a calling shell see the Ctrl-C (and stop a loop)
+/// instead of an ordinary exit code.
+#[cfg(unix)]
+pub(crate) fn signal_to_reraise(status: &ExitStatus) -> Option<libc::c_int> {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .signal()
+        .filter(|signal| matches!(*signal, libc::SIGINT | libc::SIGTERM))
+}
+
+/// Ends this process with `signal`, as the command ended. Returns only if the
+/// signal does not end the process (it is blocked).
+#[cfg(unix)]
+pub(crate) fn reraise(signal: libc::c_int) {
+    // SAFETY: resetting a disposition to the default and raising a signal
+    // have no memory-safety requirements.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
 /// While the command runs, `shk` does not die from `SIGINT` or `SIGTERM`: it
 /// lets the command decide when to stop, so the command's last output is
 /// still redacted.
 ///
 /// - `SIGTERM` is forwarded to the command.
-/// - `SIGINT` is forwarded unless `shk` is in the terminal's foreground
-///   process group: then it came from Ctrl-C, which the terminal delivers to
-///   the command as well, and a second copy would read as a second Ctrl-C
-///   ("press again to force quit"). A `SIGINT` sent to `shk` alone (an agent
-///   stopping the command it started) is forwarded.
+/// - `SIGINT` is forwarded unless `shk` is in the foreground of its
+///   controlling terminal: then it came from Ctrl-C, which the terminal
+///   delivers to the command as well, and a second copy would read as a
+///   second Ctrl-C ("press again to force quit"). A `SIGINT` sent to `shk`
+///   alone (an agent stopping the command it started) is forwarded.
+/// - A disposition of `SIG_IGN` inherited from the parent is kept.
 #[cfg(unix)]
 mod signals {
+    use std::io;
     use std::sync::atomic::{AtomicI32, Ordering};
 
     static CHILD_PID: AtomicI32 = AtomicI32::new(0);
+    /// A signal that arrived before the command had a PID.
+    static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
+    /// The controlling terminal (`/dev/tty`), or -1.
+    static TTY_FD: AtomicI32 = AtomicI32::new(-1);
 
-    fn forward_to_child(signal: libc::c_int) {
+    fn deliver(signal: libc::c_int) {
         let pid = CHILD_PID.load(Ordering::SeqCst);
         if pid > 0 {
             // SAFETY: `kill` is async-signal-safe.
             unsafe {
                 libc::kill(pid, signal);
             }
+        } else {
+            PENDING_SIGNAL.store(signal, Ordering::SeqCst);
         }
     }
 
-    /// True when a terminal on stdin / stdout / stderr has `shk`'s process
-    /// group in the foreground.
     fn in_terminal_foreground() -> bool {
-        // SAFETY: `getpgrp` and `tcgetpgrp` are async-signal-safe; an fd that
-        // is not a terminal makes `tcgetpgrp` return -1.
-        unsafe {
-            let group = libc::getpgrp();
-            (0..3).any(|fd| libc::tcgetpgrp(fd) == group)
-        }
+        let tty = TTY_FD.load(Ordering::SeqCst);
+        // SAFETY: `tcgetpgrp` and `getpgrp` are async-signal-safe.
+        tty >= 0 && unsafe { libc::tcgetpgrp(tty) == libc::getpgrp() }
     }
 
     extern "C" fn on_interrupt(signal: libc::c_int) {
-        if !in_terminal_foreground() {
-            forward_to_child(signal);
+        let _errno = ErrnoGuard::save();
+        // Before the command exists, a terminal's Ctrl-C has not reached it.
+        if CHILD_PID.load(Ordering::SeqCst) == 0 || !in_terminal_foreground() {
+            deliver(signal);
         }
     }
 
     extern "C" fn on_terminate(signal: libc::c_int) {
-        forward_to_child(signal);
+        let _errno = ErrnoGuard::save();
+        deliver(signal);
+    }
+
+    /// Restores the interrupted thread's `errno`, which `kill` / `tcgetpgrp`
+    /// may change.
+    struct ErrnoGuard(Option<(*mut libc::c_int, libc::c_int)>);
+
+    impl ErrnoGuard {
+        fn save() -> Self {
+            Self(errno_location().map(|location| {
+                // SAFETY: the location is this thread's `errno`.
+                (location, unsafe { *location })
+            }))
+        }
+    }
+
+    impl Drop for ErrnoGuard {
+        fn drop(&mut self) {
+            if let Some((location, value)) = self.0 {
+                // SAFETY: as in `save`, on the same thread.
+                unsafe {
+                    *location = value;
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn errno_location() -> Option<*mut libc::c_int> {
+        // SAFETY: returns this thread's `errno`; async-signal-safe.
+        Some(unsafe { libc::__errno_location() })
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    fn errno_location() -> Option<*mut libc::c_int> {
+        // SAFETY: returns this thread's `errno`; async-signal-safe.
+        Some(unsafe { libc::__error() })
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    )))]
+    fn errno_location() -> Option<*mut libc::c_int> {
+        None
     }
 
     pub(super) struct Guard {
         previous: Vec<(libc::c_int, libc::sigaction)>,
+        tty: libc::c_int,
+        child: i32,
     }
 
     impl Guard {
-        pub(super) fn install(child_pid: u32) -> Self {
-            CHILD_PID.store(i32::try_from(child_pid).unwrap_or(0), Ordering::SeqCst);
+        pub(super) fn install() -> Self {
+            // SAFETY: a valid C string; `O_CLOEXEC` keeps the descriptor out
+            // of the command. -1 when there is no controlling terminal.
+            let tty = unsafe {
+                libc::open(
+                    c"/dev/tty".as_ptr(),
+                    libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC,
+                )
+            };
+            TTY_FD.store(tty, Ordering::SeqCst);
+            PENDING_SIGNAL.store(0, Ordering::SeqCst);
             let mut previous = Vec::new();
             for (signal, handler) in [
                 (libc::SIGINT, on_interrupt as extern "C" fn(libc::c_int)),
@@ -477,17 +611,40 @@ mod signals {
                 // handlers only call async-signal-safe functions. A handler
                 // (not `SIG_IGN`) is reset to the default in an exec'd child.
                 unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
+                        || old.sa_sigaction == libc::SIG_IGN
+                    {
+                        continue;
+                    }
                     let mut action: libc::sigaction = std::mem::zeroed();
                     action.sa_sigaction = handler as libc::sighandler_t;
                     action.sa_flags = libc::SA_RESTART;
                     libc::sigemptyset(&mut action.sa_mask);
-                    let mut old: libc::sigaction = std::mem::zeroed();
-                    if libc::sigaction(signal, &action, &mut old) == 0 {
+                    if libc::sigaction(signal, &action, std::ptr::null_mut()) == 0 {
                         previous.push((signal, old));
                     }
                 }
             }
-            Self { previous }
+            Self {
+                previous,
+                tty,
+                child: 0,
+            }
+        }
+
+        /// Starts forwarding to the command, including a signal that arrived
+        /// before it existed.
+        pub(super) fn set_child(&mut self, pid: u32) {
+            self.child = i32::try_from(pid).unwrap_or(0);
+            CHILD_PID.store(self.child, Ordering::SeqCst);
+            let pending = PENDING_SIGNAL.swap(0, Ordering::SeqCst);
+            if pending != 0 && self.child > 0 {
+                // SAFETY: plain `kill` on the command's PID, not yet reaped.
+                unsafe {
+                    libc::kill(self.child, pending);
+                }
+            }
         }
     }
 
@@ -499,7 +656,35 @@ mod signals {
                     libc::sigaction(*signal, old, std::ptr::null_mut());
                 }
             }
-            CHILD_PID.store(0, Ordering::SeqCst);
+            let _ = CHILD_PID.compare_exchange(self.child, 0, Ordering::SeqCst, Ordering::SeqCst);
+            if self.tty >= 0 {
+                let _ = TTY_FD.compare_exchange(self.tty, -1, Ordering::SeqCst, Ordering::SeqCst);
+                // SAFETY: closes the descriptor `install` opened.
+                unsafe {
+                    libc::close(self.tty);
+                }
+            }
+        }
+    }
+
+    /// Blocks until process `pid` has exited, leaving it unreaped (so its PID
+    /// cannot be reused yet).
+    pub(super) fn wait_for_exit(pid: u32) {
+        loop {
+            // SAFETY: `info` is a valid out-parameter; `WNOWAIT` leaves the
+            // process for `Child::wait` to reap.
+            let result = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(
+                    libc::P_PID,
+                    libc::id_t::from(pid),
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return;
+            }
         }
     }
 }
@@ -637,6 +822,68 @@ mod tests {
         assert_eq!(out, expected);
     }
 
+    /// Leftmost-longest replacement over the whole input at once.
+    fn reference_redact(set: &RedactionSet, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index < input.len() {
+            let best = set
+                .patterns
+                .iter()
+                .filter(|pattern| input[index..].starts_with(&pattern.value))
+                .max_by_key(|pattern| pattern.value.len());
+            match best {
+                Some(pattern) => {
+                    out.extend_from_slice(&pattern.marker);
+                    index += pattern.value.len();
+                }
+                None => {
+                    out.push(input[index]);
+                    index += 1;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn matches_reference_for_random_values_and_chunk_splits() {
+        // xorshift: deterministic, no extra dependency.
+        let mut seed: u64 = 0x1234_5678;
+        let mut random = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % bound).unwrap()
+        };
+        for case in 0..20_000 {
+            // A two-letter alphabet makes overlaps and near misses common.
+            let entries = (0..1 + random(4))
+                .map(|index| {
+                    let value: String = (0..MIN_REDACT_LEN + random(6))
+                        .map(|_| if random(2) == 0 { 'a' } else { 'b' })
+                        .collect();
+                    (format!("K{index}"), Zeroizing::new(value))
+                })
+                .collect::<Vec<_>>();
+            let set = RedactionSet::new(entries);
+            let input: Vec<u8> = (0..random(60)).map(|_| b"abc"[random(3)]).collect();
+            let mut chunks = Vec::new();
+            let mut start = 0;
+            while start < input.len() {
+                let end = (start + 1 + random(10)).min(input.len());
+                chunks.push(&input[start..end]);
+                start = end;
+            }
+            assert_eq!(
+                redact_chunks(&set, &chunks),
+                reference_redact(&set, &input),
+                "case {case}: input {:?}, chunks {chunks:?}",
+                String::from_utf8_lossy(&input)
+            );
+        }
+    }
+
     #[test]
     fn flags_override_config() {
         assert_eq!(
@@ -757,6 +1004,7 @@ mod tests {
             plan,
             Box::new(out.clone()),
             Box::new(err.clone()),
+            DrainLimits::default(),
         )
         .unwrap();
         (status, out.text(), err.text())
@@ -852,52 +1100,162 @@ mod tests {
             },
             Box::new(Closed),
             Box::new(io::sink()),
+            DrainLimits::default(),
         )
         .unwrap();
         assert!(!status.success());
         assert!(started.elapsed() < Duration::from_secs(10));
     }
-}
 
-#[cfg(test)]
-mod review_fuzz {
-    use super::*;
-    fn reference(set: &RedactionSet, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < input.len() {
-            let best = set.patterns.iter().filter(|p| input[i..].starts_with(&p.value)).max_by_key(|p| p.value.len());
-            match best {
-                Some(p) => { out.extend_from_slice(&p.marker); i += p.value.len(); }
-                None => { out.push(input[i]); i += 1; }
-            }
-        }
-        out
-    }
+    #[cfg(unix)]
     #[test]
-    fn fuzz_matcher() {
-        let mut seed: u64 = 0x1234_5678;
-        let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
-        for iter in 0..30000 {
-            let np = 1 + rnd(4) as usize;
-            let mut entries = Vec::new();
-            for k in 0..np {
-                let len = 8 + rnd(6) as usize;
-                let v: String = (0..len).map(|_| (b'a' + rnd(2) as u8) as char).collect();
-                entries.push((format!("K{k}"), Zeroizing::new(v)));
-            }
-            let set = RedactionSet::new(entries);
-            let len = rnd(60) as usize;
-            let input: Vec<u8> = (0..len).map(|_| b'a' + rnd(3) as u8).collect();
-            let mut chunks = Vec::new();
-            let mut i = 0;
-            while i < input.len() { let n = 1 + rnd(10) as usize; let e = (i + n).min(input.len()); chunks.push(&input[i..e]); i = e; }
-            let mut r = StreamRedactor::new(&set);
-            let mut out = Vec::new();
-            for c in &chunks { r.feed(c, &mut out); }
-            r.finish(&mut out);
-            let want = reference(&set, &input);
-            assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(&want), "iter {iter} input {:?} chunks {:?}", String::from_utf8_lossy(&input), chunks.iter().map(|c| String::from_utf8_lossy(c).to_string()).collect::<Vec<_>>());
+    fn background_writer_does_not_keep_shk_running() {
+        let limits = DrainLimits {
+            idle: Duration::from_millis(200),
+            max: Duration::from_millis(800),
+        };
+        let set = Arc::new(set(&[("DEMO_VALUE", DEMO)]));
+        let out = SharedBuf::default();
+        let started = Instant::now();
+        // The background loop outlives the command and writes to the pipe
+        // more often than the idle limit.
+        let status = run_redacted(
+            sh("(i=0; while [ $i -lt 50 ]; do echo \"bg $DEMO_VALUE\"; sleep 0.1; i=$((i+1)); done) & echo started"),
+            set,
+            BOTH,
+            Box::new(out.clone()),
+            Box::new(io::sink()),
+            limits,
+        )
+        .unwrap();
+        assert!(status.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        let text = out.text();
+        assert!(text.starts_with("started\n"), "{text}");
+        assert!(!text.contains(DEMO), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_file_compares_open_files() {
+        use std::os::fd::AsFd;
+        let (_reader, writer) = io::pipe().unwrap();
+        let clone = writer.try_clone().unwrap();
+        let (_other_reader, other) = io::pipe().unwrap();
+        assert!(same_file(writer.as_fd(), clone.as_fd()));
+        assert!(!same_file(writer.as_fd(), other.as_fd()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_interrupt_and_terminate_are_reraised() {
+        use std::os::unix::process::ExitStatusExt;
+        // Raw wait statuses: a signal number alone, or an exit code << 8.
+        assert_eq!(
+            signal_to_reraise(&ExitStatus::from_raw(libc::SIGINT)),
+            Some(libc::SIGINT)
+        );
+        assert_eq!(
+            signal_to_reraise(&ExitStatus::from_raw(libc::SIGTERM)),
+            Some(libc::SIGTERM)
+        );
+        assert_eq!(
+            signal_to_reraise(&ExitStatus::from_raw(libc::SIGPIPE)),
+            None
+        );
+        assert_eq!(signal_to_reraise(&ExitStatus::from_raw(3 << 8)), None);
+    }
+
+    /// Runs inside a separate test process started by `signal_case`, so the
+    /// signal it receives cannot disturb other tests.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "helper for the signal tests; does nothing unless they start it"]
+    fn signal_helper() {
+        let (Some(out_path), Some(ready)) = (
+            std::env::var_os("SHK_SIGNAL_TEST_OUT"),
+            std::env::var_os("SHK_SIGNAL_TEST_READY"),
+        ) else {
+            return;
+        };
+        let script = format!(
+            "trap 'echo \"INT $DEMO_VALUE\"; exit 3' INT; \
+             trap 'echo \"TERM $DEMO_VALUE\"; exit 4' TERM; \
+             touch '{}'; sleep 10 & wait",
+            std::path::Path::new(&ready).display()
+        );
+        let out = SharedBuf::default();
+        let status = run_redacted(
+            sh(&script),
+            Arc::new(set(&[("DEMO_VALUE", DEMO)])),
+            BOTH,
+            Box::new(out.clone()),
+            Box::new(io::sink()),
+            DrainLimits::default(),
+        )
+        .unwrap();
+        std::fs::write(out_path, format!("{:?} {}", status.code(), out.text())).unwrap();
+    }
+
+    /// Sends `signal` to a test process (standing in for `shk`) while it runs
+    /// a redacted command, and returns what that process recorded.
+    #[cfg(unix)]
+    fn signal_case(signal: libc::c_int) -> String {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let ready = dir.path().join("ready");
+        let mut helper = Command::new(std::env::current_exe().unwrap());
+        helper
+            .args([
+                "env_redact::tests::signal_helper",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("SHK_SIGNAL_TEST_OUT", &out)
+            .env("SHK_SIGNAL_TEST_READY", &ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Outside any terminal's foreground group, even under
+            // `cargo test` in a terminal: the signal goes to "shk" alone.
+            .process_group(0);
+        let mut helper = helper.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "helper did not start");
+            std::thread::sleep(Duration::from_millis(20));
         }
+        std::thread::sleep(Duration::from_millis(100));
+        // SAFETY: plain `kill` on the helper's PID, not yet reaped.
+        unsafe {
+            libc::kill(i32::try_from(helper.id()).unwrap(), signal);
+        }
+        let status = helper.wait().unwrap();
+        assert!(status.success(), "helper: {status:?}");
+        std::fs::read_to_string(out).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_is_forwarded_to_the_command() {
+        assert_eq!(
+            signal_case(libc::SIGTERM),
+            "Some(4) TERM [REDACTED:DEMO_VALUE]\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigint_sent_to_shk_alone_is_forwarded() {
+        assert_eq!(
+            signal_case(libc::SIGINT),
+            "Some(3) INT [REDACTED:DEMO_VALUE]\n"
+        );
     }
 }

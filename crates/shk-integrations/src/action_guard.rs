@@ -3098,7 +3098,9 @@ fn detect_builtin_command(
 
     if profile.includes(ActionCategory::SecretDumpCommand)
         && (sensitive_file_access_command(&normalized, cmd, &words, ansi_c, command_typed)
-            || (command_typed && secret_reveal_command(cmd, &words)))
+            || (command_typed
+                && (secret_reveal_command(cmd, &words)
+                    || env_run_without_redaction(cmd, &words, &normalized))))
     {
         return Some(guard_match(
             ActionCategory::SecretDumpCommand,
@@ -4839,25 +4841,36 @@ fn git_subcommand<'w>(arguments: &[&'w str]) -> Option<&'w str> {
 }
 
 /// True for a command that prints stored secrets: dotenvx subcommands that
-/// output decrypted values or keys, `shk … --reveal`, `shk env decrypt`, and
-/// `shk env run --no-redact` (decrypted values left in the command's output).
+/// output decrypted values or keys, `shk … --reveal` and `shk env decrypt`.
 fn secret_reveal_command(cmd: &str, words: &[&str]) -> bool {
     let arguments = words.get(1..).unwrap_or_default();
     match cmd {
         "dotenvx" => subcommand_word(arguments)
             .is_some_and(|subcommand| DOTENVX_REVEALING_SUBCOMMANDS.contains(&subcommand)),
         "shk" => {
-            // `shk`'s own options; what follows `--` is the command it runs.
-            let own = arguments
-                .iter()
-                .position(|word| *word == "--")
-                .map_or(arguments, |end| &arguments[..end]);
             arguments.contains(&"--reveal")
                 || (arguments.contains(&"env") && arguments.contains(&"decrypt"))
-                || (own.contains(&"env") && own.contains(&"run") && own.contains(&"--no-redact"))
         }
         _ => false,
     }
+}
+
+/// True for `shk env run --no-redact`, which leaves decrypted values in the
+/// command's output. Quotes and backslashes are dropped first so
+/// `--no-re''dact` still matches, and the flag is looked for anywhere: the
+/// words are split at `=` and quotes, so `--file=--` would otherwise end
+/// `shk`'s own options early. A command run by `shk` that takes a
+/// `--no-redact` option of its own is denied too.
+fn env_run_without_redaction(cmd: &str, words: &[&str], normalized: &str) -> bool {
+    let arguments = words.get(1..).unwrap_or_default();
+    cmd == "shk"
+        && arguments.contains(&"env")
+        && arguments.contains(&"run")
+        && normalized
+            .chars()
+            .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+            .collect::<String>()
+            .contains("--no-redact")
 }
 
 /// `find` options followed by a command to run.
@@ -9682,6 +9695,30 @@ mod tests {
                 "shk env run -f .env.production --no-redact -- npm start",
                 "secret_dump_command",
             ),
+            // `=` splits words, so `--file=--` looks like the end of options.
+            (
+                "shk env run --file=-- -f .env --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            // Quotes and backslashes that the shell removes.
+            (
+                "shk env run --no-re''dact -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "shk env run --no-\"redact\" -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "shk env run --no-redac\\t -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "sudo shk env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            // Denied even after `--`, where `shk` would pass it on.
+            ("shk env run -- my-tool --no-redact", "secret_dump_command"),
             (
                 "shk env decrypt -f .env -o /dev/stdout",
                 "secret_dump_command",
@@ -9714,8 +9751,6 @@ mod tests {
             "watch -n 1 ls .env",
             "shk env run -- npm start",
             "shk env run --redact -- npm start",
-            // An option of the command that `shk` runs, not of `shk`.
-            "shk env run -- my-tool --no-redact",
             "find . -name .env",
             "cat .env.example",
             "dotenvx run -f .env -- npm start",
