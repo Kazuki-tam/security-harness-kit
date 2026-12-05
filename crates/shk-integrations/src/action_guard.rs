@@ -3098,7 +3098,9 @@ fn detect_builtin_command(
 
     if profile.includes(ActionCategory::SecretDumpCommand)
         && (sensitive_file_access_command(&normalized, cmd, &words, ansi_c, command_typed)
-            || (command_typed && secret_reveal_command(cmd, &words)))
+            || (command_typed
+                && (secret_reveal_command(cmd, &words, &normalized)
+                    || env_run_without_redaction(&normalized))))
     {
         return Some(guard_match(
             ActionCategory::SecretDumpCommand,
@@ -4840,17 +4842,87 @@ fn git_subcommand<'w>(arguments: &[&'w str]) -> Option<&'w str> {
 
 /// True for a command that prints stored secrets: dotenvx subcommands that
 /// output decrypted values or keys, `shk … --reveal` and `shk env decrypt`.
-fn secret_reveal_command(cmd: &str, words: &[&str]) -> bool {
-    let arguments = words.get(1..).unwrap_or_default();
-    match cmd {
-        "dotenvx" => subcommand_word(arguments)
-            .is_some_and(|subcommand| DOTENVX_REVEALING_SUBCOMMANDS.contains(&subcommand)),
-        "shk" => {
-            arguments.contains(&"--reveal")
-                || (arguments.contains(&"env") && arguments.contains(&"decrypt"))
-        }
-        _ => false,
+fn secret_reveal_command(cmd: &str, words: &[&str], normalized: &str) -> bool {
+    if cmd == "dotenvx" {
+        let arguments = words.get(1..).unwrap_or_default();
+        return subcommand_word(arguments)
+            .is_some_and(|subcommand| DOTENVX_REVEALING_SUBCOMMANDS.contains(&subcommand));
     }
+    shk_arguments(normalized).is_some_and(|arguments| {
+        has_word(&arguments, "--reveal")
+            || (has_word(&arguments, "env") && has_word(&arguments, "decrypt"))
+    })
+}
+
+/// The npm package that installs `shk`; its binary goes by this name too.
+const SHK_PACKAGE: &str = "security-harness-kit";
+
+/// Package runners that start an installed or downloaded `shk`
+/// (`npx shk …`, `pnpm exec shk …`, `bun x security-harness-kit …`).
+const PACKAGE_RUNNERS: &[&str] = &["npx", "bunx", "pnpx", "pnpm", "npm", "yarn", "bun"];
+
+/// The arguments of a `shk` invocation: `shk …`, `security-harness-kit …`,
+/// or either name behind a package runner. Quotes and backslashes are
+/// removed (the shell joins `r''un` into `run`), and the words are split
+/// where the shell or an option ends one (`decrypt>out`, `--reveal=true`).
+fn shk_arguments(normalized: &str) -> Option<Vec<String>> {
+    // Backslashes stay until the command names are read: there one may be a
+    // Windows path separator (`.\shk.exe`) instead of a shell escape.
+    let unquoted: String = normalized
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"'))
+        .collect();
+    let mut words = unquoted.split(['<', '>']).flat_map(shell_words);
+    let first = words.next()?;
+    if !command_is(first, is_shk_name) {
+        if !command_is(first, |name| PACKAGE_RUNNERS.contains(&name)) {
+            return None;
+        }
+        // The runner's own words, up to the name of the package or binary.
+        words.find(|word| command_is(word, is_shk_name))?;
+    }
+    Some(words.map(|word| word.replace('\\', "")).collect())
+}
+
+/// True when `word` names a command that `matches`, whether a backslash in
+/// it is a path separator (`node_modules\.bin\shk.cmd`) or a shell escape
+/// (`s\hk`). The extension of a Windows launcher is not part of the name.
+fn command_is(word: &str, matches: impl Fn(&str) -> bool) -> bool {
+    let name_matches = |word: &str| {
+        let name = command_basename(word);
+        let name = [".cmd", ".ps1", ".bat"]
+            .iter()
+            .find_map(|extension| name.strip_suffix(extension))
+            .unwrap_or(name);
+        matches(name)
+    };
+    name_matches(word) || name_matches(&word.replace('\\', ""))
+}
+
+/// `shk`, the package name, or the package with a version
+/// (`security-harness-kit@latest`).
+fn is_shk_name(word: &str) -> bool {
+    word == "shk"
+        || word
+            .strip_prefix(SHK_PACKAGE)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
+}
+
+fn has_word(words: &[String], wanted: &str) -> bool {
+    words.iter().any(|word| word == wanted)
+}
+
+/// True for `shk env run --no-redact`, which leaves decrypted values in the
+/// command's output. The flag is looked for in every word, not only before
+/// `--`: an option value can look like `--` (`--file=--`), so where `shk`'s
+/// own options end is not certain. A command run by `shk` that takes a
+/// `--no-redact` option of its own is therefore denied too.
+fn env_run_without_redaction(normalized: &str) -> bool {
+    shk_arguments(normalized).is_some_and(|arguments| {
+        has_word(&arguments, "env")
+            && has_word(&arguments, "run")
+            && has_word(&arguments, "--no-redact")
+    })
 }
 
 /// `find` options followed by a command to run.
@@ -9668,6 +9740,116 @@ mod tests {
             ("dotenvx get", "secret_dump_command"),
             ("shk env key show --reveal", "secret_dump_command"),
             (
+                "shk env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "shk env run -f .env.production --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            // `=` splits words, so `--file=--` looks like the end of options.
+            (
+                "shk env run --file=-- -f .env --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            // Quotes and backslashes that the shell removes.
+            (
+                "shk env run --no-re''dact -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "shk env run --no-\"redact\" -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "shk env run --no-redac\\t -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "sudo shk env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            // Denied even after `--`, where `shk` would pass it on.
+            ("shk env run -- my-tool --no-redact", "secret_dump_command"),
+            // Quoted subcommands, and the npm package's own names.
+            (
+                "shk env r''un --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "shk e\\nv r\\un --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "npx security-harness-kit env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "npx -y security-harness-kit@latest env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "pnpm dlx security-harness-kit env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "security-harness-kit env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            ("shk env de''crypt -f .env", "secret_dump_command"),
+            (
+                "npx security-harness-kit env decrypt -f .env",
+                "secret_dump_command",
+            ),
+            (
+                "npx security-harness-kit env key show --reveal",
+                "secret_dump_command",
+            ),
+            // The binary by its own name behind a package runner.
+            (
+                "npx shk env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            ("pnpm exec shk env decrypt -f .env", "secret_dump_command"),
+            ("npm exec -- shk env decrypt", "secret_dump_command"),
+            ("yarn shk env key show --reveal", "secret_dump_command"),
+            ("bunx shk env decrypt", "secret_dump_command"),
+            (
+                "bun x security-harness-kit env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            (
+                "npx --package=security-harness-kit shk env decrypt",
+                "secret_dump_command",
+            ),
+            (
+                "./node_modules/.bin/shk env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            // Windows paths and launchers; a backslash that is an escape.
+            (".\\shk.exe env decrypt -f .env", "secret_dump_command"),
+            (
+                "c:\\tools\\shk.exe env key show --reveal",
+                "secret_dump_command",
+            ),
+            (
+                ".\\node_modules\\.bin\\shk.cmd env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            ("npx.cmd shk env decrypt", "secret_dump_command"),
+            ("s\\hk env decrypt", "secret_dump_command"),
+            // Shell punctuation that touches a word.
+            ("(shk env decrypt)", "secret_dump_command"),
+            ("echo $(shk env key show --reveal)", "secret_dump_command"),
+            ("shk env key show --reveal|cat", "secret_dump_command"),
+            ("shk env decrypt>out", "secret_dump_command"),
+            ("shk env decrypt<in", "secret_dump_command"),
+            ("shk env key show --reveal>out", "secret_dump_command"),
+            (
+                "shk env run --no-redact>out -- npm start",
+                "secret_dump_command",
+            ),
+            (
                 "shk env decrypt -f .env -o /dev/stdout",
                 "secret_dump_command",
             ),
@@ -9698,6 +9880,15 @@ mod tests {
             "caffeinate -t 60 ls .env",
             "watch -n 1 ls .env",
             "shk env run -- npm start",
+            "shk env run --redact -- npm start",
+            "npx security-harness-kit env run -- npm start",
+            "npx other-tool env run --no-redact",
+            "npx shk env run -- npm start",
+            "bun x security-harness-kit env run -- npm start",
+            // A longer option of the command, not `--no-redact` itself.
+            "shk env run -- mytool --no-redacted-logs",
+            "shk env run -- grep -- --no-redaction docs/",
+            "npm install security-harness-kit",
             "find . -name .env",
             "cat .env.example",
             "dotenvx run -f .env -- npm start",

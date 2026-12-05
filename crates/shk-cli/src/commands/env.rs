@@ -2,6 +2,12 @@ use crate::args::{
     DotenvxDeleteArgs, DotenvxRunArgs, EnvDecryptArgs, EnvEncryptArgs, EnvKeyDeleteArgs,
     EnvKeyExportArgs, EnvKeyImportArgs, EnvKeyMigrateArgs, EnvRunArgs,
 };
+#[cfg(unix)]
+use crate::env_redact::reraise;
+use crate::env_redact::{
+    MIN_REDACT_LEN, OutputContext, RedactionSet, effective_setting, notice, plan_streams,
+    run_redacted,
+};
 use crate::env_store::{
     EnvStores, ProjectIdentity, SecretStore, open_env_stores, open_pseudonymize_store,
     with_secret_store_lock,
@@ -221,21 +227,82 @@ pub fn run(cwd: &Path, args: EnvRunArgs) -> Result<()> {
 }
 
 fn run_with(cwd: &Path, args: EnvRunArgs, open_stores: EnvStoreOpener<'_>) -> Result<()> {
-    let (_project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
+    run_with_output(
+        cwd,
+        args,
+        open_stores,
+        OutputContext::detect(),
+        Box::new(std::io::stdout()),
+        Box::new(std::io::stderr()),
+    )
+}
+
+/// `run_with`, with the facts about this process's output and the writers
+/// that receive the command's redacted output passed in.
+fn run_with_output(
+    cwd: &Path,
+    args: EnvRunArgs,
+    open_stores: EnvStoreOpener<'_>,
+    output: OutputContext,
+    stdout: Box<dyn Write + Send>,
+    stderr: Box<dyn Write + Send>,
+) -> Result<()> {
+    let (project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
+    let (policy, _) = Policy::load_from_dir(&project_root)?;
+    // Before any key is read: a mistyped setting fails early.
+    let setting = effective_setting(args.redact, args.no_redact, || policy.env_redact_output())?;
     let mut key_materials = read_native_env_run_keys(
         stores.native.as_ref(),
         stores.dotenvx.as_ref(),
         &project,
         &args,
     )?;
-    let mut cmd = build_native_env_run_command(cwd, &args, &key_materials)?;
+    let (mut cmd, encrypted_values) = build_native_env_run_command(cwd, &args, &key_materials)?;
     for key in &mut key_materials {
         key.private_key.zeroize();
     }
 
-    let status = cmd
-        .status()
-        .with_context(|| format!("run `{}`", args.command.join(" ")))?;
+    if args.no_redact {
+        notice(format_args!(
+            "output redaction is off (--no-redact); decrypted values can appear in the command's output"
+        ));
+    }
+    let plan = plan_streams(setting, output);
+    let redaction = RedactionSet::new(encrypted_values);
+    // Not into stderr that a script captures or compares; an agent is told,
+    // since these values reach its context.
+    if plan.any()
+        && redaction.skipped_short() > 0
+        && (output.stderr_is_terminal || output.agent_detected)
+    {
+        notice(format_args!(
+            "{} encrypted value(s) shorter than {MIN_REDACT_LEN} bytes are not redacted",
+            redaction.skipped_short()
+        ));
+    }
+
+    let context = || format!("run `{}`", args.command.join(" "));
+    let status = if plan.any() && !redaction.is_empty() {
+        let exit = run_redacted(cmd, std::sync::Arc::new(redaction), plan, stdout, stderr)
+            .with_context(context)?;
+        // `shk` outlived a SIGINT / SIGTERM to let the command finish; end
+        // the way the command did, as `shk` would have without redaction.
+        // Output that is data for a file or another program has changed:
+        // say so, since nothing else marks the run as different.
+        if exit.replaced > 0 {
+            notice(format_args!(
+                "replaced {} occurrence(s) of encrypted values in the command's output with [REDACTED:<KEY>]",
+                exit.replaced
+            ));
+        }
+        #[cfg(unix)]
+        if let Some(signal) = exit.signal_to_reraise() {
+            reraise(signal);
+        }
+        exit.status
+    } else {
+        cmd.status().with_context(context)?
+    };
     if !status.success() {
         return Err(CliExit::silent(status.code().unwrap_or(2)).into());
     }
@@ -1161,11 +1228,18 @@ fn native_run_targets(args: &EnvRunArgs) -> Result<Vec<String>> {
     Ok(selected.into_iter().collect())
 }
 
+/// `(KEY, value)` pairs whose values were encrypted in their dotenv file.
+type EncryptedValues = Vec<(String, Zeroizing<String>)>;
+
+/// The command with the decrypted values set, and the final value of every
+/// variable that was encrypted in its file (the values to redact), in load
+/// order. A later file or line overrides an earlier one, as in the command's
+/// environment.
 fn build_native_env_run_command(
     cwd: &Path,
     args: &EnvRunArgs,
     key_materials: &[NativeEnvKeyMaterial],
-) -> Result<Command> {
+) -> Result<(Command, EncryptedValues)> {
     let (program, command_args) = args
         .command
         .split_first()
@@ -1175,6 +1249,7 @@ fn build_native_env_run_command(
     cmd.current_dir(cwd);
     remove_inherited_private_key_env(&mut cmd);
 
+    let mut loaded: Vec<(String, Option<Zeroizing<String>>)> = Vec::new();
     let files = native_run_files(args);
     for file in files {
         let file_path = if file.is_absolute() {
@@ -1184,13 +1259,22 @@ fn build_native_env_run_command(
         };
         let body = std::fs::read_to_string(&file_path)
             .with_context(|| format!("read {}", file_path.display()))?;
-        for (key, value) in decrypt_dotenv_env_pairs(&body, key_materials)
+        for entry in decrypt_dotenv_env_entries(&body, key_materials)
             .with_context(|| format!("load {}", file_path.display()))?
         {
-            cmd.env(key, value.as_str());
+            cmd.env(&entry.key, entry.value.as_str());
+            let redact = entry.encrypted.then_some(entry.value);
+            match loaded.iter_mut().find(|(key, _)| *key == entry.key) {
+                Some((_, slot)) => *slot = redact,
+                None => loaded.push((entry.key, redact)),
+            }
         }
     }
-    Ok(cmd)
+    let encrypted_values = loaded
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
+        .collect();
+    Ok((cmd, encrypted_values))
 }
 
 fn remove_inherited_private_key_env(cmd: &mut Command) {
@@ -1916,10 +2000,29 @@ fn decrypt_dotenv_body(body: &str, private_key: &str) -> Result<Zeroizing<Vec<u8
     Ok(Zeroizing::new(std::mem::take(&mut *out).into_bytes()))
 }
 
+#[cfg(test)]
 fn decrypt_dotenv_env_pairs(
     body: &str,
     key_materials: &[NativeEnvKeyMaterial],
 ) -> Result<Vec<(String, Zeroizing<String>)>> {
+    Ok(decrypt_dotenv_env_entries(body, key_materials)?
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect())
+}
+
+/// One assignment of a dotenv file, decrypted.
+struct DecryptedEnvEntry {
+    key: String,
+    value: Zeroizing<String>,
+    /// The file held the value as `encrypted:...`.
+    encrypted: bool,
+}
+
+fn decrypt_dotenv_env_entries(
+    body: &str,
+    key_materials: &[NativeEnvKeyMaterial],
+) -> Result<Vec<DecryptedEnvEntry>> {
     ensure!(
         !key_materials.is_empty(),
         "at least one stored native env key is required"
@@ -1941,8 +2044,13 @@ fn decrypt_dotenv_env_pairs(
         }
         let value = parse_env_value(raw_value)
             .with_context(|| format!("parse {key} while loading dotenv"))?;
+        let encrypted = value.starts_with(DOTENV_ENCRYPTED_PREFIX);
         let value = decrypt_env_value(key, &value, key_materials)?;
-        out.push((key.to_string(), value));
+        out.push(DecryptedEnvEntry {
+            key: key.to_string(),
+            value,
+            encrypted,
+        });
     }
     Ok(out)
 }
@@ -3457,6 +3565,8 @@ mod tests {
             files: Vec::new(),
             keys: Vec::new(),
             envs: Vec::new(),
+            redact: false,
+            no_redact: false,
             command: vec!["npm".to_string(), "test".to_string()],
         };
         let pairs = decrypt_dotenv_env_pairs(&encrypted, &[material]).unwrap();
@@ -3479,7 +3589,12 @@ mod tests {
             public_key: keypair.public_key(),
             private_key: keypair.private_key(),
         };
-        let cmd = build_native_env_run_command(dir.path(), &args, &[material]).unwrap();
+        let (cmd, encrypted_values) =
+            build_native_env_run_command(dir.path(), &args, &[material]).unwrap();
+        assert_eq!(
+            plain_entries(encrypted_values),
+            vec![("API_KEY".to_string(), "secret".to_string())]
+        );
         let envs = cmd.get_envs().collect::<Vec<_>>();
         assert!(envs.iter().any(|(key, value)| {
             *key == "API_KEY" && value.as_deref() == Some(std::ffi::OsStr::new("secret"))
@@ -3523,6 +3638,8 @@ mod tests {
             files: Vec::new(),
             keys: Vec::new(),
             envs: Vec::new(),
+            redact: false,
+            no_redact: false,
             command: vec!["echo".to_string(), "ok".to_string()],
         };
         assert_eq!(
@@ -4727,6 +4844,112 @@ mod tests {
         assert!(dotenvx.list_keys(&project).unwrap().is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn run_redacts_encrypted_values_in_redirected_output() {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Captured {
+            fn text(&self) -> String {
+                String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let native = std::sync::Arc::new(MockSecretStore::keyring());
+        let dotenvx = std::sync::Arc::new(MockSecretStore::keyring());
+        let open = shared_env_opener(
+            std::sync::Arc::clone(&native) as _,
+            std::sync::Arc::clone(&dotenvx) as _,
+            SecretStoreBackend::Keyring,
+        );
+        let source = dir.path().join(".env.plain");
+        let encrypted_path = dir.path().join(".env");
+        std::fs::write(
+            &source,
+            "DEMO_TOKEN=demo-token-value-0001\nSHORT_VALUE=abc\n",
+        )
+        .unwrap();
+        encrypt_with(
+            dir.path(),
+            EnvEncryptArgs {
+                file: source,
+                output: Some(encrypted_path.clone()),
+                in_place: false,
+                env: "default".to_string(),
+                key: None,
+                force: false,
+                remove_source: true,
+            },
+            &open,
+        )
+        .unwrap();
+        // A value left in plaintext is not treated as a secret.
+        let mut body = std::fs::read_to_string(&encrypted_path).unwrap();
+        body.push_str("APP_MODE=development-mode\n");
+        std::fs::write(&encrypted_path, body).unwrap();
+
+        let script = "echo \"$DEMO_TOKEN $SHORT_VALUE $APP_MODE\"; echo \"err $DEMO_TOKEN\" >&2";
+        let run = |redact: bool, output: OutputContext| {
+            let out = Captured::default();
+            let err = Captured::default();
+            run_with_output(
+                dir.path(),
+                EnvRunArgs {
+                    files: Vec::new(),
+                    keys: Vec::new(),
+                    envs: Vec::new(),
+                    redact,
+                    no_redact: false,
+                    command: shell_command(script),
+                },
+                &open,
+                output,
+                Box::new(out.clone()),
+                Box::new(err.clone()),
+            )
+            .unwrap();
+            (out.text(), err.text())
+        };
+        let expected = (
+            "[REDACTED:DEMO_TOKEN] abc development-mode\n".to_string(),
+            "err [REDACTED:DEMO_TOKEN]\n".to_string(),
+        );
+
+        // Redirected output (auto).
+        assert_eq!(run(false, OutputContext::default()), expected);
+        // `--redact` on a terminal.
+        let terminal = OutputContext {
+            stdout_is_terminal: true,
+            stderr_is_terminal: true,
+            agent_detected: false,
+            same_target: false,
+        };
+        assert_eq!(run(true, terminal), expected);
+        // An agent on a terminal (auto).
+        let agent = OutputContext {
+            agent_detected: true,
+            ..terminal
+        };
+        assert_eq!(run(false, agent), expected);
+        // `[env].redact_output = "always"` on a terminal.
+        std::fs::write(
+            dir.path().join("shk.toml"),
+            "[env]\nredact_output = \"always\"\n",
+        )
+        .unwrap();
+        assert_eq!(run(false, terminal), expected);
+    }
+
     #[test]
     fn encrypt_decrypt_run_and_key_commands_work_with_injected_stores() {
         let dir = tempfile::tempdir().unwrap();
@@ -4896,6 +5119,8 @@ mod tests {
                 files: vec![encrypted_path.clone()],
                 keys: vec![],
                 envs: vec![],
+                redact: false,
+                no_redact: false,
                 command: shell_command(verify_script),
             },
             &open,
@@ -4912,6 +5137,8 @@ mod tests {
                 files: vec![encrypted_path.clone()],
                 keys: vec![],
                 envs: vec![],
+                redact: false,
+                no_redact: false,
                 command: shell_command(fail_script),
             },
             &open,
@@ -5442,6 +5669,8 @@ mod tests {
             files: vec![dir.path().join(".env")],
             keys: vec!["DOTENV_PRIVATE_KEY_CUSTOM".to_string()],
             envs: vec!["prod".to_string()],
+            redact: false,
+            no_redact: false,
             command: vec!["echo".to_string()],
         };
         assert_eq!(

@@ -254,6 +254,7 @@ required_patterns = [".env", ".env.*", "!.env.example", "secrets/**", "*.pem", "
 # [env]
 # secret_store = "keyring" # keyring | 1password
 # project_id = "acme/backend-api" # required when secret_store = "1password"
+# redact_output = "auto" # auto | always | never: redact decrypted values in `shk env run` output
 # [env.onepassword]
 # vault = "shk-project-keys" # required when secret_store = "1password"
 # SHK_OP_PATH=/absolute/path/to/op # optional; op resolution order: env var, known paths, PATH

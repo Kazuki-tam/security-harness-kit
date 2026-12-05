@@ -54,7 +54,7 @@ shk doctor env --dotenvx             # include dotenvx artifact checks
 shk doctor workflows --fix           # add persist-credentials: false to checkout
 shk doctor version                   # check latest release
 shk env encrypt .env --in-place  # native shk dotenv encryption; adds [SHK_NATIVE_ENV] header
-shk env run -- npm test           # decrypt native env values only for the child process
+shk env run -- npm test           # decrypt native env values only for the child process (redacted in piped / agent output)
 shk env key import                # register the default key in the configured secret store
 shk env key list                  # show native key names for this project, not values
 shk env key delete --env staging  # remove a native key from the configured secret store

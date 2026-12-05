@@ -509,6 +509,12 @@ pub struct EnvSection {
     pub project_id: Option<String>,
     #[serde(default)]
     pub onepassword: OnePasswordSection,
+    /// When `shk env run` replaces decrypted values in the child's output.
+    /// Kept as written and read with [`Policy::env_redact_output`], so a
+    /// mistyped value fails `shk env run` only, not every command that
+    /// loads the policy.
+    #[serde(default = "default_env_redact_output")]
+    pub redact_output: String,
 }
 
 impl Default for EnvSection {
@@ -517,6 +523,37 @@ impl Default for EnvSection {
             secret_store: default_env_secret_store(),
             project_id: None,
             onepassword: OnePasswordSection::default(),
+            redact_output: default_env_redact_output(),
+        }
+    }
+}
+
+fn default_env_redact_output() -> String {
+    RedactOutput::default().as_config_value().to_string()
+}
+
+/// `[env].redact_output`: when `shk env run` redacts decrypted values in the
+/// child's stdout / stderr.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum RedactOutput {
+    /// Redact a stream that is not a terminal, and every stream when an AI
+    /// coding agent runs the command.
+    #[default]
+    Auto,
+    /// Redact both streams, terminal or not.
+    Always,
+    /// Never redact.
+    Never,
+}
+
+impl RedactOutput {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Always, Self::Never];
+
+    pub const fn as_config_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
         }
     }
 }
@@ -682,6 +719,23 @@ impl Policy {
             env: self.rules.env,
             internal_terms: self.rules.internal_terms,
             ai_context: self.rules.ai_context,
+        }
+    }
+
+    /// `[env].redact_output`, or an error that names the supported values.
+    pub fn env_redact_output(&self) -> Result<RedactOutput> {
+        let raw = self.env.redact_output.as_str();
+        match RedactOutput::ALL
+            .into_iter()
+            .find(|setting| setting.as_config_value() == raw)
+        {
+            Some(setting) => Ok(setting),
+            None => anyhow::bail!(
+                "unsupported env.redact_output `{raw}`; supported: {}",
+                RedactOutput::ALL
+                    .map(RedactOutput::as_config_value)
+                    .join(", ")
+            ),
         }
     }
 
@@ -913,6 +967,7 @@ required_patterns = [
 # [env]
 # secret_store = "keyring" # keyring | 1password
 # project_id = "acme/backend-api" # required when secret_store = "1password"
+# redact_output = "auto" # auto | always | never: redact decrypted values in `shk env run` output
 # [env.onepassword]
 # vault = "shk-project-keys" # required when secret_store = "1password"
 
@@ -1024,6 +1079,7 @@ required_patterns = [
 # [env]
 # secret_store = "keyring" # keyring | 1password
 # project_id = "acme/backend-api" # required when secret_store = "1password"
+# redact_output = "auto" # auto | always | never: redact decrypted values in `shk env run` output
 # [env.onepassword]
 # vault = "shk-project-keys" # required when secret_store = "1password"
 
@@ -1295,6 +1351,25 @@ format = "dotenv"
         assert_eq!(policy.env.secret_store, "keyring");
         assert!(policy.env.project_id.is_none());
         assert!(policy.env.onepassword.vault.is_none());
+        assert_eq!(policy.env_redact_output().unwrap(), RedactOutput::Auto);
+    }
+
+    #[test]
+    fn env_redact_output_accepts_known_values_only() {
+        let load = |raw: &str| {
+            toml::from_str::<Policy>(&format!("[env]\nredact_output = \"{raw}\"\n")).unwrap()
+        };
+        for expected in RedactOutput::ALL {
+            let policy = load(expected.as_config_value());
+            assert_eq!(policy.env_redact_output().unwrap(), expected);
+        }
+        // A mistyped value still loads, so commands that do not use it keep
+        // working; reading the setting names the supported values.
+        let error = load("sometimes").env_redact_output().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported env.redact_output `sometimes`; supported: auto, always, never"
+        );
     }
 
     #[test]
