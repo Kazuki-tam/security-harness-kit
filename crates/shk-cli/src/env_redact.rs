@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -267,25 +267,19 @@ fn stdout_and_stderr_share_target() -> bool {
     false
 }
 
-/// Where a pump thread is; read by the main thread to decide how long to
-/// wait for a pipe after the command has exited.
+/// What a pump thread is doing; read by the main thread to decide how long
+/// to wait for a pipe after the command has exited.
+#[derive(Default)]
 struct PumpState {
-    phase: AtomicU8,
+    /// Blocked in `read` (as opposed to redacting or writing).
+    reading: AtomicBool,
     /// Milliseconds since the run started at which the current read began.
     read_started_ms: AtomicU64,
 }
 
-const PHASE_READING: u8 = 0;
-const PHASE_WRITING: u8 = 1;
-const PHASE_DONE: u8 = 2;
-
-impl PumpState {
-    fn new() -> Self {
-        Self {
-            phase: AtomicU8::new(PHASE_WRITING),
-            read_started_ms: AtomicU64::new(0),
-        }
-    }
+struct Pump {
+    state: Arc<PumpState>,
+    handle: std::thread::JoinHandle<()>,
 }
 
 fn elapsed_ms(start: Instant) -> u64 {
@@ -309,9 +303,9 @@ fn pump(
         state
             .read_started_ms
             .store(elapsed_ms(start), Ordering::SeqCst);
-        state.phase.store(PHASE_READING, Ordering::SeqCst);
+        state.reading.store(true, Ordering::SeqCst);
         let read = reader.read(&mut buf);
-        state.phase.store(PHASE_WRITING, Ordering::SeqCst);
+        state.reading.store(false, Ordering::SeqCst);
         let n = match read {
             Ok(0) => break,
             Ok(n) => n,
@@ -320,15 +314,18 @@ fn pump(
         };
         out.clear();
         redactor.feed(&buf[..n], &mut out);
-        if !out.is_empty() && (writer.write_all(&out).and_then(|()| writer.flush())).is_err() {
-            state.phase.store(PHASE_DONE, Ordering::SeqCst);
+        if !out.is_empty()
+            && writer
+                .write_all(&out)
+                .and_then(|()| writer.flush())
+                .is_err()
+        {
             return;
         }
     }
     out.clear();
     redactor.finish(&mut out);
     let _ = writer.write_all(&out).and_then(|()| writer.flush());
-    state.phase.store(PHASE_DONE, Ordering::SeqCst);
 }
 
 /// Runs `cmd` with the streams in `plan` piped through the redactor and
@@ -364,13 +361,13 @@ pub(crate) fn run_redacted(
     let start = Instant::now();
     let mut pumps = Vec::new();
     let mut spawn_pump = |reader: Box<dyn Read + Send>, writer: Box<dyn Write + Send>| {
-        let state = Arc::new(PumpState::new());
+        let state = Arc::new(PumpState::default());
         let thread_state = Arc::clone(&state);
         let thread_set = Arc::clone(&set);
         let handle = std::thread::spawn(move || {
             pump(reader, writer, &thread_set, &thread_state, start);
         });
-        pumps.push((state, handle));
+        pumps.push(Pump { state, handle });
     };
     if let Some(reader) = merged_reader {
         spawn_pump(Box::new(reader), stdout);
@@ -387,9 +384,11 @@ pub(crate) fn run_redacted(
     wait_for_pumps(&pumps, start);
     #[cfg(unix)]
     drop(signals);
-    for (state, handle) in pumps {
-        if state.phase.load(Ordering::SeqCst) == PHASE_DONE {
-            let _ = handle.join();
+    for pump in pumps {
+        // A pump still blocked on a pipe held open by a background process is
+        // left behind; it ends with this process.
+        if pump.handle.is_finished() {
+            let _ = pump.handle.join();
         }
     }
     status
@@ -398,48 +397,40 @@ pub(crate) fn run_redacted(
 /// Waits until every pump has finished, or every unfinished one has been
 /// blocked on an empty pipe for [`DRAIN_IDLE_TIMEOUT`]. A pump that is writing
 /// (a slow reader downstream, such as a pager) is always waited for.
-fn wait_for_pumps(pumps: &[(Arc<PumpState>, std::thread::JoinHandle<()>)], start: Instant) {
+fn wait_for_pumps(pumps: &[Pump], start: Instant) {
     let idle_ms = u64::try_from(DRAIN_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
     loop {
         let now = elapsed_ms(start);
-        let mut all_done = true;
-        let mut all_idle = true;
-        for (state, _) in pumps {
-            match state.phase.load(Ordering::SeqCst) {
-                PHASE_DONE => {}
-                PHASE_READING => {
-                    all_done = false;
-                    let since = now.saturating_sub(state.read_started_ms.load(Ordering::SeqCst));
-                    if since < idle_ms {
-                        all_idle = false;
-                    }
-                }
-                _ => {
-                    all_done = false;
-                    all_idle = false;
-                }
-            }
-        }
-        if all_done || all_idle {
+        let settled = pumps.iter().all(|pump| {
+            pump.handle.is_finished()
+                || (pump.state.reading.load(Ordering::SeqCst)
+                    && now.saturating_sub(pump.state.read_started_ms.load(Ordering::SeqCst))
+                        >= idle_ms)
+        });
+        if settled {
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-/// While the command runs: a terminal's Ctrl-C (`SIGINT`) already reaches the
-/// whole foreground process group, so `shk` ignores it and lets the command
-/// decide when to stop (its last output still gets redacted). `SIGTERM` sent
-/// to `shk` alone is forwarded to the command.
+/// While the command runs, `shk` does not die from `SIGINT` or `SIGTERM`: it
+/// lets the command decide when to stop, so the command's last output is
+/// still redacted.
+///
+/// - `SIGTERM` is forwarded to the command.
+/// - `SIGINT` is forwarded unless `shk` is in the terminal's foreground
+///   process group: then it came from Ctrl-C, which the terminal delivers to
+///   the command as well, and a second copy would read as a second Ctrl-C
+///   ("press again to force quit"). A `SIGINT` sent to `shk` alone (an agent
+///   stopping the command it started) is forwarded.
 #[cfg(unix)]
 mod signals {
     use std::sync::atomic::{AtomicI32, Ordering};
 
     static CHILD_PID: AtomicI32 = AtomicI32::new(0);
 
-    extern "C" fn ignore(_signal: libc::c_int) {}
-
-    extern "C" fn forward(signal: libc::c_int) {
+    fn forward_to_child(signal: libc::c_int) {
         let pid = CHILD_PID.load(Ordering::SeqCst);
         if pid > 0 {
             // SAFETY: `kill` is async-signal-safe.
@@ -447,6 +438,27 @@ mod signals {
                 libc::kill(pid, signal);
             }
         }
+    }
+
+    /// True when a terminal on stdin / stdout / stderr has `shk`'s process
+    /// group in the foreground.
+    fn in_terminal_foreground() -> bool {
+        // SAFETY: `getpgrp` and `tcgetpgrp` are async-signal-safe; an fd that
+        // is not a terminal makes `tcgetpgrp` return -1.
+        unsafe {
+            let group = libc::getpgrp();
+            (0..3).any(|fd| libc::tcgetpgrp(fd) == group)
+        }
+    }
+
+    extern "C" fn on_interrupt(signal: libc::c_int) {
+        if !in_terminal_foreground() {
+            forward_to_child(signal);
+        }
+    }
+
+    extern "C" fn on_terminate(signal: libc::c_int) {
+        forward_to_child(signal);
     }
 
     pub(super) struct Guard {
@@ -458,12 +470,12 @@ mod signals {
             CHILD_PID.store(i32::try_from(child_pid).unwrap_or(0), Ordering::SeqCst);
             let mut previous = Vec::new();
             for (signal, handler) in [
-                (libc::SIGINT, ignore as extern "C" fn(libc::c_int)),
-                (libc::SIGTERM, forward as extern "C" fn(libc::c_int)),
+                (libc::SIGINT, on_interrupt as extern "C" fn(libc::c_int)),
+                (libc::SIGTERM, on_terminate as extern "C" fn(libc::c_int)),
             ] {
                 // SAFETY: a zeroed `sigaction` is a valid starting value; the
-                // handlers only touch an atomic and call `kill`. A handler (not
-                // `SIG_IGN`) is reset to the default in an exec'd child.
+                // handlers only call async-signal-safe functions. A handler
+                // (not `SIG_IGN`) is reset to the default in an exec'd child.
                 unsafe {
                     let mut action: libc::sigaction = std::mem::zeroed();
                     action.sa_sigaction = handler as libc::sighandler_t;
@@ -844,5 +856,48 @@ mod tests {
         .unwrap();
         assert!(!status.success());
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+}
+
+#[cfg(test)]
+mod review_fuzz {
+    use super::*;
+    fn reference(set: &RedactionSet, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < input.len() {
+            let best = set.patterns.iter().filter(|p| input[i..].starts_with(&p.value)).max_by_key(|p| p.value.len());
+            match best {
+                Some(p) => { out.extend_from_slice(&p.marker); i += p.value.len(); }
+                None => { out.push(input[i]); i += 1; }
+            }
+        }
+        out
+    }
+    #[test]
+    fn fuzz_matcher() {
+        let mut seed: u64 = 0x1234_5678;
+        let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        for iter in 0..30000 {
+            let np = 1 + rnd(4) as usize;
+            let mut entries = Vec::new();
+            for k in 0..np {
+                let len = 8 + rnd(6) as usize;
+                let v: String = (0..len).map(|_| (b'a' + rnd(2) as u8) as char).collect();
+                entries.push((format!("K{k}"), Zeroizing::new(v)));
+            }
+            let set = RedactionSet::new(entries);
+            let len = rnd(60) as usize;
+            let input: Vec<u8> = (0..len).map(|_| b'a' + rnd(3) as u8).collect();
+            let mut chunks = Vec::new();
+            let mut i = 0;
+            while i < input.len() { let n = 1 + rnd(10) as usize; let e = (i + n).min(input.len()); chunks.push(&input[i..e]); i = e; }
+            let mut r = StreamRedactor::new(&set);
+            let mut out = Vec::new();
+            for c in &chunks { r.feed(c, &mut out); }
+            r.finish(&mut out);
+            let want = reference(&set, &input);
+            assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(&want), "iter {iter} input {:?} chunks {:?}", String::from_utf8_lossy(&input), chunks.iter().map(|c| String::from_utf8_lossy(c).to_string()).collect::<Vec<_>>());
+        }
     }
 }
