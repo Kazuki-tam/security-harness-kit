@@ -33,6 +33,12 @@ pub(crate) const AGENT_ENV_VARS: &[&str] = &[
 
 const READ_CHUNK: usize = 8192;
 
+/// How long `shk` keeps forwarding after the command died of a signal that
+/// `shk` passed on, before it ends with that signal itself. A process the
+/// command started in the background may hold the pipes open for good.
+#[cfg(unix)]
+const SIGNAL_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 struct Pattern {
     value: Zeroizing<Vec<u8>>,
     marker: Vec<u8>,
@@ -386,7 +392,9 @@ pub(crate) fn reraise(signal: libc::c_int) {
 /// Returns once the command has exited and every redacted pipe has reached
 /// end of input, as a reader at the end of a shell pipeline does: a
 /// background process that the command started and that still holds the
-/// pipe keeps `shk` forwarding (and redacting) its output.
+/// pipe keeps `shk` forwarding (and redacting) its output. When the command
+/// died of a signal that `shk` passed on, it waits for the pipes at most
+/// [`SIGNAL_DRAIN`], so `shk` ends when asked to.
 pub(crate) fn run_redacted(
     mut cmd: Command,
     set: Arc<RedactionSet>,
@@ -421,9 +429,14 @@ pub(crate) fn run_redacted(
     signals.set_child(child.id());
 
     let mut pumps = Vec::new();
+    let (done_sender, done) = std::sync::mpsc::channel::<()>();
     let mut spawn_pump = |reader: Box<dyn Read + Send>, writer: Box<dyn Write + Send>| {
         let set = Arc::clone(&set);
-        pumps.push(std::thread::spawn(move || pump(reader, writer, &set)));
+        let done_sender = done_sender.clone();
+        pumps.push(std::thread::spawn(move || {
+            pump(reader, writer, &set);
+            let _ = done_sender.send(());
+        }));
     };
     if let Some(reader) = merged_reader {
         spawn_pump(Box::new(reader), stdout);
@@ -446,8 +459,27 @@ pub(crate) fn run_redacted(
         signals.finish()
     };
     let status = child.wait()?;
-    for pump in pumps {
-        let _ = pump.join();
+    #[cfg(unix)]
+    let ending_with_signal = signal_to_reraise(&status, &received).is_some();
+    #[cfg(not(unix))]
+    let ending_with_signal = false;
+    if ending_with_signal {
+        #[cfg(unix)]
+        {
+            let deadline = std::time::Instant::now() + SIGNAL_DRAIN;
+            for _ in 0..pumps.len() {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if done.recv_timeout(left).is_err() {
+                    break;
+                }
+            }
+        }
+        // A pump still running is left behind: `shk` is about to end.
+        drop(done);
+    } else {
+        for pump in pumps {
+            let _ = pump.join();
+        }
     }
     Ok(RedactedExit {
         status,
@@ -458,7 +490,7 @@ pub(crate) fn run_redacted(
 
 /// Serializes tests that run commands through [`run_redacted`]: the signal
 /// handlers it installs are process-wide.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock()
@@ -506,6 +538,18 @@ mod signals {
             }
         } else {
             PENDING_SIGNAL.store(signal, Ordering::SeqCst);
+            // `set_child` may have stored the PID and taken the pending
+            // signal in between; whichever side swaps it out sends it.
+            let pid = CHILD_PID.load(Ordering::SeqCst);
+            if pid > 0 {
+                let pending = PENDING_SIGNAL.swap(0, Ordering::SeqCst);
+                if pending != 0 {
+                    // SAFETY: `kill` is async-signal-safe.
+                    unsafe {
+                        libc::kill(pid, pending);
+                    }
+                }
+            }
         }
     }
 
@@ -583,10 +627,16 @@ mod signals {
         handler(signal, || deliver(signal));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn errno_location() -> Option<*mut libc::c_int> {
         // SAFETY: returns this thread's `errno`; async-signal-safe.
         Some(unsafe { libc::__errno_location() })
+    }
+
+    #[cfg(target_os = "android")]
+    fn errno_location() -> Option<*mut libc::c_int> {
+        // SAFETY: returns this thread's `errno`; async-signal-safe.
+        Some(unsafe { libc::__errno() })
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
@@ -1277,12 +1327,18 @@ mod tests {
         ) else {
             return;
         };
-        let script = format!(
-            "trap 'echo \"INT $DEMO_VALUE\"; exit 3' INT; \
-             trap 'echo \"TERM $DEMO_VALUE\"; exit 4' TERM; \
-             touch '{}'; sleep 10 & wait",
-            std::path::Path::new(&ready).display()
-        );
+        let ready = std::path::Path::new(&ready).display();
+        let script = if std::env::var_os("SHK_SIGNAL_TEST_ORPHAN").is_some_and(|v| !v.is_empty()) {
+            // Dies of the signal while a background process holds the pipe.
+            format!("sleep 30 & echo \"up $DEMO_VALUE\"; touch '{ready}'; sleep 30")
+        } else {
+            format!(
+                "trap 'echo \"INT $DEMO_VALUE\"; exit 3' INT; \
+                 trap 'echo \"TERM $DEMO_VALUE\"; exit 4' TERM; \
+                 touch '{ready}'; sleep 10 >/dev/null 2>&1 & wait"
+            )
+        };
+        let started = Instant::now();
         let out = SharedBuf::default();
         let exit = run_redacted(
             sh(&script),
@@ -1295,10 +1351,16 @@ mod tests {
         std::fs::write(
             out_path,
             format!(
-                "{:?} {:?} {}",
+                "{:?} {:?} {:?} {}{}",
                 exit.status.code(),
                 exit.received,
-                out.text()
+                exit.signal_to_reraise(),
+                out.text(),
+                if started.elapsed() < Duration::from_secs(10) {
+                    ""
+                } else {
+                    "(slow)"
+                }
             ),
         )
         .unwrap();
@@ -1307,7 +1369,7 @@ mod tests {
     /// Sends `signal` to a test process (standing in for `shk`) while it runs
     /// a redacted command, and returns what that process recorded.
     #[cfg(unix)]
-    fn signal_case(signal: libc::c_int) -> String {
+    fn signal_case(signal: libc::c_int, orphan: bool) -> String {
         use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
@@ -1322,6 +1384,7 @@ mod tests {
             ])
             .env("SHK_SIGNAL_TEST_OUT", &out)
             .env("SHK_SIGNAL_TEST_READY", &ready)
+            .env("SHK_SIGNAL_TEST_ORPHAN", if orphan { "1" } else { "" })
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1340,6 +1403,11 @@ mod tests {
             libc::kill(i32::try_from(helper.id()).unwrap(), signal);
         }
         let status = helper.wait().unwrap();
+        // SAFETY: plain `kill` on the helper's process group, ending any
+        // background process the command left behind.
+        unsafe {
+            libc::kill(-i32::try_from(helper.id()).unwrap(), libc::SIGKILL);
+        }
         assert!(status.success(), "helper: {status:?}");
         std::fs::read_to_string(out).unwrap()
     }
@@ -1348,8 +1416,11 @@ mod tests {
     #[test]
     fn sigterm_is_forwarded_to_the_command() {
         assert_eq!(
-            signal_case(libc::SIGTERM),
-            format!("Some(4) [{}] TERM [REDACTED:DEMO_VALUE]\n", libc::SIGTERM)
+            signal_case(libc::SIGTERM, false),
+            format!(
+                "Some(4) [{}] None TERM [REDACTED:DEMO_VALUE]\n",
+                libc::SIGTERM
+            )
         );
     }
 
@@ -1357,8 +1428,23 @@ mod tests {
     #[test]
     fn sigint_sent_by_a_process_is_forwarded() {
         assert_eq!(
-            signal_case(libc::SIGINT),
-            format!("Some(3) [{}] INT [REDACTED:DEMO_VALUE]\n", libc::SIGINT)
+            signal_case(libc::SIGINT, false),
+            format!(
+                "Some(3) [{}] None INT [REDACTED:DEMO_VALUE]\n",
+                libc::SIGINT
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwarded_signal_does_not_wait_for_a_background_process() {
+        assert_eq!(
+            signal_case(libc::SIGTERM, true),
+            format!(
+                "None [{0}] Some({0}) up [REDACTED:DEMO_VALUE]\n",
+                libc::SIGTERM
+            )
         );
     }
 }
