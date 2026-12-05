@@ -40,7 +40,7 @@ jobs:
         with:
           cache-bin: false
 
-      # Until v0.8.0 is released, the command exists only in this source tree.
+      # Build from this tree so deps audit always matches the checked-out CLI.
       - name: build shk
         run: cargo build --release --locked -p shk-cli
 
