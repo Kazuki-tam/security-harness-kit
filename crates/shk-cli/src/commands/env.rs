@@ -286,6 +286,14 @@ fn run_with_output(
             .with_context(context)?;
         // `shk` outlived a SIGINT / SIGTERM to let the command finish; end
         // the way the command did, as `shk` would have without redaction.
+        // Output that is data for a file or another program has changed:
+        // say so, since nothing else marks the run as different.
+        if exit.replaced > 0 {
+            eprintln!(
+                "shk env run: replaced {} occurrence(s) of encrypted values in the command's output with [REDACTED:<KEY>]",
+                exit.replaced
+            );
+        }
         #[cfg(unix)]
         if let Some(signal) = exit.signal_to_reraise() {
             reraise(signal);

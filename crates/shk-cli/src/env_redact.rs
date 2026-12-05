@@ -158,6 +158,8 @@ pub(crate) struct StreamRedactor<'a> {
     run_end: usize,
     /// Values whose marker the current run has already written.
     run_patterns: Vec<usize>,
+    /// Markers written so far.
+    replaced: u64,
 }
 
 impl<'a> StreamRedactor<'a> {
@@ -171,6 +173,7 @@ impl<'a> StreamRedactor<'a> {
             pending,
             run_end: 0,
             run_patterns: Vec::new(),
+            replaced: 0,
         }
     }
 
@@ -181,6 +184,11 @@ impl<'a> StreamRedactor<'a> {
             self.pending.extend_from_slice(part);
             self.process(false, out);
         }
+    }
+
+    /// How many `[REDACTED:<KEY>]` markers have been written.
+    pub(crate) fn replaced(&self) -> u64 {
+        self.replaced
     }
 
     /// Flushes held bytes at end of stream.
@@ -205,6 +213,7 @@ impl<'a> StreamRedactor<'a> {
                     }
                     if !self.run_patterns.contains(&pattern) {
                         self.run_patterns.push(pattern);
+                        self.replaced += 1;
                         out.extend_from_slice(&self.set.patterns[pattern].marker);
                     }
                     self.run_end = index + self.set.patterns[pattern].value.len();
@@ -348,6 +357,9 @@ fn pump(
         progress.reads.fetch_add(1, Ordering::Relaxed);
         out.clear();
         redactor.feed(&buf[..n], &mut out);
+        progress
+            .replaced
+            .store(redactor.replaced(), Ordering::Relaxed);
         if out.is_empty() {
             continue;
         }
@@ -360,6 +372,9 @@ fn pump(
     }
     out.clear();
     redactor.finish(&mut out);
+    progress
+        .replaced
+        .store(redactor.replaced(), Ordering::Relaxed);
     progress.writing.store(true, Ordering::Relaxed);
     let _ = writer.write_all(&out).and_then(|()| writer.flush());
 }
@@ -372,6 +387,8 @@ struct PumpProgress {
     /// Reads that returned data.
     reads: AtomicU64,
     writing: AtomicBool,
+    /// Markers written in place of values.
+    replaced: AtomicU64,
 }
 
 impl PumpProgress {
@@ -385,6 +402,8 @@ impl PumpProgress {
 /// How a redacted run ended.
 pub(crate) struct RedactedExit {
     pub status: ExitStatus,
+    /// How many times a value was replaced with its marker.
+    pub replaced: u64,
     /// Signals `shk` received, and outlived, while the command ran.
     #[cfg(unix)]
     received: Vec<libc::c_int>,
@@ -516,15 +535,22 @@ fn run_redacted_with(
         .collect();
     drop(done_sender);
     let mut running = pumps.len();
-    // True when every pump has ended within `limit`.
-    let mut pumps_end_within = |limit: Duration| {
-        let deadline = Instant::now() + limit;
+    // Waits for the pumps, for `limit` at most; true when all have ended.
+    let mut pumps_end = |limit: Option<Duration>| {
+        let deadline = limit.map(|limit| Instant::now() + limit);
         while running > 0 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match done.recv_timeout(left) {
+            let ended = match deadline {
+                Some(deadline) => done
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|error| error == std::sync::mpsc::RecvTimeoutError::Timeout),
+                None => done.recv().map_err(|_| false),
+            };
+            match ended {
                 Ok(()) => running -= 1,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => running = 0,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
+                // Timed out.
+                Err(true) => return false,
+                // Every sender is gone: the pumps left have panicked.
+                Err(false) => running = 0,
             }
         }
         true
@@ -559,15 +585,15 @@ fn run_redacted_with(
         // A pump still running after this is left behind: `shk` is about to
         // end with the signal.
         #[cfg(unix)]
-        pumps_end_within(SIGNAL_DRAIN);
+        pumps_end(Some(SIGNAL_DRAIN));
     } else {
         // Say so once a pump has waited for input for a whole `HELD_POLL`
         // after the notice delay: another process holds its pipe open. A
         // pump that waits in a write has a slow reader instead.
-        if !pumps_end_within(held_notice_after) {
+        if !pumps_end(Some(held_notice_after)) {
             loop {
                 let before = idle_reads();
-                if pumps_end_within(HELD_POLL) {
+                if pumps_end(Some(HELD_POLL)) {
                     break;
                 }
                 let waits_for_input = before
@@ -580,12 +606,15 @@ fn run_redacted_with(
                 }
             }
         }
-        for (pump, _) in pumps {
-            let _ = pump.join();
-        }
+        pumps_end(None);
     }
+    let replaced = pumps
+        .iter()
+        .map(|(_, progress)| progress.replaced.load(Ordering::Relaxed))
+        .sum();
     Ok(RedactedExit {
         status,
+        replaced,
         #[cfg(unix)]
         received,
     })
@@ -1312,6 +1341,27 @@ mod tests {
         assert!(status.success());
         assert_eq!(out, "out [REDACTED:DEMO_VALUE]\n");
         assert_eq!(err, "err [REDACTED:DEMO_VALUE]\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacements_are_counted_across_streams() {
+        let count = |script: &str| {
+            run_redacted(
+                sh(script),
+                Arc::new(set(&[("DEMO_VALUE", DEMO)])),
+                BOTH,
+                Box::new(io::sink()),
+                Box::new(io::sink()),
+            )
+            .unwrap()
+            .replaced
+        };
+        assert_eq!(
+            count("echo \"$DEMO_VALUE $DEMO_VALUE\"; echo \"$DEMO_VALUE\" >&2"),
+            3
+        );
+        assert_eq!(count("echo nothing to hide"), 0);
     }
 
     #[cfg(unix)]
