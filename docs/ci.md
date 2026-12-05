@@ -139,7 +139,7 @@ jobs:
 |-------|-----------------|
 | `permissions: contents: read` | The workflow only needs to read repository content. Explicitly minimising the `GITHUB_TOKEN` scopes prevents an accidental write at the workflow or organisation default level. |
 | `concurrency: cancel-in-progress: true` | Successive pushes to the same PR cancel the in-flight job. Cuts CI cost on busy branches without losing the result for the latest commit. |
-| `actions/checkout@v7` | GitHub-owned checkout action pinned to the current major for maintainability. |
+| `actions/checkout@v7` | GitHub-owned checkout action pinned to the current major for maintainability. If you pin it to a commit SHA, regeneration keeps your pin (see [Pin Actions To A Commit SHA](#pin-actions-to-a-commit-sha)). |
 | `persist-credentials: false` | Stops `actions/checkout` from leaving the GitHub token in a Git credential file that later steps could read. `shk doctor workflows` flags this for any checkout step. |
 | Pinned release + checksum + attestation | Avoids `curl \| sh` and `latest`. Downloads the release archive, verifies SHA256, and checks GitHub artifact attestation before install. |
 | `--json --fail-on high` | JSON output is greppable / archivable from the run log. `high` matches the default `[thresholds].scan_fail_on` shipped by `shk init`. |
@@ -222,6 +222,24 @@ Re-run `shk ci init github --shk-version <new tag> --force` after upgrading `shk
 
 `--shk-version` accepts either `latest` or a SemVer-ish tag (`v?MAJOR.MINOR.PATCH[-pre]`). Other values are rejected before anything is written, so they cannot reach the install script. A tag without the `v` prefix is normalised to `vMAJOR.MINOR.PATCH`.
 
+## Pin Actions To A Commit SHA
+
+The generated workflow references `actions/checkout` (and, with `--upload-sarif`,
+`github/codeql-action/upload-sarif`) by major tag. To pin one to a full commit SHA instead,
+edit the generated file once:
+
+```yaml
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+```
+
+When `--force` overwrites a workflow that pins one of these actions to a 40-character commit
+SHA, the regenerated file keeps that SHA and its trailing comment (such as `# v7`) and prints
+`Kept the existing commit SHA pin for <action>` to stderr. So re-running
+`shk ci init github --force --shk-version <new tag>` changes only `SHK_VERSION`. `--dry-run`
+previews the same result. Actions referenced by tag, or missing from the existing file, get the
+generated tag. Keep the pins current with Dependabot or Renovate, which update both the SHA and
+the comment.
+
 ## Use A Fork Or Mirror
 
 ```bash
@@ -243,7 +261,7 @@ If you renamed the job or split the workflow, use the actual job name shown in t
 
 ## Re-Generation And Manual Edits
 
-The workflow header explicitly states that re-running `shk ci init github --force` will overwrite the file. Treat the file as generated:
+The workflow header explicitly states that re-running `shk ci init github --force` will overwrite the file. Treat the file as generated (a commit SHA pin on a generated action is the one hand edit regeneration keeps; see [Pin Actions To A Commit SHA](#pin-actions-to-a-commit-sha)):
 
 - For one-off tweaks (job name, runner image), it is fine to edit by hand and live with the next regeneration overwriting them.
 - For durable customisations, prefer flag-driven regeneration (e.g. pin the version, change `--output` to a separate workflow file) so the next `shk` upgrade keeps your changes.

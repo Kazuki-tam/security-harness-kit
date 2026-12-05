@@ -1188,6 +1188,51 @@ fn ci_init_github_writes_workflow_and_refuses_overwrite() {
 }
 
 #[test]
+fn ci_init_github_force_keeps_an_existing_checkout_sha_pin() {
+    const PINNED: &str = "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let generate = |extra: &[&str]| {
+        let out = shk_cmd()
+            .args(["ci", "init", "github", "--fail-on", "high"])
+            .args(extra)
+            .current_dir(tmp.path())
+            .output()
+            .expect("ci init github");
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    generate(&["--shk-version", "v0.8.0"]);
+    let workflow_path = tmp.path().join(".github/workflows/shk.yml");
+    let generated = std::fs::read_to_string(&workflow_path).expect("workflow");
+    assert!(
+        generated.contains("uses: actions/checkout@v7\n"),
+        "{generated}"
+    );
+    let pinned = generated.replace("uses: actions/checkout@v7", PINNED);
+    std::fs::write(&workflow_path, &pinned).expect("pin checkout");
+
+    let preview = generate(&["--force", "--dry-run", "--shk-version", "v0.8.1"]);
+    let out = generate(&["--force", "--shk-version", "v0.8.1"]);
+
+    let expected = pinned.replace("SHK_VERSION=v0.8.0", "SHK_VERSION=v0.8.1");
+    assert_ne!(expected, pinned);
+    let regenerated = std::fs::read_to_string(&workflow_path).expect("workflow");
+    assert_eq!(regenerated, expected);
+    assert_eq!(String::from_utf8_lossy(&preview.stdout), expected);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("Kept the existing commit SHA pin for actions/checkout"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn doctor_workflows_reports_and_fixes_missing_persist_credentials() {
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(tmp.path().join("shk.toml"), "").expect("write policy");

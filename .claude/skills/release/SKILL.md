@@ -127,6 +127,9 @@ workflow is re-enabled: `gh workflow enable release.yml`. Background in
   - `.github/workflows/shk.yml` — `SHK_VERSION=` in the self-scan job. This
     file is **generated**, so regenerate it instead of hand-editing:
     `shk ci init github --force --shk-version vX.Y.Z --fail-on high`.
+    It keeps the SHA-pinned `actions/checkout` (shk releases after v0.8.1; older
+    binaries rewrite it to `@v7`), so the diff should be the `SHK_VERSION=`
+    line only.
     It is not in `xtask bump-version`'s file list, so nothing else moves it —
     it had silently drifted to `v0.3.14` by the v0.6.3 release.
   - `.cursor/install-shk.sh` — `SHK_VERSION="${SHK_VERSION:-vX.Y.Z}"` for
