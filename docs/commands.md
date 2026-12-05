@@ -1000,8 +1000,8 @@ Options:
 | `--shk-version <version>` | Release version to install. Defaults to the generating `shk` release (`v` + crate version). Also accepts `latest` or a SemVer-ish tag such as `v0.3.0`. |
 | `--upload-sarif` | Emit SARIF, upload it with `github/codeql-action/upload-sarif@v4`, and add `security-events: write` plus `actions: read` permissions. The scan exit code is applied after upload. |
 | `--output <path>` | Workflow destination path. Defaults to `.github/workflows/shk.yml`. |
-| `--dry-run` | Print the workflow YAML to stdout without writing it. |
-| `--force` | Overwrite an existing workflow file. |
+| `--dry-run` | Print the workflow YAML to stdout without writing it, including any commit SHA pins `--force` would keep from the existing file. |
+| `--force` | Overwrite an existing workflow file. If that file pins `actions/checkout` or `github/codeql-action/upload-sarif` to a full commit SHA, the pin and its trailing `# vN` comment are kept instead of the generated major tag. |
 
 Generated workflows include `permissions: contents: read` and a `concurrency` block with `cancel-in-progress: true` so reruns on the same ref supersede in-flight jobs. With `--upload-sarif`, the generated workflow also grants `security-events: write` and `actions: read`; private repositories require GitHub Code Security. The CLI rejects unsafe values for `--repo` and `--shk-version` to keep the generated release download commands well-formed.
 
