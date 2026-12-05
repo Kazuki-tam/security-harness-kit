@@ -14,8 +14,6 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// Values shorter than this are not redacted: replacing `true` or `3000`
@@ -47,6 +45,9 @@ pub(crate) struct RedactionSet {
     max_len: usize,
     skipped_short: usize,
 }
+
+/// More bytes are needed to tell whether a value occurs at a position.
+struct Undecided;
 
 impl RedactionSet {
     /// Builds the set from `(KEY, value)` pairs, in load order. Values shorter
@@ -91,24 +92,70 @@ impl RedactionSet {
     pub(crate) fn skipped_short(&self) -> usize {
         self.skipped_short
     }
+
+    /// The longest value that occurs at `buf[at..]` and ends after `beyond`.
+    /// Undecided while such a value could still be completed by bytes that
+    /// have not arrived (never at end of stream).
+    fn longest_at(
+        &self,
+        buf: &[u8],
+        at: usize,
+        beyond: usize,
+        eof: bool,
+    ) -> Result<Option<usize>, Undecided> {
+        if !self.first_bytes[usize::from(buf[at])] {
+            return Ok(None);
+        }
+        let rest = &buf[at..];
+        let mut best: Option<usize> = None;
+        for (index, pattern) in self.patterns.iter().enumerate() {
+            let value = pattern.value.as_slice();
+            if at + value.len() <= beyond {
+                continue;
+            }
+            if rest.len() >= value.len() {
+                if rest.starts_with(value)
+                    && best.is_none_or(|b| self.patterns[b].value.len() < value.len())
+                {
+                    best = Some(index);
+                }
+            } else if !eof && value.starts_with(rest) {
+                return Err(Undecided);
+            }
+        }
+        Ok(best)
+    }
 }
 
 /// Replaces values in a byte stream that arrives in arbitrary chunks.
 ///
-/// Matching is exact and leftmost-longest. Only a tail that could still grow
-/// into a value is held back between chunks; every other byte is forwarded at
-/// once, so line-less and progress output does not stall.
+/// Every byte that belongs to an occurrence of a value is withheld, including
+/// occurrences that overlap: each run of such bytes becomes the markers of the
+/// values found in it (`xxxx1234` and `1234yyyy` in `xxxx1234yyyy` give
+/// `[REDACTED:A][REDACTED:B]`). Only a tail that could still become a value is
+/// held back between chunks; every other byte is forwarded at once, so
+/// line-less and progress output does not stall.
 pub(crate) struct StreamRedactor<'a> {
     set: &'a RedactionSet,
     pending: Zeroizing<Vec<u8>>,
+    /// End (in `pending`) of the run of redacted bytes being read, if any.
+    run_end: usize,
+    /// Values whose marker the current run has already written.
+    run_patterns: Vec<usize>,
 }
 
 impl<'a> StreamRedactor<'a> {
     pub(crate) fn new(set: &'a RedactionSet) -> Self {
         // Reserved up front so the buffer holding raw output never reallocates
-        // (a reallocation would leave an unzeroized copy behind).
+        // (a reallocation would leave an unzeroized copy behind): it holds at
+        // most one chunk plus a tail shorter than the longest value.
         let pending = Zeroizing::new(Vec::with_capacity(READ_CHUNK + set.max_len));
-        Self { set, pending }
+        Self {
+            set,
+            pending,
+            run_end: 0,
+            run_patterns: Vec::new(),
+        }
     }
 
     /// Appends the forwardable part of `chunk` (and of earlier held bytes) to
@@ -128,42 +175,39 @@ impl<'a> StreamRedactor<'a> {
     fn process(&mut self, eof: bool, out: &mut Vec<u8>) {
         let buf = self.pending.as_slice();
         let mut index = 0;
-        let mut emitted = 0;
+        // Start of the literal bytes not yet written to `out`.
+        let mut literal = 0;
         while index < buf.len() {
-            if !self.set.first_bytes[usize::from(buf[index])] {
-                index += 1;
-                continue;
-            }
-            let rest = &buf[index..];
-            let mut best: Option<&Pattern> = None;
-            let mut may_grow = false;
-            for pattern in &self.set.patterns {
-                let value = pattern.value.as_slice();
-                if rest.len() >= value.len() {
-                    if rest.starts_with(value) && best.is_none_or(|b| b.value.len() < value.len()) {
-                        best = Some(pattern);
+            let in_run = index < self.run_end;
+            let beyond = if in_run { self.run_end } else { index };
+            match self.set.longest_at(buf, index, beyond, eof) {
+                Err(Undecided) => break,
+                Ok(Some(pattern)) => {
+                    if !in_run {
+                        out.extend_from_slice(&buf[literal..index]);
+                        self.run_patterns.clear();
                     }
-                } else if !eof && value.starts_with(rest) {
-                    may_grow = true;
+                    if !self.run_patterns.contains(&pattern) {
+                        self.run_patterns.push(pattern);
+                        out.extend_from_slice(&self.set.patterns[pattern].marker);
+                    }
+                    self.run_end = index + self.set.patterns[pattern].value.len();
+                    index += 1;
+                    literal = index.max(self.run_end);
                 }
-            }
-            if may_grow {
-                // A value (or a longer one than `best`) may complete with the
-                // next chunk: hold everything from here.
-                break;
-            }
-            match best {
-                Some(pattern) => {
-                    out.extend_from_slice(&buf[emitted..index]);
-                    out.extend_from_slice(&pattern.marker);
-                    index += pattern.value.len();
-                    emitted = index;
+                Ok(None) => {
+                    index += 1;
+                    if in_run {
+                        literal = index.max(self.run_end);
+                    }
                 }
-                None => index += 1,
             }
         }
-        out.extend_from_slice(&buf[emitted..index]);
+        if index >= self.run_end {
+            out.extend_from_slice(&buf[literal.min(index)..index]);
+        }
         self.pending.drain(..index);
+        self.run_end = self.run_end.saturating_sub(index);
     }
 }
 
@@ -265,72 +309,16 @@ fn stdout_and_stderr_share_target() -> bool {
     false
 }
 
-/// How long `shk` keeps forwarding output after the command has exited, for
-/// a pipe that stays open because a background process inherited it.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DrainLimits {
-    /// Stop waiting for a pipe once it has had nothing to read for this long
-    /// (counted from the command's exit at the earliest).
-    pub idle: Duration,
-    /// Stop waiting for every pipe this long after the command's exit, unless
-    /// output is still being written out (a slow reader downstream, such as a
-    /// pager).
-    pub max: Duration,
-}
-
-impl Default for DrainLimits {
-    fn default() -> Self {
-        Self {
-            idle: Duration::from_secs(1),
-            max: Duration::from_secs(5),
-        }
-    }
-}
-
-/// What a pump thread is doing; read by the main thread to decide how long
-/// to wait for a pipe after the command has exited.
-#[derive(Default)]
-struct PumpState {
-    /// Blocked in `read` (as opposed to redacting or writing).
-    reading: AtomicBool,
-    /// Milliseconds since the run started at which the current read began.
-    read_started_ms: AtomicU64,
-}
-
-struct Pump {
-    state: Arc<PumpState>,
-    handle: std::thread::JoinHandle<()>,
-}
-
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
-fn elapsed_ms(start: Instant) -> u64 {
-    millis(start.elapsed())
-}
-
-/// Copies `reader` to `writer`, redacting values. Stops at end of input or
-/// when the writer fails (a closed downstream pipe): dropping `reader` then
-/// closes the child's end, which sees `EPIPE` / `SIGPIPE` on its next write.
-fn pump(
-    mut reader: impl Read,
-    mut writer: Box<dyn Write + Send>,
-    set: &RedactionSet,
-    state: &PumpState,
-    start: Instant,
-) {
+/// Copies `reader` to `writer`, redacting values, until end of input. Stops
+/// early when the writer fails (a closed downstream pipe): dropping `reader`
+/// then closes the read end, so the writing process sees `EPIPE` / `SIGPIPE`
+/// on its next write, as it would writing to the closed pipe directly.
+fn pump(mut reader: impl Read, mut writer: Box<dyn Write + Send>, set: &RedactionSet) {
     let mut redactor = StreamRedactor::new(set);
     let mut buf = Zeroizing::new(vec![0u8; READ_CHUNK]);
     let mut out = Vec::with_capacity(READ_CHUNK + set.max_len);
     loop {
-        state
-            .read_started_ms
-            .store(elapsed_ms(start), Ordering::SeqCst);
-        state.reading.store(true, Ordering::SeqCst);
-        let read = reader.read(&mut buf);
-        state.reading.store(false, Ordering::SeqCst);
-        let n = match read {
+        let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -352,16 +340,60 @@ fn pump(
     let _ = writer.write_all(&out).and_then(|()| writer.flush());
 }
 
+/// How a redacted run ended.
+pub(crate) struct RedactedExit {
+    pub status: ExitStatus,
+    /// Signals `shk` received, and outlived, while the command ran.
+    #[cfg(unix)]
+    received: Vec<libc::c_int>,
+}
+
+impl RedactedExit {
+    /// The signal `shk` should end with: one it outlived (to let the command
+    /// finish and its last output be redacted) and that then ended the
+    /// command. Ending the same way lets a calling shell see the interrupt
+    /// (and stop a loop), as it would without redaction.
+    #[cfg(unix)]
+    pub(crate) fn signal_to_reraise(&self) -> Option<libc::c_int> {
+        signal_to_reraise(&self.status, &self.received)
+    }
+}
+
+#[cfg(unix)]
+fn signal_to_reraise(status: &ExitStatus, received: &[libc::c_int]) -> Option<libc::c_int> {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .signal()
+        .filter(|signal| matches!(*signal, libc::SIGINT | libc::SIGTERM))
+        .filter(|signal| received.contains(signal))
+}
+
+/// Ends this process with `signal`. Returns only if the signal does not end
+/// the process (it is blocked).
+#[cfg(unix)]
+pub(crate) fn reraise(signal: libc::c_int) {
+    // SAFETY: resetting a disposition to the default and raising a signal
+    // have no memory-safety requirements.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
 /// Runs `cmd` with the streams in `plan` piped through the redactor and
 /// written to `stdout` / `stderr`. Streams outside the plan stay inherited.
+///
+/// Returns once the command has exited and every redacted pipe has reached
+/// end of input, as a reader at the end of a shell pipeline does: a
+/// background process that the command started and that still holds the
+/// pipe keeps `shk` forwarding (and redacting) its output.
 pub(crate) fn run_redacted(
     mut cmd: Command,
     set: Arc<RedactionSet>,
     plan: StreamPlan,
     stdout: Box<dyn Write + Send>,
     stderr: Box<dyn Write + Send>,
-    limits: DrainLimits,
-) -> io::Result<ExitStatus> {
+) -> io::Result<RedactedExit> {
     let mut merged_reader = None;
     if plan.merged {
         let (reader, writer) = io::pipe()?;
@@ -388,16 +420,10 @@ pub(crate) fn run_redacted(
     #[cfg(unix)]
     signals.set_child(child.id());
 
-    let start = Instant::now();
     let mut pumps = Vec::new();
     let mut spawn_pump = |reader: Box<dyn Read + Send>, writer: Box<dyn Write + Send>| {
-        let state = Arc::new(PumpState::default());
-        let thread_state = Arc::clone(&state);
-        let thread_set = Arc::clone(&set);
-        let handle = std::thread::spawn(move || {
-            pump(reader, writer, &thread_set, &thread_state, start);
-        });
-        pumps.push(Pump { state, handle });
+        let set = Arc::clone(&set);
+        pumps.push(std::thread::spawn(move || pump(reader, writer, &set)));
     };
     if let Some(reader) = merged_reader {
         spawn_pump(Box::new(reader), stdout);
@@ -410,79 +436,33 @@ pub(crate) fn run_redacted(
         }
     }
 
+    // Wait without reaping, then stop forwarding signals before the PID is
+    // released (and could be reused). From here on SIGINT / SIGTERM end
+    // `shk` as usual, so waiting for a pipe that a background process holds
+    // can always be interrupted.
     #[cfg(unix)]
-    {
-        // Wait without reaping, then stop forwarding signals before the PID
-        // is released (and could be reused). From here on SIGINT / SIGTERM
-        // end `shk` as usual, so a long drain can always be interrupted.
+    let received = {
         signals::wait_for_exit(child.id());
-        drop(signals);
-    }
-    let status = child.wait();
-    wait_for_pumps(&pumps, start, elapsed_ms(start), limits);
+        signals.finish()
+    };
+    let status = child.wait()?;
     for pump in pumps {
-        // A pump still blocked on a pipe held open by a background process is
-        // left behind; it ends with this process.
-        if pump.handle.is_finished() {
-            let _ = pump.handle.join();
-        }
+        let _ = pump.join();
     }
-    status
+    Ok(RedactedExit {
+        status,
+        #[cfg(unix)]
+        received,
+    })
 }
 
-/// Waits until every pump has finished, or has been blocked on an empty pipe
-/// for `limits.idle` (counted from the command's exit at the earliest), or
-/// `limits.max` has passed since the exit. A pump that is still writing
-/// output out is waited for.
-fn wait_for_pumps(pumps: &[Pump], start: Instant, exited_ms: u64, limits: DrainLimits) {
-    let idle_ms = millis(limits.idle);
-    let max_ms = millis(limits.max);
-    loop {
-        let now = elapsed_ms(start);
-        let past_max = now.saturating_sub(exited_ms) >= max_ms;
-        let settled = pumps.iter().all(|pump| {
-            if pump.handle.is_finished() {
-                return true;
-            }
-            if !pump.state.reading.load(Ordering::SeqCst) {
-                return false;
-            }
-            let quiet_since = pump
-                .state
-                .read_started_ms
-                .load(Ordering::SeqCst)
-                .max(exited_ms);
-            past_max || now.saturating_sub(quiet_since) >= idle_ms
-        });
-        if settled {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// The signal `shk` should end with after the command died of it: the
-/// interrupt and termination signals that `shk` outlived while forwarding.
-/// Ending the same way lets a calling shell see the Ctrl-C (and stop a loop)
-/// instead of an ordinary exit code.
-#[cfg(unix)]
-pub(crate) fn signal_to_reraise(status: &ExitStatus) -> Option<libc::c_int> {
-    use std::os::unix::process::ExitStatusExt;
-    status
-        .signal()
-        .filter(|signal| matches!(*signal, libc::SIGINT | libc::SIGTERM))
-}
-
-/// Ends this process with `signal`, as the command ended. Returns only if the
-/// signal does not end the process (it is blocked).
-#[cfg(unix)]
-pub(crate) fn reraise(signal: libc::c_int) {
-    // SAFETY: resetting a disposition to the default and raising a signal
-    // have no memory-safety requirements.
-    unsafe {
-        libc::signal(signal, libc::SIG_DFL);
-        libc::raise(signal);
-    }
+/// Serializes tests that run commands through [`run_redacted`]: the signal
+/// handlers it installs are process-wide.
+#[cfg(test)]
+pub(crate) fn run_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// While the command runs, `shk` does not die from `SIGINT` or `SIGTERM`: it
@@ -490,22 +470,32 @@ pub(crate) fn reraise(signal: libc::c_int) {
 /// still redacted.
 ///
 /// - `SIGTERM` is forwarded to the command.
-/// - `SIGINT` is forwarded unless `shk` is in the foreground of its
-///   controlling terminal: then it came from Ctrl-C, which the terminal
-///   delivers to the command as well, and a second copy would read as a
-///   second Ctrl-C ("press again to force quit"). A `SIGINT` sent to `shk`
-///   alone (an agent stopping the command it started) is forwarded.
+/// - `SIGINT` sent by a process (`kill`) is forwarded. One the terminal sent
+///   (Ctrl-C) is forwarded only if `shk` is not in the terminal's foreground
+///   process group; when it is, the terminal delivered it to the command as
+///   well, and a second copy would read as a second Ctrl-C ("press again to
+///   force quit").
 /// - A disposition of `SIG_IGN` inherited from the parent is kept.
 #[cfg(unix)]
 mod signals {
     use std::io;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
     static CHILD_PID: AtomicI32 = AtomicI32::new(0);
     /// A signal that arrived before the command had a PID.
     static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
     /// The controlling terminal (`/dev/tty`), or -1.
     static TTY_FD: AtomicI32 = AtomicI32::new(-1);
+    /// Signals received since `install`, as `1 << signal` bits.
+    static RECEIVED: AtomicU32 = AtomicU32::new(0);
+    /// Handlers running right now, so `finish` can wait for them.
+    static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+
+    /// `si_code` of a signal sent with `kill`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SI_USER: libc::c_int = libc::SI_USER;
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    const SI_USER: libc::c_int = 0x10001;
 
     fn deliver(signal: libc::c_int) {
         let pid = CHILD_PID.load(Ordering::SeqCst);
@@ -525,41 +515,72 @@ mod signals {
         tty >= 0 && unsafe { libc::tcgetpgrp(tty) == libc::getpgrp() }
     }
 
-    extern "C" fn on_interrupt(signal: libc::c_int) {
-        let _errno = ErrnoGuard::save();
-        // Before the command exists, a terminal's Ctrl-C has not reached it.
-        if CHILD_PID.load(Ordering::SeqCst) == 0 || !in_terminal_foreground() {
-            deliver(signal);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    ))]
+    fn sent_by_process(info: *const libc::siginfo_t) -> bool {
+        // SAFETY: the kernel passes a valid `siginfo_t` to an `SA_SIGINFO`
+        // handler; null is checked anyway.
+        !info.is_null() && unsafe { (*info).si_code } == SI_USER
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    )))]
+    fn sent_by_process(_info: *const libc::siginfo_t) -> bool {
+        false
+    }
+
+    /// Runs `body` as a handler: counted in `IN_FLIGHT`, with the interrupted
+    /// thread's `errno` restored afterwards.
+    fn handler(signal: libc::c_int, body: impl FnOnce()) {
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        let errno = errno_location().map(|location| {
+            // SAFETY: the location is this thread's `errno`.
+            (location, unsafe { *location })
+        });
+        if let Ok(bit) = u32::try_from(signal) {
+            RECEIVED.fetch_or(1u32.checked_shl(bit).unwrap_or(0), Ordering::SeqCst);
         }
-    }
-
-    extern "C" fn on_terminate(signal: libc::c_int) {
-        let _errno = ErrnoGuard::save();
-        deliver(signal);
-    }
-
-    /// Restores the interrupted thread's `errno`, which `kill` / `tcgetpgrp`
-    /// may change.
-    struct ErrnoGuard(Option<(*mut libc::c_int, libc::c_int)>);
-
-    impl ErrnoGuard {
-        fn save() -> Self {
-            Self(errno_location().map(|location| {
-                // SAFETY: the location is this thread's `errno`.
-                (location, unsafe { *location })
-            }))
-        }
-    }
-
-    impl Drop for ErrnoGuard {
-        fn drop(&mut self) {
-            if let Some((location, value)) = self.0 {
-                // SAFETY: as in `save`, on the same thread.
-                unsafe {
-                    *location = value;
-                }
+        body();
+        if let Some((location, value)) = errno {
+            // SAFETY: as above, on the same thread.
+            unsafe {
+                *location = value;
             }
         }
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn on_interrupt(
+        signal: libc::c_int,
+        info: *mut libc::siginfo_t,
+        _context: *mut libc::c_void,
+    ) {
+        handler(signal, || {
+            // Before the command exists, a terminal's Ctrl-C has not reached
+            // it either.
+            if CHILD_PID.load(Ordering::SeqCst) == 0
+                || sent_by_process(info)
+                || !in_terminal_foreground()
+            {
+                deliver(signal);
+            }
+        });
+    }
+
+    extern "C" fn on_terminate(
+        signal: libc::c_int,
+        _info: *mut libc::siginfo_t,
+        _context: *mut libc::c_void,
+    ) {
+        handler(signal, || deliver(signal));
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -584,10 +605,13 @@ mod signals {
         None
     }
 
+    type Handler = extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
+
     pub(super) struct Guard {
         previous: Vec<(libc::c_int, libc::sigaction)>,
         tty: libc::c_int,
         child: i32,
+        finished: bool,
     }
 
     impl Guard {
@@ -602,11 +626,11 @@ mod signals {
             };
             TTY_FD.store(tty, Ordering::SeqCst);
             PENDING_SIGNAL.store(0, Ordering::SeqCst);
+            RECEIVED.store(0, Ordering::SeqCst);
             let mut previous = Vec::new();
-            for (signal, handler) in [
-                (libc::SIGINT, on_interrupt as extern "C" fn(libc::c_int)),
-                (libc::SIGTERM, on_terminate as extern "C" fn(libc::c_int)),
-            ] {
+            let handlers: [(libc::c_int, Handler); 2] =
+                [(libc::SIGINT, on_interrupt), (libc::SIGTERM, on_terminate)];
+            for (signal, handler) in handlers {
                 // SAFETY: a zeroed `sigaction` is a valid starting value; the
                 // handlers only call async-signal-safe functions. A handler
                 // (not `SIG_IGN`) is reset to the default in an exec'd child.
@@ -619,7 +643,7 @@ mod signals {
                     }
                     let mut action: libc::sigaction = std::mem::zeroed();
                     action.sa_sigaction = handler as libc::sighandler_t;
-                    action.sa_flags = libc::SA_RESTART;
+                    action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
                     libc::sigemptyset(&mut action.sa_mask);
                     if libc::sigaction(signal, &action, std::ptr::null_mut()) == 0 {
                         previous.push((signal, old));
@@ -630,6 +654,7 @@ mod signals {
                 previous,
                 tty,
                 child: 0,
+                finished: false,
             }
         }
 
@@ -646,17 +671,26 @@ mod signals {
                 }
             }
         }
-    }
 
-    impl Drop for Guard {
-        fn drop(&mut self) {
+        /// Stops forwarding, restores the previous handlers, and waits for a
+        /// handler still running on another thread, so nothing is sent to
+        /// the command's PID after this returns. Returns the signals that
+        /// were received (and handled) since `install`.
+        pub(super) fn finish(&mut self) -> Vec<libc::c_int> {
+            if self.finished {
+                return Vec::new();
+            }
+            self.finished = true;
+            let _ = CHILD_PID.compare_exchange(self.child, 0, Ordering::SeqCst, Ordering::SeqCst);
             for (signal, old) in &self.previous {
                 // SAFETY: restores the disposition saved by `install`.
                 unsafe {
                     libc::sigaction(*signal, old, std::ptr::null_mut());
                 }
             }
-            let _ = CHILD_PID.compare_exchange(self.child, 0, Ordering::SeqCst, Ordering::SeqCst);
+            while IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+                std::thread::yield_now();
+            }
             if self.tty >= 0 {
                 let _ = TTY_FD.compare_exchange(self.tty, -1, Ordering::SeqCst, Ordering::SeqCst);
                 // SAFETY: closes the descriptor `install` opened.
@@ -664,25 +698,49 @@ mod signals {
                     libc::close(self.tty);
                 }
             }
+            let received = RECEIVED.swap(0, Ordering::SeqCst);
+            self.previous
+                .iter()
+                .map(|(signal, _)| *signal)
+                .filter(|signal| {
+                    u32::try_from(*signal)
+                        .ok()
+                        .and_then(|bit| 1u32.checked_shl(bit))
+                        .is_some_and(|mask| received & mask != 0)
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.finish();
         }
     }
 
     /// Blocks until process `pid` has exited, leaving it unreaped (so its PID
-    /// cannot be reused yet).
+    /// cannot be reused yet). Some systems (macOS) also report a stopped
+    /// process here; that is waited out.
     pub(super) fn wait_for_exit(pid: u32) {
         loop {
-            // SAFETY: `info` is a valid out-parameter; `WNOWAIT` leaves the
-            // process for `Child::wait` to reap.
-            let result = unsafe {
+            // SAFETY: a zeroed `siginfo_t` is a valid out-parameter;
+            // `WNOWAIT` leaves the process for `Child::wait` to reap.
+            let (result, code) = unsafe {
                 let mut info: libc::siginfo_t = std::mem::zeroed();
-                libc::waitid(
+                let result = libc::waitid(
                     libc::P_PID,
                     libc::id_t::from(pid),
                     &mut info,
                     libc::WEXITED | libc::WNOWAIT,
-                )
+                );
+                (result, info.si_code)
             };
-            if result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            if result == 0 {
+                if matches!(code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 return;
             }
         }
@@ -694,6 +752,8 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::sync::Mutex;
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
 
     fn set(entries: &[(&str, &str)]) -> RedactionSet {
         RedactionSet::new(
@@ -765,16 +825,27 @@ mod tests {
     }
 
     #[test]
-    fn leftmost_longest_and_overlapping_values() {
+    fn longest_value_and_overlapping_values() {
         let set = set(&[("SHORT", "abcdefgh"), ("LONG", "abcdefghijkl")]);
         assert_eq!(redact_str(&set, "abcdefghijkl"), "[REDACTED:LONG]");
         assert_eq!(redact_str(&set, "abcdefghijXX"), "[REDACTED:SHORT]ijXX");
         // The longer value is still found when it arrives across chunks.
         let out = redact_chunks(&set, &[b"abcdefgh", b"ijkl"]);
         assert_eq!(out, b"[REDACTED:LONG]");
-        // Leftmost wins over an overlapping later match.
+        // Overlapping occurrences are both withheld, with both markers.
         let set = super::tests::set(&[("A", "xxxx1234"), ("B", "1234yyyy")]);
-        assert_eq!(redact_str(&set, "xxxx1234yyyy"), "[REDACTED:A]yyyy");
+        assert_eq!(
+            redact_str(&set, "<xxxx1234yyyy>"),
+            "<[REDACTED:A][REDACTED:B]>"
+        );
+        let out = redact_chunks(&set, &[b"<xxxx12", b"34yy", b"yy>"]);
+        assert_eq!(out, b"<[REDACTED:A][REDACTED:B]>");
+        // A value that overlaps itself gives one marker per run.
+        let set = super::tests::set(&[("REPEAT", "abababab")]);
+        assert_eq!(
+            redact_str(&set, "-ababababababab-abababab"),
+            "-[REDACTED:REPEAT]-[REDACTED:REPEAT]"
+        );
     }
 
     #[test]
@@ -822,28 +893,73 @@ mod tests {
         assert_eq!(out, expected);
     }
 
-    /// Leftmost-longest replacement over the whole input at once.
+    /// The same rule as `StreamRedactor`, over the whole input at once: each
+    /// run of bytes covered by occurrences becomes the markers of the values
+    /// that extend it, in order.
     fn reference_redact(set: &RedactionSet, input: &[u8]) -> Vec<u8> {
+        let longest_at = |at: usize, beyond: usize| {
+            set.patterns
+                .iter()
+                .filter(|p| input[at..].starts_with(&p.value) && at + p.value.len() > beyond)
+                .max_by_key(|p| p.value.len())
+        };
         let mut out = Vec::new();
         let mut index = 0;
         while index < input.len() {
-            let best = set
-                .patterns
-                .iter()
-                .filter(|pattern| input[index..].starts_with(&pattern.value))
-                .max_by_key(|pattern| pattern.value.len());
-            match best {
-                Some(pattern) => {
-                    out.extend_from_slice(&pattern.marker);
-                    index += pattern.value.len();
+            let Some(first) = longest_at(index, index) else {
+                out.push(input[index]);
+                index += 1;
+                continue;
+            };
+            let mut end = index + first.value.len();
+            let mut markers = vec![&first.marker];
+            let mut inner = index + 1;
+            while inner < end {
+                if let Some(next) = longest_at(inner, end) {
+                    end = inner + next.value.len();
+                    if !markers.contains(&&next.marker) {
+                        markers.push(&next.marker);
+                    }
                 }
-                None => {
-                    out.push(input[index]);
-                    index += 1;
+                inner += 1;
+            }
+            markers
+                .into_iter()
+                .for_each(|marker| out.extend_from_slice(marker));
+            index = end;
+        }
+        out
+    }
+
+    /// The input without any byte that an occurrence of a value covers.
+    fn uncovered_bytes(set: &RedactionSet, input: &[u8]) -> Vec<u8> {
+        let mut covered = vec![false; input.len()];
+        for start in 0..input.len() {
+            for pattern in &set.patterns {
+                if input[start..].starts_with(&pattern.value) {
+                    covered[start..start + pattern.value.len()].fill(true);
                 }
             }
         }
-        out
+        input
+            .iter()
+            .zip(covered)
+            .filter(|(_, covered)| !covered)
+            .map(|(byte, _)| *byte)
+            .collect()
+    }
+
+    fn without_markers(set: &RedactionSet, output: &[u8]) -> Vec<u8> {
+        let mut text = output.to_vec();
+        for pattern in &set.patterns {
+            while let Some(at) = text
+                .windows(pattern.marker.len())
+                .position(|window| window == pattern.marker.as_slice())
+            {
+                text.drain(at..at + pattern.marker.len());
+            }
+        }
+        text
     }
 
     #[test]
@@ -875,11 +991,17 @@ mod tests {
                 chunks.push(&input[start..end]);
                 start = end;
             }
-            assert_eq!(
-                redact_chunks(&set, &chunks),
-                reference_redact(&set, &input),
+            let output = redact_chunks(&set, &chunks);
+            let context = format!(
                 "case {case}: input {:?}, chunks {chunks:?}",
                 String::from_utf8_lossy(&input)
+            );
+            assert_eq!(output, reference_redact(&set, &input), "{context}");
+            // No byte of any occurrence of a value is left in the output.
+            assert_eq!(
+                without_markers(&set, &output),
+                uncovered_bytes(&set, &input),
+                "{context}"
             );
         }
     }
@@ -995,19 +1117,19 @@ mod tests {
 
     #[cfg(unix)]
     fn run_sh(script: &str, plan: StreamPlan) -> (ExitStatus, String, String) {
+        let _lock = run_lock();
         let set = Arc::new(set(&[("DEMO_VALUE", DEMO)]));
         let out = SharedBuf::default();
         let err = SharedBuf::default();
-        let status = run_redacted(
+        let exit = run_redacted(
             sh(script),
             set,
             plan,
             Box::new(out.clone()),
             Box::new(err.clone()),
-            DrainLimits::default(),
         )
         .unwrap();
-        (status, out.text(), err.text())
+        (exit.status, out.text(), err.text())
     }
 
     #[cfg(unix)]
@@ -1065,16 +1187,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn background_process_holding_the_pipe_does_not_hang() {
+    fn background_output_after_exit_is_forwarded_redacted() {
+        // The background process outlives the command and writes after the
+        // command has exited; like a pipeline's reader, `shk` forwards it
+        // until the pipe closes, instead of breaking the writer's pipe.
         let started = Instant::now();
-        let (status, out, _) = run_sh("echo \"$DEMO_VALUE\"; (sleep 30 &)", BOTH);
-        assert!(status.success());
-        assert_eq!(out, "[REDACTED:DEMO_VALUE]\n");
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "{:?}",
-            started.elapsed()
+        let (status, out, _) = run_sh(
+            "(sleep 0.5; echo \"late $DEMO_VALUE\") & echo started",
+            BOTH,
         );
+        assert!(status.success());
+        assert_eq!(out, "started\nlate [REDACTED:DEMO_VALUE]\n");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[cfg(unix)]
@@ -1089,8 +1213,9 @@ mod tests {
                 Ok(())
             }
         }
+        let _lock = run_lock();
         let started = Instant::now();
-        let status = run_redacted(
+        let exit = run_redacted(
             sh("yes \"$DEMO_VALUE\""),
             Arc::new(set(&[("DEMO_VALUE", DEMO)])),
             StreamPlan {
@@ -1100,43 +1225,10 @@ mod tests {
             },
             Box::new(Closed),
             Box::new(io::sink()),
-            DrainLimits::default(),
         )
         .unwrap();
-        assert!(!status.success());
+        assert!(!exit.status.success());
         assert!(started.elapsed() < Duration::from_secs(10));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn background_writer_does_not_keep_shk_running() {
-        let limits = DrainLimits {
-            idle: Duration::from_millis(200),
-            max: Duration::from_millis(800),
-        };
-        let set = Arc::new(set(&[("DEMO_VALUE", DEMO)]));
-        let out = SharedBuf::default();
-        let started = Instant::now();
-        // The background loop outlives the command and writes to the pipe
-        // more often than the idle limit.
-        let status = run_redacted(
-            sh("(i=0; while [ $i -lt 50 ]; do echo \"bg $DEMO_VALUE\"; sleep 0.1; i=$((i+1)); done) & echo started"),
-            set,
-            BOTH,
-            Box::new(out.clone()),
-            Box::new(io::sink()),
-            limits,
-        )
-        .unwrap();
-        assert!(status.success());
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "{:?}",
-            started.elapsed()
-        );
-        let text = out.text();
-        assert!(text.starts_with("started\n"), "{text}");
-        assert!(!text.contains(DEMO), "{text}");
     }
 
     #[cfg(unix)]
@@ -1152,22 +1244,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn only_interrupt_and_terminate_are_reraised() {
+    fn only_outlived_interrupt_and_terminate_are_reraised() {
         use std::os::unix::process::ExitStatusExt;
         // Raw wait statuses: a signal number alone, or an exit code << 8.
+        let int = ExitStatus::from_raw(libc::SIGINT);
+        let term = ExitStatus::from_raw(libc::SIGTERM);
+        let both = [libc::SIGINT, libc::SIGTERM];
+        assert_eq!(signal_to_reraise(&int, &both), Some(libc::SIGINT));
+        assert_eq!(signal_to_reraise(&term, &both), Some(libc::SIGTERM));
+        // The command died of a signal that `shk` never received.
+        assert_eq!(signal_to_reraise(&term, &[libc::SIGINT]), None);
+        assert_eq!(signal_to_reraise(&int, &[]), None);
         assert_eq!(
-            signal_to_reraise(&ExitStatus::from_raw(libc::SIGINT)),
-            Some(libc::SIGINT)
-        );
-        assert_eq!(
-            signal_to_reraise(&ExitStatus::from_raw(libc::SIGTERM)),
-            Some(libc::SIGTERM)
-        );
-        assert_eq!(
-            signal_to_reraise(&ExitStatus::from_raw(libc::SIGPIPE)),
+            signal_to_reraise(&ExitStatus::from_raw(libc::SIGPIPE), &both),
             None
         );
-        assert_eq!(signal_to_reraise(&ExitStatus::from_raw(3 << 8)), None);
+        assert_eq!(
+            signal_to_reraise(&ExitStatus::from_raw(3 << 8), &both),
+            None
+        );
     }
 
     /// Runs inside a separate test process started by `signal_case`, so the
@@ -1189,16 +1284,24 @@ mod tests {
             std::path::Path::new(&ready).display()
         );
         let out = SharedBuf::default();
-        let status = run_redacted(
+        let exit = run_redacted(
             sh(&script),
             Arc::new(set(&[("DEMO_VALUE", DEMO)])),
             BOTH,
             Box::new(out.clone()),
             Box::new(io::sink()),
-            DrainLimits::default(),
         )
         .unwrap();
-        std::fs::write(out_path, format!("{:?} {}", status.code(), out.text())).unwrap();
+        std::fs::write(
+            out_path,
+            format!(
+                "{:?} {:?} {}",
+                exit.status.code(),
+                exit.received,
+                out.text()
+            ),
+        )
+        .unwrap();
     }
 
     /// Sends `signal` to a test process (standing in for `shk`) while it runs
@@ -1223,7 +1326,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             // Outside any terminal's foreground group, even under
-            // `cargo test` in a terminal: the signal goes to "shk" alone.
+            // `cargo test` in a terminal.
             .process_group(0);
         let mut helper = helper.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1246,16 +1349,16 @@ mod tests {
     fn sigterm_is_forwarded_to_the_command() {
         assert_eq!(
             signal_case(libc::SIGTERM),
-            "Some(4) TERM [REDACTED:DEMO_VALUE]\n"
+            format!("Some(4) [{}] TERM [REDACTED:DEMO_VALUE]\n", libc::SIGTERM)
         );
     }
 
     #[cfg(unix)]
     #[test]
-    fn sigint_sent_to_shk_alone_is_forwarded() {
+    fn sigint_sent_by_a_process_is_forwarded() {
         assert_eq!(
             signal_case(libc::SIGINT),
-            "Some(3) INT [REDACTED:DEMO_VALUE]\n"
+            format!("Some(3) [{}] INT [REDACTED:DEMO_VALUE]\n", libc::SIGINT)
         );
     }
 }

@@ -2,12 +2,11 @@ use crate::args::{
     DotenvxDeleteArgs, DotenvxRunArgs, EnvDecryptArgs, EnvEncryptArgs, EnvKeyDeleteArgs,
     EnvKeyExportArgs, EnvKeyImportArgs, EnvKeyMigrateArgs, EnvRunArgs,
 };
-use crate::env_redact::{
-    DrainLimits, MIN_REDACT_LEN, OutputContext, RedactionSet, effective_setting, plan_streams,
-    run_redacted,
-};
 #[cfg(unix)]
-use crate::env_redact::{reraise, signal_to_reraise};
+use crate::env_redact::reraise;
+use crate::env_redact::{
+    MIN_REDACT_LEN, OutputContext, RedactionSet, effective_setting, plan_streams, run_redacted,
+};
 use crate::env_store::{
     EnvStores, ProjectIdentity, SecretStore, open_env_stores, open_pseudonymize_store,
     with_secret_store_lock,
@@ -277,22 +276,15 @@ fn run_with_output(
 
     let context = || format!("run `{}`", args.command.join(" "));
     let status = if plan.any() && !redaction.is_empty() {
-        let status = run_redacted(
-            cmd,
-            std::sync::Arc::new(redaction),
-            plan,
-            stdout,
-            stderr,
-            DrainLimits::default(),
-        )
-        .with_context(context)?;
+        let exit = run_redacted(cmd, std::sync::Arc::new(redaction), plan, stdout, stderr)
+            .with_context(context)?;
         // `shk` outlived a SIGINT / SIGTERM to let the command finish; end
         // the way the command did, as `shk` would have without redaction.
         #[cfg(unix)]
-        if let Some(signal) = signal_to_reraise(&status) {
+        if let Some(signal) = exit.signal_to_reraise() {
             reraise(signal);
         }
-        status
+        exit.status
     } else {
         cmd.status().with_context(context)?
     };
@@ -4893,6 +4885,7 @@ mod tests {
 
         let script = "echo \"$DEMO_TOKEN $SHORT_VALUE $APP_MODE\"; echo \"err $DEMO_TOKEN\" >&2";
         let run = |redact: bool, output: OutputContext| {
+            let _lock = crate::env_redact::run_lock();
             let out = Captured::default();
             let err = Captured::default();
             run_with_output(
