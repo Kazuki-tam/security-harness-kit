@@ -5995,7 +5995,23 @@ fn env_run_rejects_unknown_redact_output_setting() {
         .expect("env run");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("redact_output"), "{stderr}");
+    assert!(
+        stderr.contains("unsupported env.redact_output `sometimes`"),
+        "{stderr}"
+    );
+
+    // Commands that do not use the setting still load the policy.
+    let scan = shk_cmd()
+        .current_dir(dir.path())
+        .args(["scan", ".", "--json"])
+        .output()
+        .expect("scan");
+    assert_eq!(
+        scan.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
 }
 
 #[test]

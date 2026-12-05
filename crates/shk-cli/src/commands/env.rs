@@ -248,6 +248,7 @@ fn run_with_output(
 ) -> Result<()> {
     let (project_root, project, stores) = load_env_context_with(cwd, open_stores)?;
     let (policy, _) = Policy::load_from_dir(&project_root)?;
+    let configured = policy.env_redact_output()?;
     let mut key_materials = read_native_env_run_keys(
         stores.native.as_ref(),
         stores.dotenvx.as_ref(),
@@ -264,12 +265,15 @@ fn run_with_output(
             "shk env run: output redaction is off (--no-redact); decrypted values can appear in the command's output"
         );
     }
-    let setting = effective_setting(args.redact, args.no_redact, policy.env.redact_output);
+    let setting = effective_setting(args.redact, args.no_redact, configured);
     let plan = plan_streams(setting, output);
     let redaction = RedactionSet::new(encrypted_values);
-    // Only on a terminal: a line of `shk`'s own would otherwise end up in
-    // output that a script captures or compares.
-    if plan.any() && redaction.skipped_short() > 0 && output.stderr_is_terminal {
+    // Not into stderr that a script captures or compares; an agent is told,
+    // since these values reach its context.
+    if plan.any()
+        && redaction.skipped_short() > 0
+        && (output.stderr_is_terminal || output.agent_detected)
+    {
         eprintln!(
             "shk env run: {} encrypted value(s) shorter than {MIN_REDACT_LEN} bytes are not redacted",
             redaction.skipped_short()
