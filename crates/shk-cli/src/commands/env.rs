@@ -267,7 +267,9 @@ fn run_with_output(
     let setting = effective_setting(args.redact, args.no_redact, policy.env.redact_output);
     let plan = plan_streams(setting, output);
     let redaction = RedactionSet::new(encrypted_values);
-    if plan.any() && redaction.skipped_short() > 0 {
+    // Only on a terminal: a line of `shk`'s own would otherwise end up in
+    // output that a script captures or compares.
+    if plan.any() && redaction.skipped_short() > 0 && output.stderr_is_terminal {
         eprintln!(
             "shk env run: {} encrypted value(s) shorter than {MIN_REDACT_LEN} bytes are not redacted",
             redaction.skipped_short()
@@ -4885,7 +4887,6 @@ mod tests {
 
         let script = "echo \"$DEMO_TOKEN $SHORT_VALUE $APP_MODE\"; echo \"err $DEMO_TOKEN\" >&2";
         let run = |redact: bool, output: OutputContext| {
-            let _lock = crate::env_redact::run_lock();
             let out = Captured::default();
             let err = Captured::default();
             run_with_output(

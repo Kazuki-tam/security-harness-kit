@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// Values shorter than this are not redacted: replacing `true` or `3000`
@@ -37,7 +38,11 @@ const READ_CHUNK: usize = 8192;
 /// `shk` passed on, before it ends with that signal itself. A process the
 /// command started in the background may hold the pipes open for good.
 #[cfg(unix)]
-const SIGNAL_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
+const SIGNAL_DRAIN: Duration = Duration::from_secs(1);
+
+/// How long after the command exited `shk` says why it has not returned:
+/// something the command started still holds its output open.
+const HELD_NOTICE_AFTER: Duration = Duration::from_secs(5);
 
 struct Pattern {
     value: Zeroizing<Vec<u8>>,
@@ -392,15 +397,35 @@ pub(crate) fn reraise(signal: libc::c_int) {
 /// Returns once the command has exited and every redacted pipe has reached
 /// end of input, as a reader at the end of a shell pipeline does: a
 /// background process that the command started and that still holds the
-/// pipe keeps `shk` forwarding (and redacting) its output. When the command
-/// died of a signal that `shk` passed on, it waits for the pipes at most
-/// [`SIGNAL_DRAIN`], so `shk` ends when asked to.
+/// pipe keeps `shk` forwarding (and redacting) its output. Returning earlier
+/// would close the pipe under that process, which then fails or dies on its
+/// next write. `shk` says so on stderr once, [`HELD_NOTICE_AFTER`] the exit.
+/// When the command died of a signal that `shk` passed on, it waits for the
+/// pipes at most [`SIGNAL_DRAIN`], so `shk` ends when asked to.
 pub(crate) fn run_redacted(
+    cmd: Command,
+    set: Arc<RedactionSet>,
+    plan: StreamPlan,
+    stdout: Box<dyn Write + Send>,
+    stderr: Box<dyn Write + Send>,
+) -> io::Result<RedactedExit> {
+    run_redacted_with(cmd, set, plan, stdout, stderr, HELD_NOTICE_AFTER, || {
+        eprintln!(
+            "shk env run: the command has exited, but a process it started still holds its output open; \
+             forwarding until that process closes it or exits (redirect its output to return at once)"
+        );
+    })
+}
+
+/// [`run_redacted`], with the delay before `notify_held` is called passed in.
+fn run_redacted_with(
     mut cmd: Command,
     set: Arc<RedactionSet>,
     plan: StreamPlan,
     stdout: Box<dyn Write + Send>,
     stderr: Box<dyn Write + Send>,
+    held_notice_after: Duration,
+    notify_held: impl FnOnce(),
 ) -> io::Result<RedactedExit> {
     let mut merged_reader = None;
     if plan.merged {
@@ -428,26 +453,43 @@ pub(crate) fn run_redacted(
     #[cfg(unix)]
     signals.set_child(child.id());
 
-    let mut pumps = Vec::new();
-    let (done_sender, done) = std::sync::mpsc::channel::<()>();
-    let mut spawn_pump = |reader: Box<dyn Read + Send>, writer: Box<dyn Write + Send>| {
-        let set = Arc::clone(&set);
-        let done_sender = done_sender.clone();
-        pumps.push(std::thread::spawn(move || {
-            pump(reader, writer, &set);
-            let _ = done_sender.send(());
-        }));
-    };
+    let mut streams: Vec<(Box<dyn Read + Send>, Box<dyn Write + Send>)> = Vec::new();
     if let Some(reader) = merged_reader {
-        spawn_pump(Box::new(reader), stdout);
+        streams.push((Box::new(reader), stdout));
     } else {
         if let Some(reader) = child.stdout.take() {
-            spawn_pump(Box::new(reader), stdout);
+            streams.push((Box::new(reader), stdout));
         }
         if let Some(reader) = child.stderr.take() {
-            spawn_pump(Box::new(reader), stderr);
+            streams.push((Box::new(reader), stderr));
         }
     }
+    // Each pump reports when it is done; one that panics drops its sender
+    // instead, so waiting on the channel never outlasts the pumps.
+    let (done_sender, done) = std::sync::mpsc::channel::<()>();
+    let pumps: Vec<_> = streams
+        .into_iter()
+        .map(|(reader, writer)| {
+            let set = Arc::clone(&set);
+            let done_sender = done_sender.clone();
+            std::thread::spawn(move || {
+                pump(reader, writer, &set);
+                let _ = done_sender.send(());
+            })
+        })
+        .collect();
+    drop(done_sender);
+    // True when every pump ended within `limit`.
+    let pumps_end_within = |limit: Duration| {
+        let deadline = Instant::now() + limit;
+        (0..pumps.len()).all(|_| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            !matches!(
+                done.recv_timeout(left),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            )
+        })
+    };
 
     // Wait without reaping, then stop forwarding signals before the PID is
     // released (and could be reused). From here on SIGINT / SIGTERM end
@@ -464,19 +506,14 @@ pub(crate) fn run_redacted(
     #[cfg(not(unix))]
     let ending_with_signal = false;
     if ending_with_signal {
+        // A pump still running after this is left behind: `shk` is about to
+        // end with the signal.
         #[cfg(unix)]
-        {
-            let deadline = std::time::Instant::now() + SIGNAL_DRAIN;
-            for _ in 0..pumps.len() {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if done.recv_timeout(left).is_err() {
-                    break;
-                }
-            }
-        }
-        // A pump still running is left behind: `shk` is about to end.
-        drop(done);
+        pumps_end_within(SIGNAL_DRAIN);
     } else {
+        if !pumps_end_within(held_notice_after) {
+            notify_held();
+        }
         for pump in pumps {
             let _ = pump.join();
         }
@@ -488,30 +525,26 @@ pub(crate) fn run_redacted(
     })
 }
 
-/// Serializes tests that run commands through [`run_redacted`]: the signal
-/// handlers it installs are process-wide.
-#[cfg(all(test, unix))]
-pub(crate) fn run_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// While the command runs, `shk` does not die from `SIGINT` or `SIGTERM`: it
 /// lets the command decide when to stop, so the command's last output is
 /// still redacted.
 ///
 /// - `SIGTERM` is forwarded to the command.
 /// - `SIGINT` sent by a process (`kill`) is forwarded. One the terminal sent
-///   (Ctrl-C) is forwarded only if `shk` is not in the terminal's foreground
-///   process group; when it is, the terminal delivered it to the command as
-///   well, and a second copy would read as a second Ctrl-C ("press again to
-///   force quit").
+///   (Ctrl-C) is forwarded unless the command is in the terminal's
+///   foreground process group: there the terminal delivered it to the command
+///   as well, and a second copy would read as a second Ctrl-C ("press again
+///   to force quit").
+/// - A signal sent to the whole process group or control group with `kill`
+///   cannot be told from one sent to `shk` alone, so the command gets it
+///   twice: its own copy and the forwarded one. Dropping the forwarded copy
+///   would leave a command that was not signalled running.
 /// - A disposition of `SIG_IGN` inherited from the parent is kept.
 #[cfg(unix)]
 mod signals {
     use std::io;
     use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     static CHILD_PID: AtomicI32 = AtomicI32::new(0);
     /// A signal that arrived before the command had a PID.
@@ -522,6 +555,9 @@ mod signals {
     static RECEIVED: AtomicU32 = AtomicU32::new(0);
     /// Handlers running right now, so `finish` can wait for them.
     static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+    /// Held by the one `Guard` whose handlers are installed: the handlers
+    /// and the state above are process-wide.
+    static INSTALLED: Mutex<()> = Mutex::new(());
 
     /// `si_code` of a signal sent with `kill`.
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -553,10 +589,18 @@ mod signals {
         }
     }
 
-    fn in_terminal_foreground() -> bool {
+    /// True when a Ctrl-C on the controlling terminal reaches process `pid`
+    /// directly: its process group is the terminal's foreground group. A
+    /// command that moved to a group or session of its own is not reached.
+    fn terminal_interrupts(pid: libc::pid_t) -> bool {
         let tty = TTY_FD.load(Ordering::SeqCst);
-        // SAFETY: `tcgetpgrp` and `getpgrp` are async-signal-safe.
-        tty >= 0 && unsafe { libc::tcgetpgrp(tty) == libc::getpgrp() }
+        if tty < 0 {
+            return false;
+        }
+        // SAFETY: both calls only read kernel state for a descriptor and a
+        // PID; a failure gives -1, which is not treated as a match.
+        let (foreground, group) = unsafe { (libc::tcgetpgrp(tty), libc::getpgid(pid)) };
+        foreground > 0 && foreground == group
     }
 
     #[cfg(any(
@@ -608,12 +652,11 @@ mod signals {
         _context: *mut libc::c_void,
     ) {
         handler(signal, || {
-            // Before the command exists, a terminal's Ctrl-C has not reached
-            // it either.
-            if CHILD_PID.load(Ordering::SeqCst) == 0
-                || sent_by_process(info)
-                || !in_terminal_foreground()
-            {
+            // A Ctrl-C that the terminal also delivered to the command is not
+            // forwarded: a second copy would read as a second Ctrl-C. Before
+            // the command exists, nothing has reached it.
+            let pid = CHILD_PID.load(Ordering::SeqCst);
+            if pid == 0 || sent_by_process(info) || !terminal_interrupts(pid) {
                 deliver(signal);
             }
         });
@@ -661,11 +704,13 @@ mod signals {
         previous: Vec<(libc::c_int, libc::sigaction)>,
         tty: libc::c_int,
         child: i32,
-        finished: bool,
+        /// `Some` until `finish`; a second run in this process waits for it.
+        installed: Option<MutexGuard<'static, ()>>,
     }
 
     impl Guard {
         pub(super) fn install() -> Self {
+            let installed = INSTALLED.lock().unwrap_or_else(PoisonError::into_inner);
             // SAFETY: a valid C string; `O_CLOEXEC` keeps the descriptor out
             // of the command. -1 when there is no controlling terminal.
             let tty = unsafe {
@@ -704,7 +749,7 @@ mod signals {
                 previous,
                 tty,
                 child: 0,
-                finished: false,
+                installed: Some(installed),
             }
         }
 
@@ -727,10 +772,9 @@ mod signals {
         /// the command's PID after this returns. Returns the signals that
         /// were received (and handled) since `install`.
         pub(super) fn finish(&mut self) -> Vec<libc::c_int> {
-            if self.finished {
+            let Some(installed) = self.installed.take() else {
                 return Vec::new();
-            }
-            self.finished = true;
+            };
             let _ = CHILD_PID.compare_exchange(self.child, 0, Ordering::SeqCst, Ordering::SeqCst);
             for (signal, old) in &self.previous {
                 // SAFETY: restores the disposition saved by `install`.
@@ -749,6 +793,7 @@ mod signals {
                 }
             }
             let received = RECEIVED.swap(0, Ordering::SeqCst);
+            drop(installed);
             self.previous
                 .iter()
                 .map(|(signal, _)| *signal)
@@ -802,8 +847,6 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::sync::Mutex;
-    #[cfg(unix)]
-    use std::time::{Duration, Instant};
 
     fn set(entries: &[(&str, &str)]) -> RedactionSet {
         RedactionSet::new(
@@ -1167,7 +1210,6 @@ mod tests {
 
     #[cfg(unix)]
     fn run_sh(script: &str, plan: StreamPlan) -> (ExitStatus, String, String) {
-        let _lock = run_lock();
         let set = Arc::new(set(&[("DEMO_VALUE", DEMO)]));
         let out = SharedBuf::default();
         let err = SharedBuf::default();
@@ -1253,6 +1295,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn held_output_is_announced_once_and_still_forwarded() {
+        let run = |script: &str| {
+            let out = SharedBuf::default();
+            let mut notices = 0;
+            run_redacted_with(
+                sh(script),
+                Arc::new(set(&[("DEMO_VALUE", DEMO)])),
+                BOTH,
+                Box::new(out.clone()),
+                Box::new(io::sink()),
+                Duration::from_millis(100),
+                || notices += 1,
+            )
+            .unwrap();
+            (notices, out.text())
+        };
+        assert_eq!(
+            run("(sleep 0.6; echo \"late $DEMO_VALUE\") & echo started"),
+            (1, "started\nlate [REDACTED:DEMO_VALUE]\n".to_string())
+        );
+        // Nothing holds the output: no notice.
+        assert_eq!(run("echo done"), (0, "done\n".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn closed_downstream_stops_the_child_writes() {
         struct Closed;
         impl Write for Closed {
@@ -1263,7 +1331,6 @@ mod tests {
                 Ok(())
             }
         }
-        let _lock = run_lock();
         let started = Instant::now();
         let exit = run_redacted(
             sh("yes \"$DEMO_VALUE\""),
@@ -1315,28 +1382,17 @@ mod tests {
         );
     }
 
-    /// Runs inside a separate test process started by `signal_case`, so the
+    /// Runs inside a separate test process started by `helper_case`, so the
     /// signal it receives cannot disturb other tests.
     #[cfg(unix)]
     #[test]
     #[ignore = "helper for the signal tests; does nothing unless they start it"]
     fn signal_helper() {
-        let (Some(out_path), Some(ready)) = (
+        let (Some(out_path), Some(script)) = (
             std::env::var_os("SHK_SIGNAL_TEST_OUT"),
-            std::env::var_os("SHK_SIGNAL_TEST_READY"),
+            std::env::var("SHK_SIGNAL_TEST_SCRIPT").ok(),
         ) else {
             return;
-        };
-        let ready = std::path::Path::new(&ready).display();
-        let script = if std::env::var_os("SHK_SIGNAL_TEST_ORPHAN").is_some_and(|v| !v.is_empty()) {
-            // Dies of the signal while a background process holds the pipe.
-            format!("sleep 30 & echo \"up $DEMO_VALUE\"; touch '{ready}'; sleep 30")
-        } else {
-            format!(
-                "trap 'echo \"INT $DEMO_VALUE\"; exit 3' INT; \
-                 trap 'echo \"TERM $DEMO_VALUE\"; exit 4' TERM; \
-                 touch '{ready}'; sleep 10 >/dev/null 2>&1 & wait"
-            )
         };
         let started = Instant::now();
         let out = SharedBuf::default();
@@ -1366,11 +1422,24 @@ mod tests {
         .unwrap();
     }
 
-    /// Sends `signal` to a test process (standing in for `shk`) while it runs
-    /// a redacted command, and returns what that process recorded.
+    /// Traps both signals and waits to be signalled.
     #[cfg(unix)]
-    fn signal_case(signal: libc::c_int, orphan: bool) -> String {
-        use std::os::unix::process::CommandExt;
+    const TRAPPING: &str = "trap 'echo \"INT $DEMO_VALUE\"; exit 3' INT; \
+                            trap 'echo \"TERM $DEMO_VALUE\"; exit 4' TERM; \
+                            touch \"$READY\"; sleep 10 >/dev/null 2>&1 & wait";
+    /// Dies of the signal while a background process holds the pipe.
+    #[cfg(unix)]
+    const ORPHANING: &str = "sleep 30 & echo \"up $DEMO_VALUE\"; touch \"$READY\"; sleep 30";
+
+    /// Starts a test process (standing in for `shk`) that runs `script`
+    /// redacted, calls `interrupt` with its PID once the script has touched
+    /// `$READY`, and returns what that process recorded.
+    #[cfg(unix)]
+    fn helper_case(
+        script: &str,
+        configure: impl FnOnce(&mut Command),
+        interrupt: impl FnOnce(libc::pid_t),
+    ) -> String {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
         let ready = dir.path().join("ready");
@@ -1383,40 +1452,54 @@ mod tests {
                 "--test-threads=1",
             ])
             .env("SHK_SIGNAL_TEST_OUT", &out)
-            .env("SHK_SIGNAL_TEST_READY", &ready)
-            .env("SHK_SIGNAL_TEST_ORPHAN", if orphan { "1" } else { "" })
+            .env("SHK_SIGNAL_TEST_SCRIPT", script)
+            .env("READY", &ready)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // Outside any terminal's foreground group, even under
-            // `cargo test` in a terminal.
-            .process_group(0);
+            .stderr(Stdio::null());
+        configure(&mut helper);
         let mut helper = helper.spawn().unwrap();
+        let pid = libc::pid_t::try_from(helper.id()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while !ready.exists() {
             assert!(Instant::now() < deadline, "helper did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
         std::thread::sleep(Duration::from_millis(100));
-        // SAFETY: plain `kill` on the helper's PID, not yet reaped.
-        unsafe {
-            libc::kill(i32::try_from(helper.id()).unwrap(), signal);
-        }
+        interrupt(pid);
         let status = helper.wait().unwrap();
         // SAFETY: plain `kill` on the helper's process group, ending any
         // background process the command left behind.
         unsafe {
-            libc::kill(-i32::try_from(helper.id()).unwrap(), libc::SIGKILL);
+            libc::kill(-pid, libc::SIGKILL);
         }
         assert!(status.success(), "helper: {status:?}");
         std::fs::read_to_string(out).unwrap()
+    }
+
+    /// Sends `signal` to the process standing in for `shk` alone.
+    #[cfg(unix)]
+    fn signal_case(signal: libc::c_int, script: &str) -> String {
+        use std::os::unix::process::CommandExt;
+        helper_case(
+            script,
+            // Outside any terminal's foreground group, even under
+            // `cargo test` in a terminal.
+            |helper| {
+                helper.process_group(0);
+            },
+            // SAFETY: plain `kill` on the helper's PID, not yet reaped.
+            |pid| unsafe {
+                libc::kill(pid, signal);
+            },
+        )
     }
 
     #[cfg(unix)]
     #[test]
     fn sigterm_is_forwarded_to_the_command() {
         assert_eq!(
-            signal_case(libc::SIGTERM, false),
+            signal_case(libc::SIGTERM, TRAPPING),
             format!(
                 "Some(4) [{}] None TERM [REDACTED:DEMO_VALUE]\n",
                 libc::SIGTERM
@@ -1428,7 +1511,7 @@ mod tests {
     #[test]
     fn sigint_sent_by_a_process_is_forwarded() {
         assert_eq!(
-            signal_case(libc::SIGINT, false),
+            signal_case(libc::SIGINT, TRAPPING),
             format!(
                 "Some(3) [{}] None INT [REDACTED:DEMO_VALUE]\n",
                 libc::SIGINT
@@ -1440,11 +1523,82 @@ mod tests {
     #[test]
     fn forwarded_signal_does_not_wait_for_a_background_process() {
         assert_eq!(
-            signal_case(libc::SIGTERM, true),
+            signal_case(libc::SIGTERM, ORPHANING),
             format!(
                 "None [{0}] Some({0}) up [REDACTED:DEMO_VALUE]\n",
                 libc::SIGTERM
             )
+        );
+    }
+
+    /// Presses Ctrl-C on a terminal whose foreground job is the process
+    /// standing in for `shk`, and returns what that process recorded: the
+    /// command prints how many `SIGINT`s it counted. `launcher` is put in
+    /// front of the shell that counts.
+    #[cfg(target_os = "linux")]
+    fn terminal_interrupt_case(launcher: &str) -> String {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: valid out-pointers; null name, termios and window size
+        // are allowed.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0, "openpty");
+        // SAFETY: both descriptors were just opened and are owned here.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        // Counts the interrupts it gets for a second and a half.
+        let script = format!(
+            "exec {launcher} sh -c 'n=0; trap \"n=\\$((n+1))\" INT; touch \"$READY\"; i=0; \
+             while [ $i -lt 15 ]; do sleep 0.1; i=$((i+1)); done; echo \"interrupts=$n\"'"
+        );
+        helper_case(
+            &script,
+            move |helper| {
+                helper.stdin(slave);
+                // SAFETY: `setsid` and `ioctl` are async-signal-safe. The
+                // helper becomes the leader of a new session with the
+                // terminal (its stdin) as controlling terminal, so it is the
+                // terminal's foreground process group.
+                unsafe {
+                    helper.pre_exec(|| {
+                        if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            },
+            |_| {
+                // SAFETY: writes one byte from a valid buffer; the terminal
+                // turns Ctrl-C into `SIGINT` for its foreground group.
+                let written = unsafe { libc::write(master.as_raw_fd(), [3u8].as_ptr().cast(), 1) };
+                assert_eq!(written, 1, "write Ctrl-C");
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_interrupt_reaches_the_command_once() {
+        // In the foreground group the terminal signals the command itself.
+        assert_eq!(
+            terminal_interrupt_case(""),
+            format!("Some(0) [{}] None interrupts=1\n", libc::SIGINT)
+        );
+        // A command in a session of its own only gets the forwarded copy.
+        assert_eq!(
+            terminal_interrupt_case("setsid"),
+            format!("Some(0) [{}] None interrupts=1\n", libc::SIGINT)
         );
     }
 }
