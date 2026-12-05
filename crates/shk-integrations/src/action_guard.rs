@@ -4863,21 +4863,40 @@ const PACKAGE_RUNNERS: &[&str] = &["npx", "bunx", "pnpx", "pnpm", "npm", "yarn",
 
 /// The arguments of a `shk` invocation: `shk …`, `security-harness-kit …`,
 /// or either name behind a package runner. Quotes and backslashes are
-/// removed first (the shell joins `r''un` into `run`), then the words are
-/// split where the shell or an option ends one (`decrypt>out`,
-/// `--reveal=true`).
+/// removed (the shell joins `r''un` into `run`), and the words are split
+/// where the shell or an option ends one (`decrypt>out`, `--reveal=true`).
 fn shk_arguments(normalized: &str) -> Option<Vec<String>> {
-    let unquoted = unquote(normalized);
+    // Backslashes stay until the command names are read: there one may be a
+    // Windows path separator (`.\shk.exe`) instead of a shell escape.
+    let unquoted: String = normalized
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"'))
+        .collect();
     let mut words = unquoted.split(['<', '>']).flat_map(shell_words);
-    let first = command_basename(words.next()?);
-    if !is_shk_name(first) {
-        if !PACKAGE_RUNNERS.contains(&first) {
+    let first = words.next()?;
+    if !command_is(first, is_shk_name) {
+        if !command_is(first, |name| PACKAGE_RUNNERS.contains(&name)) {
             return None;
         }
         // The runner's own words, up to the name of the package or binary.
-        words.find(|word| is_shk_name(command_basename(word)))?;
+        words.find(|word| command_is(word, is_shk_name))?;
     }
-    Some(words.map(str::to_string).collect())
+    Some(words.map(|word| word.replace('\\', "")).collect())
+}
+
+/// True when `word` names a command that `matches`, whether a backslash in
+/// it is a path separator (`node_modules\.bin\shk.cmd`) or a shell escape
+/// (`s\hk`). The extension of a Windows launcher is not part of the name.
+fn command_is(word: &str, matches: impl Fn(&str) -> bool) -> bool {
+    let name_matches = |word: &str| {
+        let name = command_basename(word);
+        let name = [".cmd", ".ps1", ".bat"]
+            .iter()
+            .find_map(|extension| name.strip_suffix(extension))
+            .unwrap_or(name);
+        matches(name)
+    };
+    name_matches(word) || name_matches(&word.replace('\\', ""))
 }
 
 /// `shk`, the package name, or the package with a version
@@ -4887,12 +4906,6 @@ fn is_shk_name(word: &str) -> bool {
         || word
             .strip_prefix(SHK_PACKAGE)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
-}
-
-fn unquote(word: &str) -> String {
-    word.chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-        .collect()
 }
 
 fn has_word(words: &[String], wanted: &str) -> bool {
@@ -9813,6 +9826,18 @@ mod tests {
                 "./node_modules/.bin/shk env run --no-redact -- npm start",
                 "secret_dump_command",
             ),
+            // Windows paths and launchers; a backslash that is an escape.
+            (".\\shk.exe env decrypt -f .env", "secret_dump_command"),
+            (
+                "c:\\tools\\shk.exe env key show --reveal",
+                "secret_dump_command",
+            ),
+            (
+                ".\\node_modules\\.bin\\shk.cmd env run --no-redact -- npm start",
+                "secret_dump_command",
+            ),
+            ("npx.cmd shk env decrypt", "secret_dump_command"),
+            ("s\\hk env decrypt", "secret_dump_command"),
             // Shell punctuation that touches a word.
             ("(shk env decrypt)", "secret_dump_command"),
             ("echo $(shk env key show --reveal)", "secret_dump_command"),

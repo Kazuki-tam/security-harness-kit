@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -43,6 +44,10 @@ const SIGNAL_DRAIN: Duration = Duration::from_secs(1);
 /// How long after the command exited `shk` says why it has not returned:
 /// something the command started still holds its output open.
 const HELD_NOTICE_AFTER: Duration = Duration::from_secs(5);
+
+/// How long a forwarder must wait for input, after that, before `shk` takes
+/// its pipe to be held open by another process.
+const HELD_POLL: Duration = Duration::from_millis(250);
 
 struct Pattern {
     value: Zeroizing<Vec<u8>>,
@@ -324,7 +329,12 @@ fn stdout_and_stderr_share_target() -> bool {
 /// early when the writer fails (a closed downstream pipe): dropping `reader`
 /// then closes the read end, so the writing process sees `EPIPE` / `SIGPIPE`
 /// on its next write, as it would writing to the closed pipe directly.
-fn pump(mut reader: impl Read, mut writer: Box<dyn Write + Send>, set: &RedactionSet) {
+fn pump(
+    mut reader: impl Read,
+    mut writer: Box<dyn Write + Send>,
+    set: &RedactionSet,
+    progress: &PumpProgress,
+) {
     let mut redactor = StreamRedactor::new(set);
     let mut buf = Zeroizing::new(vec![0u8; READ_CHUNK]);
     let mut out = Vec::with_capacity(READ_CHUNK + set.max_len);
@@ -335,20 +345,41 @@ fn pump(mut reader: impl Read, mut writer: Box<dyn Write + Send>, set: &Redactio
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
+        progress.reads.fetch_add(1, Ordering::Relaxed);
         out.clear();
         redactor.feed(&buf[..n], &mut out);
-        if !out.is_empty()
-            && writer
-                .write_all(&out)
-                .and_then(|()| writer.flush())
-                .is_err()
-        {
+        if out.is_empty() {
+            continue;
+        }
+        progress.writing.store(true, Ordering::Relaxed);
+        let written = writer.write_all(&out).and_then(|()| writer.flush());
+        progress.writing.store(false, Ordering::Relaxed);
+        if written.is_err() {
             return;
         }
     }
     out.clear();
     redactor.finish(&mut out);
+    progress.writing.store(true, Ordering::Relaxed);
     let _ = writer.write_all(&out).and_then(|()| writer.flush());
+}
+
+/// What a [`pump`] is doing, for telling a pipe that another process holds
+/// open (the pump waits for input) from a slow reader of `shk`'s own output
+/// (the pump waits in a write).
+#[derive(Default)]
+struct PumpProgress {
+    /// Reads that returned data.
+    reads: AtomicU64,
+    writing: AtomicBool,
+}
+
+impl PumpProgress {
+    /// The number of reads so far, unless the pump is writing.
+    fn reads_while_idle(&self) -> Option<u64> {
+        let reads = self.reads.load(Ordering::Relaxed);
+        (!self.writing.load(Ordering::Relaxed)).then_some(reads)
+    }
 }
 
 /// How a redacted run ended.
@@ -472,23 +503,42 @@ fn run_redacted_with(
         .map(|(reader, writer)| {
             let set = Arc::clone(&set);
             let done_sender = done_sender.clone();
-            std::thread::spawn(move || {
-                pump(reader, writer, &set);
-                let _ = done_sender.send(());
-            })
+            let progress = Arc::new(PumpProgress::default());
+            let handle = {
+                let progress = Arc::clone(&progress);
+                std::thread::spawn(move || {
+                    pump(reader, writer, &set, &progress);
+                    let _ = done_sender.send(());
+                })
+            };
+            (handle, progress)
         })
         .collect();
     drop(done_sender);
-    // True when every pump ended within `limit`.
-    let pumps_end_within = |limit: Duration| {
+    let mut running = pumps.len();
+    // True when every pump has ended within `limit`.
+    let mut pumps_end_within = |limit: Duration| {
         let deadline = Instant::now() + limit;
-        (0..pumps.len()).all(|_| {
+        while running > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
-            !matches!(
-                done.recv_timeout(left),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            )
-        })
+            match done.recv_timeout(left) {
+                Ok(()) => running -= 1,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => running = 0,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
+            }
+        }
+        true
+    };
+    // The reads of each pump that has not ended and is not writing.
+    let idle_reads = || -> Vec<Option<u64>> {
+        pumps
+            .iter()
+            .map(|(handle, progress)| {
+                (!handle.is_finished())
+                    .then(|| progress.reads_while_idle())
+                    .flatten()
+            })
+            .collect()
     };
 
     // Wait without reaping, then stop forwarding signals before the PID is
@@ -511,10 +561,26 @@ fn run_redacted_with(
         #[cfg(unix)]
         pumps_end_within(SIGNAL_DRAIN);
     } else {
+        // Say so once a pump has waited for input for a whole `HELD_POLL`
+        // after the notice delay: another process holds its pipe open. A
+        // pump that waits in a write has a slow reader instead.
         if !pumps_end_within(held_notice_after) {
-            notify_held();
+            loop {
+                let before = idle_reads();
+                if pumps_end_within(HELD_POLL) {
+                    break;
+                }
+                let waits_for_input = before
+                    .iter()
+                    .zip(idle_reads())
+                    .any(|(before, after)| before.is_some() && *before == after);
+                if waits_for_input {
+                    notify_held();
+                    break;
+                }
+            }
         }
-        for pump in pumps {
+        for (pump, _) in pumps {
             let _ = pump.join();
         }
     }
@@ -559,7 +625,12 @@ mod signals {
     /// and the state above are process-wide.
     static INSTALLED: Mutex<()> = Mutex::new(());
 
-    /// `si_code` of a signal sent with `kill`.
+    /// `si_code` of a signal sent with `kill`. Where the system does not
+    /// report it (macOS is said to report 0 for such a signal, not the value
+    /// in its headers), every `SIGINT` is handled as one from the terminal:
+    /// a Ctrl-C then still reaches the command once, and a `SIGINT` sent to
+    /// `shk` alone is not forwarded while the command is in the terminal's
+    /// foreground. `SIGTERM` is forwarded everywhere.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const SI_USER: libc::c_int = libc::SI_USER;
     #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
@@ -1312,11 +1383,39 @@ mod tests {
             (notices, out.text())
         };
         assert_eq!(
-            run("(sleep 0.6; echo \"late $DEMO_VALUE\") & echo started"),
+            run("(sleep 1.5; echo \"late $DEMO_VALUE\") & echo started"),
             (1, "started\nlate [REDACTED:DEMO_VALUE]\n".to_string())
         );
         // Nothing holds the output: no notice.
         assert_eq!(run("echo done"), (0, "done\n".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_reader_of_the_output_is_not_announced_as_held() {
+        struct Slow(SharedBuf);
+        impl Write for Slow {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(800));
+                self.0.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = SharedBuf::default();
+        let mut notices = 0;
+        run_redacted_with(
+            sh("echo \"$DEMO_VALUE\""),
+            Arc::new(set(&[("DEMO_VALUE", DEMO)])),
+            BOTH,
+            Box::new(Slow(out.clone())),
+            Box::new(io::sink()),
+            Duration::from_millis(100),
+            || notices += 1,
+        )
+        .unwrap();
+        assert_eq!((notices, out.text()), (0, "[REDACTED:DEMO_VALUE]\n".into()));
     }
 
     #[cfg(unix)]
