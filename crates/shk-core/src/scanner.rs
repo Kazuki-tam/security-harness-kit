@@ -1707,6 +1707,108 @@ mod tests {
         assert!(res.findings.is_empty(), "{:?}", res.findings);
     }
 
+    // A symlink to a directory above the scan root contains the root, so
+    // descending into it walks the root again. Without the loop check it also
+    // walks everything above the root once, including a link to `/`.
+    #[cfg(unix)]
+    #[test]
+    fn follow_symlinks_reports_an_ancestor_symlink_as_a_loop() {
+        let td = tempfile::tempdir().unwrap();
+        let outside = td.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        // not real credential: synthetic detector fixture value only
+        fs::write(
+            outside.join("stray.txt"),
+            "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789\n",
+        )
+        .unwrap();
+        let root = td.path().join("root");
+        fs::create_dir_all(root.join("deep")).unwrap();
+        fs::write(root.join("file.txt"), "nothing here\n").unwrap();
+        std::os::unix::fs::symlink(td.path(), root.join("deep/up")).unwrap();
+
+        let names = |listing: FileListing| {
+            let mut names: Vec<String> = listing
+                .files
+                .iter()
+                .map(|full| rel_normalized(full, &root))
+                .collect();
+            names.sort();
+            names
+        };
+
+        let followed = list_files(&root, true, |_| true);
+        assert!(
+            followed
+                .walk_errors
+                .iter()
+                .any(|err| { err.contains("File system loop found") && err.contains("deep/up") }),
+            "{:?}",
+            followed.walk_errors
+        );
+        assert_eq!(names(followed), ["file.txt"]);
+
+        let plain = list_files(&root, false, |_| true);
+        assert!(plain.walk_errors.is_empty(), "{:?}", plain.walk_errors);
+        assert_eq!(names(plain), ["file.txt"]);
+
+        let res = scan_path(
+            &root,
+            ScanOptions {
+                follow_symlinks: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            res.scanned_paths.iter().any(|p| p == "file.txt"),
+            "{:?}",
+            res.scanned_paths
+        );
+        assert!(
+            !res.scanned_paths.iter().any(|p| p.contains("stray")),
+            "ancestor symlink must not widen the scan: {:?}",
+            res.scanned_paths
+        );
+        assert!(
+            res.findings.iter().any(|f| {
+                f.rule_id == "scan.walk_error" && f.message.contains("File system loop found")
+            }),
+            "{:?}",
+            res.findings
+        );
+        assert!(
+            !res.findings
+                .iter()
+                .any(|f| f.rule_id.starts_with("secret.")),
+            "content above the root must not be scanned: {:?}",
+            res.findings
+        );
+    }
+
+    // An outside directory that does not contain the scan root is not a loop.
+    #[cfg(unix)]
+    #[test]
+    fn follow_symlinks_follows_a_directory_symlink_outside_the_root() {
+        let td = tempfile::tempdir().unwrap();
+        let outside = td.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("stray.txt"), "nothing here\n").unwrap();
+        let root = td.path().join("root");
+        fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        let listing = list_files(&root, true, |_| true);
+        assert!(listing.walk_errors.is_empty(), "{:?}", listing.walk_errors);
+        let mut names: Vec<String> = listing
+            .files
+            .iter()
+            .map(|full| rel_normalized(full, &root))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["link/stray.txt"]);
+    }
+
     #[test]
     fn scan_reports_non_utf8_text_as_lossy() {
         let root = tempfile::tempdir().unwrap();
