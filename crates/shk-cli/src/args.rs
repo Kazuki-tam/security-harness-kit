@@ -473,7 +473,8 @@ impl AiTool {
         match self {
             Self::ClaudeCode => &["CLAUDE_PROJECT_DIR"],
             // Grok Build's Terminal UI documents `GROK_WORKSPACE_ROOT`; older
-            // builds set `CLAUDE_PROJECT_DIR` instead.
+            // builds set `CLAUDE_PROJECT_DIR` instead. A value whose path does
+            // not exist is skipped, in this order, before cwd.
             Self::Grok => &["GROK_WORKSPACE_ROOT", "CLAUDE_PROJECT_DIR"],
             Self::Cursor => &["CURSOR_PROJECT_DIR"],
             // The OpenCode plugin passes the project directory as the scan path.

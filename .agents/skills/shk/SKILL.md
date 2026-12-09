@@ -266,7 +266,9 @@ while installing `PreToolUse`, `PermissionRequest`, `UserPromptSubmit`, and `Pos
 Global hooks have no embedded path: Claude Code, Grok Build, and Cursor read
 `CLAUDE_PROJECT_DIR` / `GROK_WORKSPACE_ROOT` (then `CLAUDE_PROJECT_DIR`) /
 `CURSOR_PROJECT_DIR` from the hook environment, and other tools
-use the session cwd. When the session moves into a nested repository (a
+use the session cwd. A `GROK_WORKSPACE_ROOT` that is empty or whose path does
+not exist is treated as unset, so `CLAUDE_PROJECT_DIR` is next and cwd is last.
+A path that exists is kept, including a file and a `../` path out of the checkout. When the session moves into a nested repository (a
 `.claude/worktrees/` worktree, a submodule, or a nested clone) without its own
 `shk.toml`, the project's `shk.toml` still applies.
 

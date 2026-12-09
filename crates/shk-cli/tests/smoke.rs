@@ -7378,8 +7378,7 @@ fn hook_mode_grok_project_dir_env_handles_relative_missing_and_traversal() {
     );
     assert!(!has_log(&other));
 
-    // A nonempty path that does not exist is consumed and does not fall
-    // through to CLAUDE_PROJECT_DIR. Resolution then uses cwd.
+    // A relative path that does not exist is unset, so CLAUDE_PROJECT_DIR applies.
     let out = scan(
         &plain,
         &[
@@ -7388,28 +7387,38 @@ fn hook_mode_grok_project_dir_env_handles_relative_missing_and_traversal() {
         ],
     );
     assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
-    let stdout: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(
-        stdout["reason"]
-            .as_str()
-            .unwrap()
-            .contains("requires a project shk.toml"),
-        "{stdout}"
+        has_log(&project),
+        "missing relative GROK_WORKSPACE_ROOT should fall back: {}",
+        output_log(&out)
     );
-    assert!(!has_log(&project));
+    assert!(!has_log(&other));
 
-    // Same when the missing value is absolute and cwd is itself a checkout:
-    // the log stays on cwd, not on CLAUDE_PROJECT_DIR.
+    // A missing absolute path falls back the same way. cwd is not its own
+    // checkout, so the fallback is visible instead of the cwd-checkout guard.
     let missing = dir.path().join("no-such-dir");
+    let out = scan(
+        &plain,
+        &[
+            ("GROK_WORKSPACE_ROOT", missing.to_str().unwrap()),
+            ("CLAUDE_PROJECT_DIR", project.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    assert!(has_log(&project), "{}", output_log(&out));
+    assert!(!has_log(&other));
+
+    // Both missing: cwd is the project, and the decoy checkout is not used.
+    let also_missing = dir.path().join("also-missing");
     let out = scan(
         &project,
         &[
             ("GROK_WORKSPACE_ROOT", missing.to_str().unwrap()),
-            ("CLAUDE_PROJECT_DIR", other.to_str().unwrap()),
+            ("CLAUDE_PROJECT_DIR", also_missing.to_str().unwrap()),
         ],
     );
     assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
-    assert!(has_log(&project));
+    assert!(has_log(&project), "{}", output_log(&out));
     assert!(!has_log(&other));
 
     // `../other` is another checkout. cwd's own checkout wins.
