@@ -1516,6 +1516,7 @@ struct ProjectCheckStatus {
     scan_hooks_grok: bool,
     scan_hooks_opencode: bool,
     opencode_plugin_drift: Option<String>,
+    grok_project_root_drift: Option<&'static str>,
     ignore: IgnoreStatus,
     claude: ClaudePermissionsStatus,
     codex: CodexConfigStatus,
@@ -1612,6 +1613,10 @@ pub fn install_ai_hooks(path: &str, options: InstallAiHooksOptions) -> Result<Ac
             dry_run: options.dry_run,
             global: options.global,
             fail_closed: options.fail_closed,
+            // The desktop fail-closed flag is the Cursor setting. Writing
+            // `failClosed` on Grok handlers would deny gated actions whenever
+            // `shk` is not on PATH, with no desktop control to turn it off.
+            grok_fail_closed: false,
             apply_deny: options.apply_deny,
             apply_sandbox: options.apply_sandbox,
         },
@@ -2349,6 +2354,7 @@ fn collect_project_check_status(root: &Path) -> ProjectCheckStatus {
         scan_hooks_grok: scan_hooks_for("grok"),
         scan_hooks_opencode: scan_hooks_for("opencode"),
         opencode_plugin_drift: crate::hooks::opencode_plugin_drift(root),
+        grok_project_root_drift: crate::hooks::grok_project_root_drift(root),
         ignore: collect_ignore_status(root),
         claude: collect_claude_permissions_status(root),
         codex: collect_codex_config_status(root),
@@ -2618,6 +2624,13 @@ fn build_doctor_status_from(checks: &ProjectCheckStatus) -> DoctorStatus {
             id: "ai_opencode_plugin".into(),
             severity: "warn".into(),
             message: drift.clone(),
+        });
+    }
+    if let Some(drift) = checks.grok_project_root_drift {
+        issues.push(DoctorIssue {
+            id: "ai_grok_project_root".into(),
+            severity: "warn".into(),
+            message: drift.to_string(),
         });
     }
     if checks.codex.config_exists && !codex_config_ok {
@@ -4628,6 +4641,58 @@ mod tests {
         assert!(opts.scan_hooks_cursor);
         assert!(!opts.codex_sandbox);
         assert!(opts.fail_closed);
+    }
+
+    #[test]
+    fn desktop_grok_hooks_do_not_inherit_cursor_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("shk.toml"), "").unwrap();
+        let root = dir.path().to_str().unwrap();
+
+        apply_ai_hook_settings(
+            root,
+            ApplyAiHookSettingsOptions {
+                scan_hooks_claude_code: false,
+                scan_hooks_cursor: true,
+                scan_hooks_antigravity: false,
+                scan_hooks_windsurf: false,
+                scan_hooks_grok: true,
+                scan_hooks_opencode: false,
+                scan_hooks_codex: false,
+                scan_hooks_copilot: false,
+                cursor_fail_closed: true,
+                claude_deny: false,
+                claude_sandbox: false,
+                codex_sandbox: false,
+            },
+        )
+        .unwrap();
+
+        let cursor = fs::read_to_string(dir.path().join(".cursor/hooks.json")).unwrap();
+        assert!(
+            cursor.contains("\"failClosed\": true"),
+            "cursor hooks stay fail-closed: {cursor}"
+        );
+        let grok = fs::read_to_string(dir.path().join(".grok/hooks/shk-security.json")).unwrap();
+        assert!(
+            !grok.contains("failClosed"),
+            "desktop must not write Grok failClosed: {grok}"
+        );
+        assert!(
+            grok.contains("${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}"),
+            "{grok}"
+        );
+
+        let status = project_status(root).unwrap();
+        assert!(
+            !status
+                .doctor
+                .issues
+                .iter()
+                .any(|issue| issue.id == "ai_grok_project_root"),
+            "{:?}",
+            status.doctor.issues
+        );
     }
 
     #[test]

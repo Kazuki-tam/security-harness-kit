@@ -528,6 +528,10 @@ fn run_hook_mode_inner(
 
     let hook_event = hook_event_from_stdin(stdin_trim, post);
     *event = hook_event;
+    // Process environment only. Payload fields such as `cwd` and
+    // `workspaceRoot` are model-controlled and must not select the policy
+    // root. Empty values are skipped so a blank `GROK_WORKSPACE_ROOT` still
+    // falls through to `CLAUDE_PROJECT_DIR`.
     let project_dir = tool
         .project_dir_envs()
         .iter()
@@ -1322,6 +1326,21 @@ mod tests {
         assert_eq!(
             resolve_hook_repo_root(&sibling, &project),
             fs_canonical_or_same(sibling)
+        );
+    }
+
+    #[test]
+    fn hook_repo_root_ignores_an_unexpanded_nested_grok_project_dir() {
+        let checkout = tempfile::tempdir().unwrap();
+        init_test_repo(checkout.path());
+        // A shell that does not expand nested `${VAR:-default}` (Windows cmd,
+        // or PowerShell when the editor does not rewrite it) passes the
+        // literal argument. It is not a directory, so resolution uses cwd.
+        let unexpanded = Path::new("${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}");
+
+        assert_eq!(
+            resolve_hook_repo_root(checkout.path(), unexpanded),
+            fs_canonical_or_same(checkout.path().to_path_buf())
         );
     }
 

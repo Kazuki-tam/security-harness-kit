@@ -195,7 +195,11 @@ pub fn run(cwd: &Path, args: InitArgs) -> Result<()> {
                     log_blocked: args.log_blocked && mode == HookMode::Blocking,
                     dry_run: false,
                     global: args.global,
+                    // `--apply-sandbox` fail-closes Cursor hooks. Grok
+                    // `failClosed` stays on the explicit `hooks install-ai`
+                    // flag.
                     fail_closed: args.apply_sandbox,
+                    grok_fail_closed: false,
                     apply_deny: false,
                     apply_sandbox: args.apply_sandbox,
                 },

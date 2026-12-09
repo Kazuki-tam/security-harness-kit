@@ -7266,14 +7266,17 @@ fn hook_mode_grok_resolves_the_project_from_grok_workspace_root() {
     std::fs::write(project.join("shk.toml"), "").unwrap();
     let prompt = serde_json::json!({
         "hookEventName": "UserPromptSubmit",
+        // Model-controlled locations must not select the scan root.
+        "cwd": elsewhere,
+        "workspaceRoot": elsewhere,
         // not real credential: synthetic detector fixture value only
         "prompt": "please use sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"
     })
     .to_string();
     // Global installs carry no path argument, so the root comes from the
-    // environment. `GROK_WORKSPACE_ROOT` wins over the older
-    // `CLAUDE_PROJECT_DIR`, which is still used when it is the only one set.
-    let cases: [(&[(&str, &Path)], usize); 2] = [
+    // process environment. `GROK_WORKSPACE_ROOT` wins over the older
+    // `CLAUDE_PROJECT_DIR`. An empty value is skipped.
+    let cases: [(&[(&str, &Path)], usize); 3] = [
         (
             &[
                 ("GROK_WORKSPACE_ROOT", project.as_path()),
@@ -7282,6 +7285,13 @@ fn hook_mode_grok_resolves_the_project_from_grok_workspace_root() {
             1,
         ),
         (&[("CLAUDE_PROJECT_DIR", project.as_path())], 2),
+        (
+            &[
+                ("GROK_WORKSPACE_ROOT", Path::new("")),
+                ("CLAUDE_PROJECT_DIR", project.as_path()),
+            ],
+            3,
+        ),
     ];
     for (envs, logged) in cases {
         let mut cmd = shk_cmd();

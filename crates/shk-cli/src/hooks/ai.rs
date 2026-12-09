@@ -24,6 +24,9 @@ const CLAUDE_PROJECT_DIR_ARG: &str = r#""${CLAUDE_PROJECT_DIR:-.}""#;
 const CURSOR_PROJECT_DIR_ARG: &str = r#""${CURSOR_PROJECT_DIR:-.}""#;
 /// Grok Build's Terminal UI documents `GROK_WORKSPACE_ROOT` on every hook
 /// process. `CLAUDE_PROJECT_DIR` stays as a fallback for older builds.
+/// Shells that do not expand nested `${VAR:-default}` leave this literal in
+/// the argument; `resolve_hook_repo_root` then uses cwd because that path
+/// does not exist.
 const GROK_PROJECT_DIR_ARG: &str = r#""${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}""#;
 /// Tool matcher of the managed Claude Code `PreToolUse` block. Existing installs
 /// keep the matcher they were written with, so `shk doctor` warns when a managed
@@ -44,7 +47,12 @@ pub struct InstallAiOptions {
     pub log_blocked: bool,
     pub dry_run: bool,
     pub global: bool,
+    /// Cursor managed hooks. The CLI `--fail-closed` flag sets this. The
+    /// desktop app sets it from its Cursor fail-closed setting.
     pub fail_closed: bool,
+    /// Grok Build `PreToolUse` and `UserPromptSubmit` handlers. Independent of
+    /// `fail_closed`: the desktop Cursor setting must not opt Grok in.
+    pub grok_fail_closed: bool,
     pub apply_deny: bool,
     pub apply_sandbox: bool,
 }
@@ -358,6 +366,9 @@ pub fn configure_ai_with_summaries(
         dry_run: opts.dry_run,
         global: opts.global,
         fail_closed: opts.fail_closed,
+        // Desktop configure carries the Cursor fail-closed setting in
+        // `fail_closed`. Grok stays opt-in through the CLI flag.
+        grok_fail_closed: false,
         apply_deny: false,
         apply_sandbox: false,
     };
@@ -440,9 +451,12 @@ fn apply_tool(
     } else {
         None
     };
-    // Cursor and Grok Build have no sandbox setting shk can write, so
-    // `--apply-sandbox` hardens them by making their hooks fail closed.
-    let fail_closed = opts.fail_closed || opts.apply_sandbox;
+    // Neither tool has a sandbox setting shk can write, so `--apply-sandbox`
+    // fail-closes their hooks. Cursor also follows `fail_closed` (the CLI
+    // flag and the desktop Cursor setting). Grok follows `grok_fail_closed`
+    // only, so the desktop Cursor setting does not opt Grok in.
+    let cursor_fail_closed = opts.fail_closed || opts.apply_sandbox;
+    let grok_fail_closed = opts.grok_fail_closed || opts.apply_sandbox;
     match tool {
         AiTool::ClaudeCode => apply_claude(path, opts, project_root.is_some(), root_arg),
         AiTool::Cursor => apply_cursor(
@@ -450,7 +464,7 @@ fn apply_tool(
             opts.audit,
             opts.log_blocked,
             opts.dry_run,
-            fail_closed,
+            cursor_fail_closed,
             root_arg,
         ),
         AiTool::Codex => apply_codex(
@@ -477,7 +491,7 @@ fn apply_tool(
             opts.audit,
             opts.log_blocked,
             opts.dry_run,
-            fail_closed,
+            grok_fail_closed,
             root_arg,
         ),
         AiTool::Opencode => apply_opencode(path, opts.audit, opts.log_blocked, opts.dry_run),
@@ -1458,6 +1472,44 @@ fn grok_command_is_managed(command: &str) -> bool {
     command.contains("shk scan") && command.contains("--hook-mode grok")
 }
 
+const GROK_PROJECT_ROOT_DRIFT: &str = ".grok/hooks/shk-security.json has a shk-managed command that still scans `${CLAUDE_PROJECT_DIR:-.}` without `GROK_WORKSPACE_ROOT` (older install or hand edit), so the scan root can follow the working directory instead of the Grok workspace; rerun `shk hooks install-ai --tool grok` (with `--audit`, `--log-blocked`, or `--fail-closed` if the hooks were installed that way)";
+
+/// Advisory when a managed project Grok command predates `GROK_WORKSPACE_ROOT`.
+/// `failClosed` is ignored here: it is opt-in and a documented handler field.
+/// Global installs omit the path argument and are not drift. A missing or
+/// unreadable file is not drift; doctor only reads this project path.
+pub fn grok_project_root_drift(root: &Path) -> Option<&'static str> {
+    let text = fs::read_to_string(root.join(".grok/hooks/shk-security.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let groups = value.get("hooks")?.as_object()?;
+    let mut saw_stale = false;
+    for event_groups in groups.values() {
+        let Some(event_groups) = event_groups.as_array() else {
+            continue;
+        };
+        for group in event_groups {
+            let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            for handler in handlers {
+                let Some(command) = handler.get("command").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !grok_command_is_managed(command) {
+                    continue;
+                }
+                let uses_workspace_root = command.contains("GROK_WORKSPACE_ROOT");
+                let uses_legacy_only =
+                    command.contains("${CLAUDE_PROJECT_DIR:-.}") && !uses_workspace_root;
+                if uses_legacy_only {
+                    saw_stale = true;
+                }
+            }
+        }
+    }
+    saw_stale.then_some(GROK_PROJECT_ROOT_DRIFT)
+}
+
 /// Drops managed handlers from every matcher group of one event, then drops
 /// the groups that became empty as a result. User handlers sharing a group with
 /// a managed handler are kept, and pre-existing empty groups are left alone.
@@ -1498,12 +1550,16 @@ fn grok_handler(command: String, fail_closed: bool) -> Value {
     handler
 }
 
-/// Grok reads every `*.json` file under `.grok/hooks/` and rejects unknown
-/// handler fields, so this file stays schema-clean. Managed handlers are the
-/// ones whose command contains `--hook-mode grok`. An omitted matcher matches
-/// every tool, including MCP tools named `server__tool`. The explicit timeout
-/// avoids Grok's 5-second `PreToolUse` default, which fails open. With
-/// `fail_closed`, the blocking events also deny when `shk` fails to run.
+/// Grok reads every `*.json` file under `.grok/hooks/`. The hooks reference
+/// documents `failClosed` and does not reject the file for that key; it honors
+/// the key on `PreToolUse` and `UserPromptSubmit` and ignores it, with a log,
+/// on every other event. Other undocumented handler fields stay omitted: a
+/// handler Grok cannot load does not run, and an unrun hook fails open.
+/// Managed handlers are the ones whose command contains `--hook-mode grok`.
+/// An omitted matcher matches every tool, including MCP tools named
+/// `server__tool`. The explicit timeout avoids Grok's 5-second `PreToolUse`
+/// default, which fails open. With `fail_closed`, the blocking events also
+/// deny when `shk` fails to run.
 fn apply_grok(
     path: &Path,
     audit: bool,
@@ -2287,6 +2343,52 @@ mod tests {
     }
 
     #[test]
+    fn grok_project_root_drift_flags_the_legacy_argument_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join(".grok/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let path = hooks.join("shk-security.json");
+        let write = |command: &str, fail_closed: bool| {
+            let mut handler = json!({
+                "type": "command",
+                "command": command,
+                "timeout": 30
+            });
+            if fail_closed {
+                handler["failClosed"] = json!(true);
+            }
+            fs::write(
+                &path,
+                serde_json::to_string(&json!({
+                    "hooks": { "PreToolUse": [{ "hooks": [handler] }] }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        assert!(grok_project_root_drift(dir.path()).is_none());
+        write(
+            r#"shk scan "${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}" --hook-mode grok"#,
+            true,
+        );
+        assert!(
+            grok_project_root_drift(dir.path()).is_none(),
+            "documented failClosed and the nested argument are current"
+        );
+        write(
+            r#"shk scan "${CLAUDE_PROJECT_DIR:-.}" --hook-mode grok"#,
+            false,
+        );
+        assert!(grok_project_root_drift(dir.path()).is_some());
+        write("shk scan --hook-mode grok", false);
+        assert!(
+            grok_project_root_drift(dir.path()).is_none(),
+            "a command with no path argument is a global install"
+        );
+    }
+
+    #[test]
     fn cursor_managed_entries_are_replaced_on_rerun() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hooks.json");
@@ -2446,6 +2548,7 @@ mod tests {
             dry_run: false,
             global: false,
             fail_closed: true,
+            grok_fail_closed: true,
             apply_deny: false,
             apply_sandbox: false,
         };
@@ -2720,6 +2823,7 @@ mod tests {
             apply_deny: false,
             apply_sandbox: false,
             fail_closed: false,
+            grok_fail_closed: false,
             dry_run: false,
             global: false,
         };
@@ -3256,6 +3360,7 @@ sandbox_mode = "danger-full-access"
             dry_run: false,
             global: false,
             fail_closed: false,
+            grok_fail_closed: false,
             apply_deny: false,
             apply_sandbox: false,
         };
@@ -3832,6 +3937,7 @@ sandbox_mode = "danger-full-access"
                 dry_run: true,
                 global: false,
                 fail_closed: false,
+                grok_fail_closed: false,
                 apply_deny: false,
                 apply_sandbox: false,
             },
