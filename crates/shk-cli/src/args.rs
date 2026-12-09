@@ -565,8 +565,8 @@ pub enum HooksCmd {
         apply_deny: bool,
         /// Apply supported sandbox hardening for Claude Code and Codex.
         ///
-        /// Cursor does not expose a local sandbox setting in hooks.json; for Cursor this also
-        /// enables fail-closed managed hooks.
+        /// Cursor and Grok Build have no sandbox setting shk can write; for them this
+        /// enables fail-closed managed hooks instead.
         #[arg(long)]
         apply_sandbox: bool,
     },

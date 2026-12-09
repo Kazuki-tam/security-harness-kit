@@ -7162,6 +7162,40 @@ fn hooks_install_ai_grok_writes_schema_clean_hooks_and_is_idempotent() {
 }
 
 #[test]
+fn hooks_install_ai_grok_fail_closed_flags_gate_the_blocking_events() {
+    // `--apply-sandbox` implies fail-closed for Grok, as it does for Cursor.
+    for flag in ["--fail-closed", "--apply-sandbox"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shk.toml"), "").unwrap();
+        let out = shk_cmd()
+            .args(["hooks", "install-ai", "--tool", "grok", flag])
+            .current_dir(dir.path())
+            .output()
+            .expect("install-ai grok");
+        assert!(out.status.success(), "{flag}: {}", output_log(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("failClosed=true"),
+            "{flag}: {}",
+            output_log(&out)
+        );
+        let body =
+            std::fs::read_to_string(dir.path().join(".grok/hooks/shk-security.json")).unwrap();
+        let hooks: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let handler = |event: &str| &hooks["hooks"][event][0]["hooks"][0];
+        assert_eq!(handler("PreToolUse")["failClosed"], true, "{flag}: {body}");
+        assert_eq!(
+            handler("UserPromptSubmit")["failClosed"],
+            true,
+            "{flag}: {body}"
+        );
+        assert!(
+            handler("PostToolUse").get("failClosed").is_none(),
+            "{flag}: {body}"
+        );
+    }
+}
+
+#[test]
 fn hook_mode_grok_denies_pre_tool_use_and_blocks_user_prompt() {
     use std::io::Write;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

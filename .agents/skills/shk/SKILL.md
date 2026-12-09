@@ -325,7 +325,7 @@ Important hook behavior:
 - Without `--tool`, installs managed hooks for Claude Code, Codex, Cursor, Copilot, Antigravity, Grok Build, OpenCode, and Windsurf.
 - `--audit` makes installed hooks non-blocking and writes metadata-only entries to `.shk/audit.log`.
 - `--log-blocked` keeps installed pre hooks blocking and writes metadata-only blocked-event entries to `.shk/audit.log`; post hooks stay non-blocking and write post audit entries. Inspect them with `shk audit`.
-- `--apply-sandbox` hardens supported tool sandbox settings. Cursor has no local sandbox setting in `hooks.json`, so this sets managed hooks fail-closed.
+- `--apply-sandbox` hardens supported tool sandbox settings. Cursor and Grok Build have no sandbox setting `shk` can write, so this sets their managed hooks fail-closed.
 - `--fail-closed` (Cursor and Grok Build) makes a hook that crashes or times out deny the action. Grok Build honors it on `PreToolUse` and `UserPromptSubmit` only. Install `shk` on `PATH` first.
 - Pre-hook mode runs action guard before content scanning. Tune with `[action_guard]` in `shk.toml`.
 - A pre-tool call carrying more than 2 MiB of text in its arguments is denied as "too large to scan in full"; split the change into smaller steps (for example, several smaller writes).

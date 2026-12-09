@@ -440,6 +440,9 @@ fn apply_tool(
     } else {
         None
     };
+    // Cursor and Grok Build have no sandbox setting shk can write, so
+    // `--apply-sandbox` hardens them by making their hooks fail closed.
+    let fail_closed = opts.fail_closed || opts.apply_sandbox;
     match tool {
         AiTool::ClaudeCode => apply_claude(path, opts, project_root.is_some(), root_arg),
         AiTool::Cursor => apply_cursor(
@@ -447,7 +450,7 @@ fn apply_tool(
             opts.audit,
             opts.log_blocked,
             opts.dry_run,
-            opts.fail_closed || opts.apply_sandbox,
+            fail_closed,
             root_arg,
         ),
         AiTool::Codex => apply_codex(
@@ -474,7 +477,7 @@ fn apply_tool(
             opts.audit,
             opts.log_blocked,
             opts.dry_run,
-            opts.fail_closed,
+            fail_closed,
             root_arg,
         ),
         AiTool::Opencode => apply_opencode(path, opts.audit, opts.log_blocked, opts.dry_run),
