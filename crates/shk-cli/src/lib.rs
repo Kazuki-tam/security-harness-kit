@@ -293,7 +293,6 @@ pub fn run() -> Result<()> {
                         dry_run,
                         global,
                         fail_closed,
-                        grok_fail_closed: fail_closed,
                         apply_deny,
                         apply_sandbox,
                     },

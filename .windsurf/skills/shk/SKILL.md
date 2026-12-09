@@ -326,7 +326,7 @@ Important hook behavior:
 - `--audit` makes installed hooks non-blocking and writes metadata-only entries to `.shk/audit.log`.
 - `--log-blocked` keeps installed pre hooks blocking and writes metadata-only blocked-event entries to `.shk/audit.log`; post hooks stay non-blocking and write post audit entries. Inspect them with `shk audit`.
 - `--apply-sandbox` hardens supported tool sandbox settings. Cursor and Grok Build have no sandbox setting `shk` can write, so this sets their managed hooks fail-closed.
-- `--fail-closed` (Cursor and Grok Build) makes a hook that crashes or times out deny the action. Grok Build honors it on `PreToolUse` and `UserPromptSubmit` only. The current Grok hooks reference accepts `failClosed` and does not reject the hooks file for that key. Install `shk` on `PATH` first. The desktop app's Cursor fail-closed setting does not write it; `--apply-sandbox` does.
+- `--fail-closed` (Cursor and Grok Build) makes a hook that crashes or times out deny the action. Grok Build honors it on `PreToolUse` and `UserPromptSubmit` only. The current Grok hooks reference accepts `failClosed` and does not reject the hooks file for that key. Install `shk` on `PATH` first. The desktop app's fail-closed setting and `--apply-sandbox` also write it.
 - `shk doctor` warns when a managed Grok project hook still scans only `${CLAUDE_PROJECT_DIR:-.}` and not `GROK_WORKSPACE_ROOT`. Re-run `shk hooks install-ai --tool grok` to refresh it.
 - Pre-hook mode runs action guard before content scanning. Tune with `[action_guard]` in `shk.toml`.
 - A pre-tool call carrying more than 2 MiB of text in its arguments is denied as "too large to scan in full"; split the change into smaller steps (for example, several smaller writes).

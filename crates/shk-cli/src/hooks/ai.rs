@@ -47,12 +47,9 @@ pub struct InstallAiOptions {
     pub log_blocked: bool,
     pub dry_run: bool,
     pub global: bool,
-    /// Cursor managed hooks. The CLI `--fail-closed` flag sets this. The
-    /// desktop app sets it from its Cursor fail-closed setting.
+    /// Cursor and Grok Build managed hooks. Set by the CLI `--fail-closed`
+    /// flag and by the desktop app's fail-closed setting.
     pub fail_closed: bool,
-    /// Grok Build `PreToolUse` and `UserPromptSubmit` handlers. Independent of
-    /// `fail_closed`: the desktop Cursor setting must not opt Grok in.
-    pub grok_fail_closed: bool,
     pub apply_deny: bool,
     pub apply_sandbox: bool,
 }
@@ -366,9 +363,6 @@ pub fn configure_ai_with_summaries(
         dry_run: opts.dry_run,
         global: opts.global,
         fail_closed: opts.fail_closed,
-        // Desktop configure carries the Cursor fail-closed setting in
-        // `fail_closed`. Grok stays opt-in through the CLI flag.
-        grok_fail_closed: false,
         apply_deny: false,
         apply_sandbox: false,
     };
@@ -451,12 +445,9 @@ fn apply_tool(
     } else {
         None
     };
-    // Neither tool has a sandbox setting shk can write, so `--apply-sandbox`
-    // fail-closes their hooks. Cursor also follows `fail_closed` (the CLI
-    // flag and the desktop Cursor setting). Grok follows `grok_fail_closed`
-    // only, so the desktop Cursor setting does not opt Grok in.
-    let cursor_fail_closed = opts.fail_closed || opts.apply_sandbox;
-    let grok_fail_closed = opts.grok_fail_closed || opts.apply_sandbox;
+    // Cursor and Grok Build have no sandbox setting shk can write, so
+    // `--apply-sandbox` hardens them by making their hooks fail closed.
+    let fail_closed = opts.fail_closed || opts.apply_sandbox;
     match tool {
         AiTool::ClaudeCode => apply_claude(path, opts, project_root.is_some(), root_arg),
         AiTool::Cursor => apply_cursor(
@@ -464,7 +455,7 @@ fn apply_tool(
             opts.audit,
             opts.log_blocked,
             opts.dry_run,
-            cursor_fail_closed,
+            fail_closed,
             root_arg,
         ),
         AiTool::Codex => apply_codex(
@@ -491,7 +482,7 @@ fn apply_tool(
             opts.audit,
             opts.log_blocked,
             opts.dry_run,
-            grok_fail_closed,
+            fail_closed,
             root_arg,
         ),
         AiTool::Opencode => apply_opencode(path, opts.audit, opts.log_blocked, opts.dry_run),
@@ -1475,7 +1466,7 @@ fn grok_command_is_managed(command: &str) -> bool {
 const GROK_PROJECT_ROOT_DRIFT: &str = ".grok/hooks/shk-security.json has a shk-managed command that still scans `${CLAUDE_PROJECT_DIR:-.}` without `GROK_WORKSPACE_ROOT` (older install or hand edit), so the scan root can follow the working directory instead of the Grok workspace; rerun `shk hooks install-ai --tool grok` (with `--audit`, `--log-blocked`, or `--fail-closed` if the hooks were installed that way)";
 
 /// Advisory when a managed project Grok command predates `GROK_WORKSPACE_ROOT`.
-/// `failClosed` is ignored here: it is opt-in and a documented handler field.
+/// `failClosed` is ignored here: it is a documented handler field.
 /// Global installs omit the path argument and are not drift. A missing or
 /// unreadable file is not drift; doctor only reads this project path.
 pub fn grok_project_root_drift(root: &Path) -> Option<&'static str> {
@@ -2548,7 +2539,6 @@ mod tests {
             dry_run: false,
             global: false,
             fail_closed: true,
-            grok_fail_closed: true,
             apply_deny: false,
             apply_sandbox: false,
         };
@@ -2823,7 +2813,6 @@ mod tests {
             apply_deny: false,
             apply_sandbox: false,
             fail_closed: false,
-            grok_fail_closed: false,
             dry_run: false,
             global: false,
         };
@@ -3360,7 +3349,6 @@ sandbox_mode = "danger-full-access"
             dry_run: false,
             global: false,
             fail_closed: false,
-            grok_fail_closed: false,
             apply_deny: false,
             apply_sandbox: false,
         };
@@ -3937,7 +3925,6 @@ sandbox_mode = "danger-full-access"
                 dry_run: true,
                 global: false,
                 fail_closed: false,
-                grok_fail_closed: false,
                 apply_deny: false,
                 apply_sandbox: false,
             },

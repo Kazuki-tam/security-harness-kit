@@ -1613,10 +1613,6 @@ pub fn install_ai_hooks(path: &str, options: InstallAiHooksOptions) -> Result<Ac
             dry_run: options.dry_run,
             global: options.global,
             fail_closed: options.fail_closed,
-            // The desktop fail-closed flag is the Cursor setting. Writing
-            // `failClosed` on Grok handlers would deny gated actions whenever
-            // `shk` is not on PATH, with no desktop control to turn it off.
-            grok_fail_closed: false,
             apply_deny: options.apply_deny,
             apply_sandbox: options.apply_sandbox,
         },
@@ -4644,7 +4640,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_grok_hooks_do_not_inherit_cursor_fail_closed() {
+    fn desktop_fail_closed_covers_cursor_and_grok_hooks() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("shk.toml"), "").unwrap();
         let root = dir.path().to_str().unwrap();
@@ -4674,10 +4670,13 @@ mod tests {
             "cursor hooks stay fail-closed: {cursor}"
         );
         let grok = fs::read_to_string(dir.path().join(".grok/hooks/shk-security.json")).unwrap();
-        assert!(
-            !grok.contains("failClosed"),
-            "desktop must not write Grok failClosed: {grok}"
-        );
+        let grok_hooks: serde_json::Value = serde_json::from_str(&grok).unwrap();
+        for event in ["PreToolUse", "UserPromptSubmit"] {
+            assert_eq!(
+                grok_hooks["hooks"][event][0]["hooks"][0]["failClosed"], true,
+                "desktop fail-closed covers Grok {event}: {grok}"
+            );
+        }
         assert!(
             grok.contains("${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}"),
             "{grok}"
