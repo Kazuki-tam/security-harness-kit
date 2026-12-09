@@ -152,6 +152,9 @@ workflow is re-enabled: `gh workflow enable release.yml`. Background in
   instead of working around it.
 - A new CLI subcommand may only be enabled in ci.yml's smoke step after the
   release carrying it ships (same reason).
+- Delete the shipped `docs/release-notes/<tag>.md` files in one of the
+  follow-up PRs. The GitHub Release body is the canonical copy once published,
+  so the directory only holds notes for releases that have not shipped yet.
 - Desktop releases: sanity-check `desktop-latest/latest.json` points at the new
   tag, and confirm the in-app updater offers the new version. Also confirm the
   version-free installers on `desktop-latest` (`shk-desktop-<target>.dmg` etc.,
