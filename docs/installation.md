@@ -323,7 +323,7 @@ shk action guard: secret_dump_command blocked
 How to read the result:
 
 - **A reason that starts with `shk action guard:`:** the hook ran.
-- **A denial with any other reason:** `shk` may have failed to run. Claude Code, Copilot, and Cursor with `--fail-closed` can also deny an action when the hook itself fails.
+- **A denial with any other reason:** `shk` may have failed to run. Claude Code, Copilot, and Cursor or Grok Build with `--fail-closed` can also deny an action when the hook itself fails.
 - **A `No such file` error or the file's contents:** the hook did not run, it was installed with `--audit`, or `[action_guard]` in `shk.toml` is off or allows the command.
 
 Where hooks do not run, a [CI scan](ci.md) still checks what reaches a pull request, but it does not see what the agent read or sent along the way.

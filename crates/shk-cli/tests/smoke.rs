@@ -7137,8 +7137,15 @@ fn hooks_install_ai_grok_writes_schema_clean_hooks_and_is_idempotent() {
         "managed hook should not duplicate: {pre:?}"
     );
     let pre_cmd = managed[0]["hooks"][0]["command"].as_str().unwrap();
-    assert!(pre_cmd.contains("${CLAUDE_PROJECT_DIR:-.}"), "{pre_cmd}");
+    assert!(
+        pre_cmd.contains("${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}"),
+        "{pre_cmd}"
+    );
     assert_eq!(managed[0]["hooks"][0]["timeout"], 30);
+    assert!(
+        managed[0]["hooks"][0].get("failClosed").is_none(),
+        "fail-closed is opt-in: {managed:?}"
+    );
     assert!(managed[0].get("matcher").is_none(), "{managed:?}");
 
     let prompt = hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
@@ -7213,6 +7220,52 @@ fn hook_mode_grok_denies_pre_tool_use_and_blocks_user_prompt() {
     let prompt_stdout: serde_json::Value =
         serde_json::from_slice(&prompt_out.stdout).expect("prompt stdout json");
     assert_eq!(prompt_stdout["decision"], "block");
+}
+
+#[test]
+fn hook_mode_grok_resolves_the_project_from_grok_workspace_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(project.join("shk.toml"), "").unwrap();
+    let prompt = serde_json::json!({
+        "hookEventName": "UserPromptSubmit",
+        // not real credential: synthetic detector fixture value only
+        "prompt": "please use sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"
+    })
+    .to_string();
+    // Global installs carry no path argument, so the root comes from the
+    // environment. `GROK_WORKSPACE_ROOT` wins over the older
+    // `CLAUDE_PROJECT_DIR`, which is still used when it is the only one set.
+    let cases: [(&[(&str, &Path)], usize); 2] = [
+        (
+            &[
+                ("GROK_WORKSPACE_ROOT", project.as_path()),
+                ("CLAUDE_PROJECT_DIR", elsewhere.as_path()),
+            ],
+            1,
+        ),
+        (&[("CLAUDE_PROJECT_DIR", project.as_path())], 2),
+    ];
+    for (envs, logged) in cases {
+        let mut cmd = shk_cmd();
+        cmd.args(["scan", "--hook-mode", "grok", "--log-blocked"])
+            .current_dir(&elsewhere)
+            .env_remove("GROK_WORKSPACE_ROOT")
+            .env_remove("CLAUDE_PROJECT_DIR");
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        let out = output_with_stdin(&mut cmd, &prompt);
+        assert_eq!(out.status.code(), Some(2), "{envs:?}: {}", output_log(&out));
+        let stdout: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(stdout["decision"], "block", "{envs:?}");
+        let log = std::fs::read_to_string(project.join(".shk/audit.log")).unwrap();
+        assert_eq!(log.lines().count(), logged, "{envs:?}: {log}");
+    }
+    assert!(!elsewhere.join(".shk").exists());
 }
 
 #[test]

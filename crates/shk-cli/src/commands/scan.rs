@@ -337,7 +337,7 @@ fn resolve_hook_repo_root(cwd: &Path, path_arg: &Path) -> PathBuf {
 
 /// Hook commands without a path argument (global installs, hand-edited
 /// entries) use the editor-provided project directory, the same value that
-/// project installs embed as `"${CLAUDE_PROJECT_DIR:-.}"`. The editor sets it
+/// project installs embed (e.g. `"${CLAUDE_PROJECT_DIR:-.}"`). The editor sets it
 /// on the hook process, so it is launch context rather than model input, and
 /// `resolve_hook_repo_root` still prefers cwd when it names another checkout.
 fn hook_path_arg_or_project_dir(path_arg: PathBuf, project_dir: Option<OsString>) -> PathBuf {
@@ -528,8 +528,12 @@ fn run_hook_mode_inner(
 
     let hook_event = hook_event_from_stdin(stdin_trim, post);
     *event = hook_event;
-    let path_arg =
-        hook_path_arg_or_project_dir(path_arg, tool.project_dir_env().and_then(std::env::var_os));
+    let project_dir = tool
+        .project_dir_envs()
+        .iter()
+        .filter_map(std::env::var_os)
+        .find(|dir| !dir.is_empty());
+    let path_arg = hook_path_arg_or_project_dir(path_arg, project_dir);
     let repo_root = resolve_hook_repo_root(cwd, path_arg.as_path());
     // File candidates are resolved from installer/process-controlled context.
     // Payload cwd fields are model-controlled and may add stricter action-guard
