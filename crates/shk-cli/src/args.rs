@@ -109,6 +109,13 @@ pub enum Commands {
         /// Follow symlinks during repository traversal.
         #[arg(long)]
         follow_symlinks: bool,
+        /// Scan build output (bundles, source maps) for embedded secrets.
+        ///
+        /// Ignores .gitignore, matches [scan] artifact_exclude relative to PATH
+        /// instead of include/exclude, and raises the per-file size limit to
+        /// [scan] artifact_max_file_size_bytes (32 MiB by default).
+        #[arg(long, conflicts_with_all = ["staged", "changed_since", "git_history", "hook_mode"])]
+        artifacts: bool,
         /// Interpret stdin as AI tool hook JSON and emit tool-specific hook output.
         #[arg(long, value_enum)]
         hook_mode: Option<AiTool>,

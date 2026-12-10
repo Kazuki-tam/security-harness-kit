@@ -443,6 +443,50 @@ fn scan_with_value_hash_requires_machine_output() {
 }
 
 #[test]
+fn scan_artifacts_checks_gitignored_build_output() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path());
+    std::fs::write(tmp.path().join(".gitignore"), "dist/\n").expect("write gitignore");
+    std::fs::create_dir(tmp.path().join("dist")).expect("mkdir dist");
+    std::fs::write(
+        tmp.path().join("dist/app.js"),
+        format!("const k=\"{}\";", synthetic_openai_key('a')),
+    )
+    .expect("write bundle");
+
+    // Without --artifacts the default excludes skip dist/, and the scan says
+    // so instead of reporting a clean result.
+    let out = shk_cmd()
+        .args(["scan", "dist"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run plain scan");
+    assert!(out.status.success(), "{}", output_log(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("scan.target_excluded"), "{stdout}");
+    assert!(stdout.contains("--artifacts"), "{stdout}");
+
+    let out = shk_cmd()
+        .args(["scan", "--artifacts", "dist", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run artifacts scan");
+    assert_eq!(out.status.code(), Some(1), "{}", output_log(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    let scanned = v["scanned_paths"].as_array().expect("scanned paths");
+    assert_eq!(scanned, &vec![serde_json::json!("dist/app.js")]);
+}
+
+#[test]
+fn scan_artifacts_rejects_git_modes() {
+    let out = shk_cmd()
+        .args(["scan", "--artifacts", "--staged"])
+        .output()
+        .expect("run conflicting scan");
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+}
+
+#[test]
 fn scan_changed_since_limits_scan_to_changed_files() {
     let tmp = tempfile::tempdir().expect("tempdir");
     init_git_repo(tmp.path());

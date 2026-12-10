@@ -42,6 +42,12 @@ pub struct ScanOptions {
     /// set this to the project root, otherwise allowlist/exclude entries in
     /// the project `shk.toml` are silently ignored.
     pub policy_root: Option<PathBuf>,
+    /// Build-output scan (`shk scan --artifacts`): `.gitignore` is not
+    /// honoured, `[scan] artifact_exclude` (matched relative to the scan
+    /// target) replaces `include` / `exclude`, and
+    /// `artifact_max_file_size_bytes` replaces `max_file_size_bytes`.
+    /// Filesystem scans only.
+    pub artifacts: bool,
 }
 
 pub struct ScanResult {
@@ -217,6 +223,13 @@ impl PathFilters {
         })
     }
 
+    fn for_artifacts(policy: &Policy) -> Result<Self> {
+        Ok(Self {
+            exclude: build_exclude_set(policy.scan.effective_artifact_exclude())?,
+            include: None,
+        })
+    }
+
     fn allows(&self, rel: &str) -> bool {
         if self.exclude.is_match(rel) {
             return false;
@@ -295,6 +308,22 @@ fn apply_scan_flag_overrides(policy: &mut Policy, opts: &ScanOptions) {
     if opts.follow_symlinks {
         policy.scan.follow_symlinks = true;
     }
+    if opts.artifacts {
+        policy.scan.max_file_size_bytes = policy.scan.artifact_max_file_size_bytes;
+    }
+}
+
+/// Info finding for a scan target that the path filters left entirely
+/// unscanned, so "No findings." is not mistaken for a clean result.
+fn target_excluded_finding(rel: String) -> Finding {
+    skipped_finding(
+        "scan.target_excluded",
+        rel,
+        "Not scanned: every file in the target matches [scan] include/exclude \
+         patterns (the defaults exclude dist/, build/, coverage/, node_modules/ \
+         and media files). For build output, run `shk scan --artifacts <dir>`"
+            .into(),
+    )
 }
 
 struct PreparedScan<'a> {
@@ -1121,6 +1150,18 @@ pub struct FileListing {
 pub fn list_files(
     root: &Path,
     follow_symlinks: bool,
+    keep: impl FnMut(&Path) -> bool,
+) -> FileListing {
+    list_files_with_ignore(root, follow_symlinks, true, keep)
+}
+
+/// [`list_files`] with Git ignore rules optional: build output is usually
+/// ignored by Git, so `shk scan --artifacts` lists it with
+/// `respect_gitignore = false`.
+pub fn list_files_with_ignore(
+    root: &Path,
+    follow_symlinks: bool,
+    respect_gitignore: bool,
     mut keep: impl FnMut(&Path) -> bool,
 ) -> FileListing {
     let mut walk = WalkBuilder::new(root);
@@ -1128,8 +1169,9 @@ pub fn list_files(
     // hidden) and would otherwise override hidden(false) below.
     walk.standard_filters(true);
     walk.hidden(false);
-    walk.git_ignore(true);
-    walk.git_exclude(true);
+    walk.git_ignore(respect_gitignore);
+    walk.git_exclude(respect_gitignore);
+    walk.git_global(respect_gitignore);
     // `.ignore` files are a ripgrep convention, not a Git one: honouring them
     // would let the scanned tree switch the scan off with a one-line file.
     walk.ignore(false);
@@ -1229,7 +1271,19 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         policy.rules.pii_languages = vec!["en".into(), "ja".into()];
         policy.allowlist.clear();
     }
-    let filters = PathFilters::from_policy(&policy)?;
+    let filters = if opts.artifacts {
+        PathFilters::for_artifacts(&policy)?
+    } else {
+        PathFilters::from_policy(&policy)?
+    };
+    // Artifact patterns describe the inside of a build-output directory, so
+    // they are matched relative to the scan target; labels (and allowlist
+    // paths) stay relative to the policy root either way.
+    let filter_root = if opts.artifacts {
+        scan_root.clone()
+    } else {
+        policy_root.clone()
+    };
     let include_context = opts.include_context || opts.json;
     let exit_threshold = if opts.use_pre_commit_threshold {
         opts.fail_on_override
@@ -1256,10 +1310,12 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
                     .unwrap_or_else(|| PathBuf::from("."))
             });
         let rel_s = rel.to_string_lossy().replace('\\', "/");
-        if !filters.allows(&rel_s) {
+        if !filters.allows(&rel_normalized(&abs_target, &filter_root)) {
             drop(prepared);
+            let mut findings = expired;
+            findings.push(target_excluded_finding(rel_s.clone()));
             return Ok(ScanResult {
-                findings: expired,
+                findings,
                 scanned_paths: vec![rel_s],
                 policy,
                 policy_path,
@@ -1293,9 +1349,27 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
     }
 
     let mut findings = expired;
-    let listing = list_files(&scan_root, policy.scan.follow_symlinks, |full| {
-        filters.allows(&rel_normalized(full, &policy_root))
-    });
+    let mut filtered_out = 0usize;
+    let listing = list_files_with_ignore(
+        &scan_root,
+        policy.scan.follow_symlinks,
+        !opts.artifacts,
+        |full| {
+            let allowed = filters.allows(&rel_normalized(full, &filter_root));
+            if !allowed {
+                filtered_out += 1;
+            }
+            allowed
+        },
+    );
+    if listing.files.is_empty() && filtered_out > 0 {
+        let rel = rel_normalized(&scan_root, &policy_root);
+        findings.push(target_excluded_finding(if rel.is_empty() {
+            ".".into()
+        } else {
+            rel
+        }));
+    }
     // Surface walk errors (permission denied, broken links, …) as info
     // findings instead of silently skipping whole subtrees.
     for err in listing.walk_errors {
@@ -1674,11 +1748,173 @@ mod tests {
         };
         let res = scan_path(&fixtures, opts).unwrap();
         assert!(res.policy_path.is_some(), "project shk.toml must be loaded");
+        let rule_ids: Vec<&str> = res.findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert_eq!(
+            rule_ids,
+            ["scan.target_excluded"],
+            "excluded fixtures must only report that they were not scanned"
+        );
+    }
+
+    fn artifact_project() -> (tempfile::TempDir, PathBuf) {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        fs::write(project.path().join(".gitignore"), "dist/\n").unwrap();
+        let dist = project.path().join("dist");
+        fs::create_dir_all(dist.join("assets")).unwrap();
+        fs::write(
+            dist.join("assets/app.js"),
+            format!("const k=\"{}\";\n", synthetic_openai_key()),
+        )
+        .unwrap();
+        fs::write(
+            dist.join("assets/app.js.map"),
+            format!(
+                "{{\"version\":3,\"sourcesContent\":[\"const k=\\\"{}\\\"\"]}}",
+                synthetic_openai_key()
+            ),
+        )
+        .unwrap();
+        (project, dist)
+    }
+
+    fn secret_files(res: &ScanResult) -> Vec<String> {
+        let mut files: Vec<String> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule_id.starts_with("secret."))
+            .map(|f| f.file.clone())
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    #[test]
+    fn excluded_directory_target_reports_target_excluded() {
+        let (project, dist) = artifact_project();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(secret_files(&res).is_empty());
+        let excluded: Vec<&Finding> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "scan.target_excluded")
+            .collect();
+        assert_eq!(excluded.len(), 1, "{:?}", res.findings);
+        assert_eq!(excluded[0].file, "dist");
+        assert!(excluded[0].message.contains("--artifacts"));
+
+        let single = scan_path(
+            &dist.join("assets/app.js"),
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(single.findings.len(), 1);
+        assert_eq!(single.findings[0].rule_id, "scan.target_excluded");
+    }
+
+    #[test]
+    fn whole_tree_scan_does_not_report_target_excluded() {
+        let (project, _dist) = artifact_project();
+        fs::write(project.path().join("readme.txt"), "hello\n").unwrap();
+        let res = scan_path(
+            project.path(),
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
         assert!(
-            res.findings.is_empty(),
-            "excluded fixtures must not produce findings: {:?}",
+            res.findings
+                .iter()
+                .all(|f| f.rule_id != "scan.target_excluded"),
+            "{:?}",
             res.findings
         );
+    }
+
+    #[test]
+    fn artifacts_mode_scans_gitignored_build_output() {
+        let (project, dist) = artifact_project();
+        for target in [project.path().to_path_buf(), dist.clone()] {
+            let res = scan_path(
+                &target,
+                ScanOptions {
+                    policy_root: Some(project.path().to_path_buf()),
+                    artifacts: true,
+                    ..ScanOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                secret_files(&res),
+                ["dist/assets/app.js", "dist/assets/app.js.map"],
+                "target {}",
+                target.display()
+            );
+        }
+    }
+
+    #[test]
+    fn artifacts_mode_uses_artifact_size_limit() {
+        let (project, dist) = artifact_project();
+        let mut big = "x".repeat(2 * 1024 * 1024);
+        big.push_str(&format!(";const k=\"{}\";\n", synthetic_openai_key()));
+        fs::write(dist.join("assets/vendor.js"), big).unwrap();
+        let opts = |artifacts| ScanOptions {
+            policy_root: Some(project.path().to_path_buf()),
+            artifacts,
+            ..ScanOptions::default()
+        };
+
+        let res = scan_path(&dist, opts(true)).unwrap();
+        assert!(secret_files(&res).contains(&"dist/assets/vendor.js".to_string()));
+
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\nartifact_max_file_size_bytes = 1048576\n",
+        )
+        .unwrap();
+        let res = scan_path(&dist, opts(true)).unwrap();
+        assert!(!secret_files(&res).contains(&"dist/assets/vendor.js".to_string()));
+        assert!(
+            res.findings.iter().any(|f| {
+                f.rule_id == "scan.file_too_large" && f.file == "dist/assets/vendor.js"
+            })
+        );
+    }
+
+    #[test]
+    fn artifacts_mode_matches_artifact_exclude_relative_to_target() {
+        let (project, dist) = artifact_project();
+        // `exclude` would hide dist/ entirely; artifacts mode ignores it and
+        // applies `artifact_exclude` relative to the scanned directory.
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\nexclude = [\"dist/**\"]\nartifact_exclude = [\"**/*.map\"]\n",
+        )
+        .unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(secret_files(&res), ["dist/assets/app.js"]);
     }
 
     #[cfg(unix)]

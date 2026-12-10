@@ -281,6 +281,18 @@ shk ci init github --output .github/workflows/security.yml --force
 
 If you prefer to inline `shk` into an existing job, copy the **Install shk** and **Run shk** steps from a `--dry-run` invocation into the target workflow. Make sure `permissions: contents: read` (or stricter) is set at the workflow or job level so the surrounding workflow does not grant unintended write scopes.
 
+## Scan Build Output
+
+The scan above checks source files. Build output (`dist/`, `build/`) is excluded by default, so a
+secret that the bundler inlined into shipped JavaScript or a source map is not caught there. To
+check it, run [`shk scan --artifacts`](commands.md#scanning-build-output) after the build step in
+the job that already has `shk` on `PATH`:
+
+```yaml
+  - run: npm ci && npm run build
+  - run: shk scan --artifacts --fail-on high -- dist
+```
+
 ## Caching The Binary (Optional)
 
 The install step downloads a single release archive, so a cache is usually unnecessary. If you want to skip the network round-trip on cache hits, wrap the install step with `actions/cache` keyed on `--shk-version`:

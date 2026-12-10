@@ -40,6 +40,7 @@ pub struct ScanInvocation {
     pub fail_on: Option<SeverityArg>,
     pub include_binary: bool,
     pub follow_symlinks: bool,
+    pub artifacts: bool,
     pub hook_mode: Option<AiTool>,
     pub post: bool,
     pub audit: bool,
@@ -84,6 +85,7 @@ pub fn run(inv: ScanInvocation) -> Result<()> {
         use_pre_commit_threshold: inv.staged,
         include_binary: inv.include_binary,
         follow_symlinks: inv.follow_symlinks,
+        artifacts: inv.artifacts,
         ..ScanOptions::default()
     };
     if inv.staged && shk_core::git::discover_repo_root(&inv.path).is_none() {

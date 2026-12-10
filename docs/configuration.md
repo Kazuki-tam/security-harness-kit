@@ -137,6 +137,8 @@ confirm = true
 | `binary_detection_bytes` | `8192` | Number of leading bytes inspected for binary detection. |
 | `follow_symlinks` | `false` | Whether scanner traversal follows symlinks. A symlink to a directory above the scan root is reported as a walk error and is not descended into. |
 | `include_binary` | `false` | Whether binary-looking files are scanned instead of skipped. |
+| `artifact_exclude` | `.git/`, `node_modules/`, media, and font exclusions | Glob patterns excluded from `shk scan --artifacts`, matched relative to the scanned directory. `include` and `exclude` do not apply in that mode. |
+| `artifact_max_file_size_bytes` | `33554432` | Per-file size limit for `shk scan --artifacts`; bundles and source maps often exceed `max_file_size_bytes`. |
 
 Only an absent key falls back to the default. `include = []` scans nothing and `exclude = []` disables the built-in exclusions.
 

@@ -429,7 +429,9 @@ fn scan_default_policy_excludes_static_media_assets() {
     }
 
     let res = scan_path(dir.path(), default_scan_options()).expect("scan media files");
-    assert!(res.findings.is_empty(), "{:?}", res.findings);
+    // Nothing was inspected, which the scan reports instead of staying silent.
+    let rule_ids: Vec<&str> = res.findings.iter().map(|f| f.rule_id.as_str()).collect();
+    assert_eq!(rule_ids, ["scan.target_excluded"], "{:?}", res.findings);
 }
 
 #[test]

@@ -252,6 +252,8 @@ In human-readable output, informational skip findings are hidden unless `--verbo
 
 Use `--include-binary` or `scan.include_binary = true` to opt into scanning binary-looking files.
 
+`shk scan --artifacts` uses `scan.artifact_max_file_size_bytes` (32 MiB by default) instead, so JavaScript bundles and source maps in build output are scanned rather than skipped.
+
 ## Document Text Extraction
 
 Before binary skipping, `shk scan` attempts text extraction for supported document formats:
