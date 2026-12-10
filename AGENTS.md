@@ -227,6 +227,9 @@ max_file_size_bytes = 1048576          # files larger than this are skipped
 binary_detection_bytes = 8192
 follow_symlinks = false
 include_binary = false
+# `shk scan --artifacts` only. Omit artifact_exclude to keep the built-in defaults.
+# artifact_exclude = ["**/*.map"]
+artifact_max_file_size_bytes = 33554432   # 32 MiB; 0 and values above 128 MiB are clamped
 
 [rules]
 secrets = true
