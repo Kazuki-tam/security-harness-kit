@@ -122,6 +122,10 @@ fn kind_str(k: Kind) -> &'static str {
 pub(crate) struct ContextGuard {
     /// Byte ranges of the scanned text; unsorted and possibly overlapping.
     ranges: Vec<(usize, usize)>,
+    /// Byte offset of each line of the scanned text, as
+    /// [`lines_with_offsets`] yields them, so context lines are found without
+    /// re-splitting the whole text for every finding.
+    line_starts: Vec<usize>,
 }
 
 impl ContextGuard {
@@ -131,7 +135,24 @@ impl ContextGuard {
                 .into_iter()
                 .map(|range| (range.start, range.end))
                 .collect(),
+            line_starts: lines_with_offsets(content)
+                .map(|(start, _)| start)
+                .collect(),
         }
+    }
+
+    /// The 0-based line `idx` of `content` (the text this guard was built
+    /// for) with its byte offset, without its line terminator.
+    fn line<'c>(&self, content: &'c str, idx: usize) -> Option<(usize, &'c str)> {
+        let start = *self.line_starts.get(idx)?;
+        let end = self
+            .line_starts
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(content.len());
+        let raw = &content[start..end];
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        Some((start, line.strip_suffix('\r').unwrap_or(line)))
     }
 
     /// Register a match reported at 1-based `line` / `column` (in chars).
@@ -146,7 +167,7 @@ impl ContextGuard {
         if !matched_text.contains('\n') || line == 0 || column == 0 {
             return;
         }
-        let Some((line_start, line_text)) = lines_with_offsets(content).nth(line - 1) else {
+        let Some((line_start, line_text)) = self.line(content, line - 1) else {
             return;
         };
         let column_offset = line_text
@@ -208,46 +229,63 @@ fn lines_with_offsets(content: &str) -> impl Iterator<Item = (usize, &str)> {
 
 type ContextLines<'a> = Vec<(usize, &'a str)>;
 
-fn context_lines(
-    content: &str,
+fn context_lines<'c>(
+    content: &'c str,
+    guard: &ContextGuard,
     line_1based: usize,
     n: usize,
-) -> (ContextLines<'_>, ContextLines<'_>) {
-    let lines: ContextLines<'_> = lines_with_offsets(content).collect();
-    if lines.is_empty() || line_1based == 0 {
+) -> (ContextLines<'c>, ContextLines<'c>) {
+    let count = guard.line_starts.len();
+    if count == 0 || line_1based == 0 {
         return (vec![], vec![]);
     }
-    let idx = line_1based
-        .saturating_sub(1)
-        .min(lines.len().saturating_sub(1));
-    let start = idx.saturating_sub(n);
-    let before = lines[start..idx].to_vec();
-    let end = (idx + 1 + n).min(lines.len());
-    let after = if idx + 1 < lines.len() {
-        lines[idx + 1..end].to_vec()
-    } else {
-        vec![]
+    let idx = line_1based.saturating_sub(1).min(count - 1);
+    let lines = |range: std::ops::Range<usize>| -> ContextLines<'c> {
+        range.filter_map(|i| guard.line(content, i)).collect()
     };
+    let before = lines(idx.saturating_sub(n)..idx);
+    let after = lines(idx + 1..(idx + 1 + n).min(count));
     (before, after)
 }
 
 /// Bytes of a context line that are redacted for display.
 const CONTEXT_REDACTION_WINDOW: usize = 16 * 1024;
 
-/// Redacted characters that must separate the displayed prefix of a cut
-/// context line from the cut.
-const CONTEXT_CUT_MARGIN_CHARS: usize = 4 * 1024;
-
-fn context_window(line: &str) -> &str {
+/// The prefix of `line` that is redacted for display: the whole line up to
+/// [`CONTEXT_REDACTION_WINDOW`] bytes, otherwise cut just after the last
+/// separator (whitespace, quote, or JSON/JS punctuation) inside the window,
+/// so the cut never splits a token such as a key, JWT, or email address.
+/// `None` when the second half of the window holds no separator: such a
+/// line is not shown at all.
+fn context_window(line: &str) -> Option<&str> {
     if line.len() <= CONTEXT_REDACTION_WINDOW {
-        return line;
+        return Some(line);
     }
-    let mut end = CONTEXT_REDACTION_WINDOW;
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    &line[..end]
+    let window = &line.as_bytes()[..CONTEXT_REDACTION_WINDOW];
+    let cut = window.iter().rposition(|b| {
+        b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'"' | b'\''
+                    | b'`'
+                    | b','
+                    | b';'
+                    | b'('
+                    | b')'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'<'
+                    | b'>'
+            )
+    })?;
+    // Separators are ASCII, so `cut + 1` is a char boundary.
+    (cut >= CONTEXT_REDACTION_WINDOW / 2).then(|| &line[..=cut])
 }
+
+/// Shown in place of a context line too long to redact for display.
+const LONG_LINE_PLACEHOLDER: &str = "[REDACTED: long line]";
 
 fn sanitized_context(
     content: &str,
@@ -259,7 +297,7 @@ fn sanitized_context(
     let Some(guard) = guard else {
         return (vec![], vec![]);
     };
-    let (before, after) = context_lines(content, line_1based, 1);
+    let (before, after) = context_lines(content, guard, line_1based, 1);
     let sanitize = |lines: ContextLines<'_>| -> Vec<String> {
         lines
             .into_iter()
@@ -267,19 +305,18 @@ fn sanitized_context(
                 // Display keeps only the first DISPLAY_LINE_CHARS characters,
                 // so a minified multi-megabyte line is redacted over a
                 // bounded prefix instead of in full for every finding.
-                let window = context_window(line);
+                let Some(window) = context_window(line) else {
+                    return LONG_LINE_PLACEHOLDER.to_string();
+                };
                 let guarded = guard.redact_line(line_start, window);
                 let redacted = redact_line_untruncated(&guarded, cfg);
                 let redacted =
                     crate::custom_rules::redact_line_for_display(&redacted, custom_rules);
-                // A value cut in two at the window's end no longer matches
-                // its rule. That is harmless while the displayed prefix ends
-                // well before the cut; when redactions shrank the window so
-                // far that the display could reach it, show nothing instead.
-                if window.len() < line.len()
-                    && redacted.chars().count() < DISPLAY_LINE_CHARS + CONTEXT_CUT_MARGIN_CHARS
-                {
-                    return "[REDACTED: long line]".to_string();
+                // When redactions shrink a cut window so far that the display
+                // would reach the cut, show nothing rather than reason about
+                // what lies past it.
+                if window.len() < line.len() && redacted.chars().count() <= DISPLAY_LINE_CHARS {
+                    return LONG_LINE_PLACEHOLDER.to_string();
                 }
                 truncate_for_display(redacted)
             })
@@ -442,12 +479,15 @@ mod tests {
     }
 
     #[test]
-    fn context_window_stops_on_a_char_boundary() {
-        let line = "é".repeat(CONTEXT_REDACTION_WINDOW);
-        let window = context_window(&line);
-        assert!(window.len() <= CONTEXT_REDACTION_WINDOW);
-        assert!(window.len() >= CONTEXT_REDACTION_WINDOW - 1);
-        assert_eq!(context_window("short"), "short");
+    fn context_window_cuts_after_a_separator_or_gives_up() {
+        assert_eq!(context_window("short"), Some("short"));
+        // No separator at all: the line is not shown.
+        assert_eq!(context_window(&"é".repeat(CONTEXT_REDACTION_WINDOW)), None);
+        let line = format!("{}, {}", "a".repeat(10_000), "b".repeat(20_000));
+        assert_eq!(context_window(&line), Some(&line[..=10_001]));
+        // A separator only in the first half of the window is too early.
+        let line = format!("{}, {}", "a".repeat(100), "b".repeat(20_000));
+        assert_eq!(context_window(&line), None);
     }
 
     #[test]

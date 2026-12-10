@@ -396,13 +396,13 @@ shk scan --artifacts dist
 With `--artifacts`:
 
 - `.gitignore` and `.git/info/exclude` rules are not honored.
-- `[scan].include` and `[scan].exclude` do not apply. `[scan].artifact_exclude` is used instead and is matched against paths relative to the scanned directory (by default `.git/`, `node_modules/`, media, and fonts are left out). Directories named by a pattern of the form `**/<name>/**`, such as `**/node_modules/**`, are not descended into.
+- `[scan].include` and `[scan].exclude` do not apply. `[scan].artifact_exclude` is used instead and is matched against paths relative to the scanned directory (by default `.git/`, `node_modules/`, media, and fonts are left out). Directories named by a pattern of the form `**/<name>/**`, such as `**/node_modules/**`, are not descended into. A file target (`shk scan --artifacts dist/app.js`) is excluded when a pattern matches its file name or its project-relative path.
 - The per-file size limit is `[scan].artifact_max_file_size_bytes` (32 MiB by default) instead of `max_file_size_bytes`.
 - Allowlist entries, inline suppressions, thresholds, and finding paths are unchanged: paths are still reported relative to the project root, such as `dist/assets/index.js`.
 
 `shk scan --artifacts .` scans the whole tree, build output included, without honoring `.gitignore`, so other ignored directories (for example a Rust `target/`) are read too. Point `--artifacts` at the build directory where you can.
 
-Context lines in JSON output are redacted and cut to 200 characters, so a minified bundle does not copy whole multi-megabyte lines into the report.
+Context lines in JSON output are redacted and cut to 200 characters, so a minified bundle does not copy whole multi-megabyte lines into the report. For a line over 16 KiB only the start is redacted, cut at a separator so no value is split; a line with no separator near that point is shown as `[REDACTED: long line]`.
 
 ## `shk allowlist suggest`
 

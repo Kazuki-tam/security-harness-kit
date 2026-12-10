@@ -1326,22 +1326,46 @@ fn file_walker(
     walk.build()
 }
 
-/// Whether a walk of `root` without Git ignore rules finds a regular file
-/// that `keep` accepts. Stops at the first one.
-fn any_file_ignoring_gitignore(
+/// What a walk of a directory target without Git ignore rules found, for
+/// explaining why the regular walk listed nothing.
+#[derive(Default)]
+struct IgnoredFilesProbe {
+    /// A file the path filters accept, so Git ignore rules hid it.
+    accepted: bool,
+    /// A file the path filters reject.
+    rejected: bool,
+}
+
+/// Entries an [`IgnoredFilesProbe`] visits before it settles for what it has
+/// seen, so a huge ignored tree (node_modules) is not walked to the end.
+const IGNORED_FILES_PROBE_LIMIT: usize = 10_000;
+
+/// Walks `root` without Git ignore rules until a file `keep` accepts turns
+/// up or [`IGNORED_FILES_PROBE_LIMIT`] entries have been visited.
+fn probe_ignored_files(
     root: &Path,
     follow_symlinks: bool,
     mut keep: impl FnMut(&Path) -> bool,
-) -> bool {
-    file_walker(
+) -> IgnoredFilesProbe {
+    let mut probe = IgnoredFilesProbe::default();
+    let walk = file_walker(
         root,
         follow_symlinks,
         false,
         &[],
         Arc::new(AtomicUsize::new(0)),
-    )
-    .filter_map(Result::ok)
-    .any(|entry| entry.file_type().is_some_and(|ft| ft.is_file()) && keep(entry.path()))
+    );
+    for entry in walk.take(IGNORED_FILES_PROBE_LIMIT).filter_map(Result::ok) {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if keep(entry.path()) {
+            probe.accepted = true;
+            break;
+        }
+        probe.rejected = true;
+    }
+    probe
 }
 
 pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
@@ -1419,14 +1443,15 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
                     .unwrap_or_else(|| PathBuf::from("."))
             });
         let rel_s = rel.to_string_lossy().replace('\\', "/");
-        // Artifact patterns are relative to the target's directory, so a file
-        // target is matched by its name alone.
-        let filter_rel = if opts.artifacts {
-            rel_normalized(&abs_target, &filter_root)
+        // Artifact patterns are relative to the scanned directory. A file
+        // target has none, so it is excluded when a pattern matches either
+        // its name or its project-relative path (`**/node_modules/**`).
+        let allowed = if opts.artifacts {
+            filters.allows(&rel_normalized(&abs_target, &filter_root)) && filters.allows(&rel_s)
         } else {
-            rel_s.clone()
+            filters.allows(&rel_s)
         };
-        if !filters.allows(&filter_rel) {
+        if !allowed {
             drop(prepared);
             let mut findings = expired;
             let reason = if opts.artifacts {
@@ -1490,13 +1515,19 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         },
     );
     if listing.files.is_empty() {
-        let by_patterns = filtered_out > 0 || listing.pruned_dirs > 0;
         // With nothing listed, any file the patterns accept was hidden by Git
-        // ignore rules. Artifacts scans do not honour those rules.
-        let by_gitignore = !opts.artifacts
-            && any_file_ignoring_gitignore(&scan_root, policy.scan.follow_symlinks, |full| {
+        // ignore rules, and any file they reject was excluded by them (even
+        // if Git ignores it too). Artifacts scans do not honour Git ignore
+        // rules, so there is nothing to probe.
+        let probe = if opts.artifacts {
+            IgnoredFilesProbe::default()
+        } else {
+            probe_ignored_files(&scan_root, policy.scan.follow_symlinks, |full| {
                 filters.allows(&rel_normalized(full, &filter_root))
-            });
+            })
+        };
+        let by_patterns = filtered_out > 0 || listing.pruned_dirs > 0 || probe.rejected;
+        let by_gitignore = probe.accepted;
         let reason = match (by_patterns, by_gitignore) {
             (true, true) => Some(TargetExclusion::PatternsAndGitIgnore),
             (true, false) if opts.artifacts => Some(TargetExclusion::ArtifactPatterns),
@@ -2213,6 +2244,50 @@ mod tests {
             "{}",
             res.findings[0].message
         );
+    }
+
+    #[test]
+    fn target_both_gitignored_and_excluded_reports_target_excluded() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        fs::write(project.path().join(".gitignore"), "*.png\n").unwrap();
+        let images = project.path().join("images");
+        fs::create_dir(&images).unwrap();
+        fs::write(images.join("logo.png"), "x").unwrap();
+        let res = scan_path(
+            &images,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+        assert!(
+            res.findings[0]
+                .message
+                .contains("matches [scan] include/exclude")
+        );
+    }
+
+    #[test]
+    fn artifacts_file_target_is_matched_by_name_and_project_path() {
+        let (project, dist) = artifact_project();
+        let dep = dist.join("node_modules/pkg/index.js");
+        fs::create_dir_all(dep.parent().unwrap()).unwrap();
+        fs::write(&dep, format!("const k=\"{}\";\n", synthetic_openai_key())).unwrap();
+        let opts = || ScanOptions {
+            policy_root: Some(project.path().to_path_buf()),
+            artifacts: true,
+            ..ScanOptions::default()
+        };
+        let res = scan_path(&dep, opts()).unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+
+        let res = scan_path(&dist.join("assets/app.js"), opts()).unwrap();
+        assert_eq!(secret_files(&res), ["dist/assets/app.js"]);
     }
 
     #[test]
