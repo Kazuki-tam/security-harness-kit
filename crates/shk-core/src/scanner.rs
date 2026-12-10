@@ -234,6 +234,10 @@ impl PathFilters {
         })
     }
 
+    fn excludes(&self, rel: &str) -> bool {
+        self.exclude.is_match(rel)
+    }
+
     fn allows(&self, rel: &str) -> bool {
         if self.exclude.is_match(rel) {
             return false;
@@ -344,7 +348,7 @@ struct TargetExclusion {
     patterns: bool,
     /// The scan ran with `--artifacts`.
     artifacts: bool,
-    /// The exclude list in effect is the built-in default.
+    /// The built-in default exclude list is in effect and matched a file.
     default_patterns: bool,
     /// `--artifacts` would scan at least one of the files left out.
     artifacts_would_scan: bool,
@@ -360,9 +364,9 @@ impl TargetExclusion {
     }
 }
 
-/// Whether the include/exclude (or, for artifacts, `artifact_exclude`) lists
-/// in effect are the built-in defaults.
-fn uses_default_patterns(policy: &Policy, artifacts: bool) -> bool {
+/// Whether the exclude list in effect (`exclude`, or `artifact_exclude` for
+/// artifacts scans) is the built-in default.
+fn uses_default_excludes(policy: &Policy, artifacts: bool) -> bool {
     if artifacts {
         policy.scan.artifact_exclude.is_none()
     } else {
@@ -778,17 +782,15 @@ fn scan_one_path(
         return Ok(ScanChunk::skipped(f));
     }
     let _permit = prepared.read_budget.acquire(meta.len());
-    // The read stops one byte past the size the permit covers, so a file
-    // that grew in between neither escapes the size limit nor the budget.
+    // Never read more than one byte past the size limit: a file still being
+    // written (or a pseudo file that reports size 0) must not be loaded
+    // whole after it passed the size check above. `scan_bytes` reports one
+    // that went past the limit as `scan.file_too_large`.
     let read = fs::File::open(&full).and_then(|file| {
         use std::io::Read;
         let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(meta.len().saturating_add(1))
+        file.take(prepared.file_size_limit.saturating_add(1))
             .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > meta.len() {
-            bytes.zeroize();
-            return Err(std::io::Error::other("file grew while it was being read"));
-        }
         Ok(bytes)
     });
     let bytes = match read {
@@ -1074,6 +1076,11 @@ pub struct ScanPart<'a> {
 /// Like [`scan_strings`], with per-part control over inline `shk-ignore`
 /// comments.
 pub fn scan_parts(root: &Path, parts: &[ScanPart<'_>], opts: ScanOptions) -> Result<ScanResult> {
+    // `--artifacts` only applies to directory and file targets.
+    let opts = ScanOptions {
+        artifacts: false,
+        ..opts
+    };
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let (mut policy, policy_path) = Policy::load_from_dir(&root)?;
     let flag_warnings = apply_scan_flag_overrides(&mut policy, &opts);
@@ -1119,6 +1126,11 @@ pub fn scan_parts(root: &Path, parts: &[ScanPart<'_>], opts: ScanOptions) -> Res
 }
 
 pub fn scan_staged(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
+    // `--artifacts` only applies to directory and file targets.
+    let opts = ScanOptions {
+        artifacts: false,
+        ..opts
+    };
     let repo = git::discover_repo_root(cwd).context("not a git repository")?;
     let repo = fs::canonicalize(&repo).unwrap_or(repo);
     if !git::is_inside_git_work_tree(&repo) {
@@ -1142,6 +1154,11 @@ pub fn scan_staged(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
 }
 
 pub fn scan_changed_since(cwd: &Path, base: &str, opts: ScanOptions) -> Result<ScanResult> {
+    // `--artifacts` only applies to directory and file targets.
+    let opts = ScanOptions {
+        artifacts: false,
+        ..opts
+    };
     let repo = git::discover_repo_root(cwd).context("not a git repository")?;
     let repo = fs::canonicalize(&repo).unwrap_or(repo);
     if !git::is_inside_git_work_tree(&repo) {
@@ -1230,6 +1247,11 @@ fn scan_git_rel_paths(
 }
 
 pub fn scan_git_history(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
+    // `--artifacts` only applies to directory and file targets.
+    let opts = ScanOptions {
+        artifacts: false,
+        ..opts
+    };
     let selection = select_git_history(cwd, &opts)?;
     let include_context = opts.include_context || opts.json;
     let exit_threshold = if opts.use_pre_commit_threshold {
@@ -1276,6 +1298,11 @@ pub fn scan_git_history(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
 }
 
 pub fn preview_git_history(cwd: &Path, opts: ScanOptions) -> Result<GitHistoryPreview> {
+    // `--artifacts` only applies to directory and file targets.
+    let opts = ScanOptions {
+        artifacts: false,
+        ..opts
+    };
     let selection = select_git_history(cwd, &opts)?;
     let sample_paths = selection
         .filtered_blobs
@@ -1409,6 +1436,9 @@ pub fn list_files_with_ignore(
     let mut files: Vec<PathBuf> = Vec::new();
     let mut walk_errors: Vec<String> = Vec::new();
     let mut skipped_symlinks = 0usize;
+    // Files the walk reached but `keep` rejected: the tracked-files pass
+    // below must not ask `keep` about them a second time.
+    let mut rejected: HashSet<PathBuf> = HashSet::new();
     for entry in walk {
         let entry = match entry {
             Ok(entry) => entry,
@@ -1430,6 +1460,8 @@ pub fn list_files_with_ignore(
         let full = entry.into_path();
         if keep(&full) {
             files.push(full);
+        } else if respect_gitignore {
+            rejected.insert(full);
         }
     }
     // A tracked file is part of the repository even when a `.gitignore` rule
@@ -1447,7 +1479,7 @@ pub fn list_files_with_ignore(
     let mut missing = Vec::new();
     for rel in git::tracked_files_under(root) {
         let full = root.join(&rel);
-        if seen.contains(&full) || !keep(&full) {
+        if seen.contains(&full) || rejected.contains(&full) {
             continue;
         }
         let metadata = if follow_symlinks {
@@ -1455,7 +1487,7 @@ pub fn list_files_with_ignore(
         } else {
             fs::symlink_metadata(&full)
         };
-        if metadata.is_ok_and(|m| m.is_file()) {
+        if metadata.is_ok_and(|m| m.is_file()) && keep(&full) {
             missing.push(full);
         }
     }
@@ -1526,15 +1558,11 @@ fn file_walker(
 struct IgnoredFilesProbe {
     /// A file the path filters accept, so Git ignore rules hid it.
     accepted: Option<PathBuf>,
-    /// The probe stopped at [`IGNORED_FILES_PROBE_LIMIT`] entries.
-    truncated: bool,
     /// Files the path filters reject.
     rejected: usize,
-    /// A rejected file that `artifact_exclude` would let through.
-    rejected_artifact_ok: bool,
 }
 
-/// Entries an [`IgnoredFilesProbe`] visits before it settles for what it has
+/// Files an [`IgnoredFilesProbe`] looks at before it settles for what it has
 /// seen, so a huge ignored tree (node_modules) is not walked to the end.
 const IGNORED_FILES_PROBE_LIMIT: usize = 10_000;
 
@@ -1544,7 +1572,7 @@ fn probe_ignored_files(
     root: &Path,
     follow_symlinks: bool,
     mut keep: impl FnMut(&Path) -> bool,
-    mut artifact_ok: impl FnMut(&Path) -> bool,
+    mut on_rejected: impl FnMut(&Path),
 ) -> IgnoredFilesProbe {
     let mut probe = IgnoredFilesProbe::default();
     let walk = file_walker(
@@ -1554,14 +1582,7 @@ fn probe_ignored_files(
         &[],
         Arc::new(AtomicUsize::new(0)),
     );
-    let mut visited = 0usize;
-    for entry in walk {
-        visited += 1;
-        if visited > IGNORED_FILES_PROBE_LIMIT {
-            probe.truncated = true;
-            break;
-        }
-        let Ok(entry) = entry else { continue };
+    for entry in walk.filter_map(Result::ok) {
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
@@ -1570,8 +1591,9 @@ fn probe_ignored_files(
             break;
         }
         probe.rejected += 1;
-        if !probe.rejected_artifact_ok && artifact_ok(entry.path()) {
-            probe.rejected_artifact_ok = true;
+        on_rejected(entry.path());
+        if probe.rejected >= IGNORED_FILES_PROBE_LIMIT {
+            break;
         }
     }
     probe
@@ -1684,19 +1706,18 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         // Artifact patterns are relative to the scanned directory, which for
         // a file target is its parent: the file is matched by its name, just
         // as a scan of that directory would match it.
-        let allowed = if opts.artifacts {
+        let filter_rel = if opts.artifacts {
             // The name the user passed: with --follow-symlinks the canonical
             // target may sit outside the directory, like a followed link in a
             // directory walk, which is matched by its own name too.
-            let name = target
+            target
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| rel_normalized(&abs_target, &filter_root));
-            filters.allows(&name)
+                .unwrap_or_else(|| rel_normalized(&abs_target, &filter_root))
         } else {
-            filters.allows(&rel_s)
+            rel_s.clone()
         };
-        if !allowed {
+        if !filters.allows(&filter_rel) {
             drop(prepared);
             let mut findings = expired;
             let artifacts_would_scan = !opts.artifacts
@@ -1707,7 +1728,8 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             let why = TargetExclusion {
                 patterns: true,
                 artifacts: opts.artifacts,
-                default_patterns: uses_default_patterns(&policy, opts.artifacts),
+                default_patterns: uses_default_excludes(&policy, opts.artifacts)
+                    && filters.excludes(&filter_rel),
                 artifacts_would_scan,
                 ..TargetExclusion::default()
             };
@@ -1763,6 +1785,17 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         PathFilters::for_artifacts(&policy).ok()
     };
     let mut artifacts_would_scan = false;
+    // Did an exclude pattern (rather than a missing include) reject a file?
+    let mut exclude_matched = false;
+    let mut note_rejected = |full: &Path| {
+        let rel = rel_normalized(full, &filter_root);
+        if !exclude_matched {
+            exclude_matched = filters.excludes(&rel);
+        }
+        if !artifacts_would_scan && let Some(af) = &artifact_filters {
+            artifacts_would_scan = af.allows(&rel_normalized(full, &scan_root));
+        }
+    };
     let listing = list_files_with_ignore(
         &scan_root,
         policy.scan.follow_symlinks,
@@ -1772,9 +1805,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             let allowed = filters.allows(&rel_normalized(full, &filter_root));
             if !allowed {
                 filtered_out += 1;
-                if !artifacts_would_scan && let Some(af) = &artifact_filters {
-                    artifacts_would_scan = af.allows(&rel_normalized(full, &scan_root));
-                }
+                note_rejected(full);
             }
             allowed
         },
@@ -1791,35 +1822,28 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
                 &scan_root,
                 policy.scan.follow_symlinks,
                 |full| filters.allows(&rel_normalized(full, &filter_root)),
-                |full| {
-                    artifact_filters
-                        .as_ref()
-                        .is_some_and(|af| af.allows(&rel_normalized(full, &scan_root)))
-                },
+                &mut note_rejected,
             )
         };
         let why = TargetExclusion {
             patterns: filtered_out > 0 || listing.pruned_dirs > 0 || probe.rejected > 0,
             artifacts: opts.artifacts,
-            default_patterns: uses_default_patterns(&policy, opts.artifacts),
-            // A file the probe accepted proves Git ignore rules hid it. So
-            // does a probe cut short when the regular walk saw no file at
-            // all: everything it walked past was hidden by Git.
-            // Rejected files the regular walk never reached were hidden by
+            // Pruned directories are matched by the default artifact
+            // excludes unless `artifact_exclude` is set.
+            default_patterns: uses_default_excludes(&policy, opts.artifacts)
+                && (exclude_matched || listing.pruned_dirs > 0),
+            // A file the probe accepted proves Git ignore rules hid it, and
+            // rejected files the regular walk never reached were hidden by
             // Git as well.
-            gitignore: probe.accepted.is_some()
-                || probe.rejected > filtered_out
-                || (probe.truncated && filtered_out == 0 && listing.pruned_dirs == 0),
+            gitignore: probe.accepted.is_some() || probe.rejected > filtered_out,
             // A file Git hid from a plain scan is read by `--artifacts` unless
             // `artifact_exclude` drops it too.
             artifacts_would_scan: artifacts_would_scan
-                || probe.rejected_artifact_ok
                 || probe.accepted.as_deref().is_some_and(|full| {
                     artifact_filters
                         .as_ref()
                         .is_some_and(|af| af.allows(&rel_normalized(full, &scan_root)))
-                })
-                || (probe.truncated && filtered_out == 0),
+                }),
             symlinks: listing.skipped_symlinks > 0,
         };
         if why.any() {
@@ -2866,6 +2890,70 @@ mod tests {
                 .message
                 .contains("The defaults exclude dist/")
         );
+    }
+
+    #[test]
+    fn include_miss_alone_does_not_blame_the_default_excludes() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\ninclude = [\"src/**\"]\n",
+        )
+        .unwrap();
+        let docs = project.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("notes.txt"), "hello\n").unwrap();
+        let res = scan_path(
+            &docs,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        let message = &res.findings[0].message;
+        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+        assert!(!message.contains("The defaults exclude"), "{message}");
+        assert!(!message.contains("ignored by Git"), "{message}");
+    }
+
+    #[test]
+    fn many_empty_directories_are_not_reported_as_ignored() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        let root = project.path().join("empty");
+        for i in 0..(IGNORED_FILES_PROBE_LIMIT + 50) {
+            fs::create_dir_all(root.join(format!("d{i}"))).unwrap();
+        }
+        let res = scan_path(
+            &root,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(res.findings.is_empty(), "{:?}", res.findings);
+    }
+
+    #[test]
+    fn tracked_excluded_files_are_counted_once() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        let root = project.path().join("pkg");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "x\n").unwrap();
+        fs::write(root.join("b.txt"), "y\n").unwrap();
+        git_ok(project.path(), &["add", "pkg"]);
+        let mut calls = 0usize;
+        let listing = list_files_with_ignore(&root, false, true, &[], |_| {
+            calls += 1;
+            false
+        });
+        assert!(listing.files.is_empty());
+        assert_eq!(calls, 2);
     }
 
     #[test]
