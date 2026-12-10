@@ -1436,8 +1436,20 @@ pub fn list_files_with_ignore(
     let mut files: Vec<PathBuf> = Vec::new();
     let mut walk_errors: Vec<String> = Vec::new();
     let mut skipped_symlinks = 0usize;
-    // Files the walk reached but `keep` rejected: the tracked-files pass
-    // below must not ask `keep` about them a second time.
+    // A tracked file is part of the repository even when a `.gitignore` rule
+    // matches it (`git add -f`), so ignore rules must not hide it. Without
+    // ignore rules the walk lists it anyway.
+    let tracked: Vec<PathBuf> = if respect_gitignore {
+        git::tracked_files_under(root)
+            .into_iter()
+            .map(|rel| root.join(rel))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tracked_set: HashSet<&Path> = tracked.iter().map(PathBuf::as_path).collect();
+    // Tracked files the walk reached but `keep` rejected: the tracked-files
+    // pass below must not ask `keep` about them a second time.
     let mut rejected: HashSet<PathBuf> = HashSet::new();
     for entry in walk {
         let entry = match entry {
@@ -1452,7 +1464,13 @@ pub fn list_files_with_ignore(
         // point outside the repository) are excluded when
         // follow_symlinks = false.
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            if entry.path_is_symlink() && !follow_symlinks {
+            // Only a link to a regular file hides a file: a dangling link or
+            // one to a directory has nothing `--follow-symlinks` would read
+            // as a file here.
+            if entry.path_is_symlink()
+                && !follow_symlinks
+                && fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
+            {
                 skipped_symlinks += 1;
             }
             continue;
@@ -1460,13 +1478,10 @@ pub fn list_files_with_ignore(
         let full = entry.into_path();
         if keep(&full) {
             files.push(full);
-        } else if respect_gitignore {
+        } else if tracked_set.contains(full.as_path()) {
             rejected.insert(full);
         }
     }
-    // A tracked file is part of the repository even when a `.gitignore` rule
-    // matches it (`git add -f`), so ignore rules must not hide it. Without
-    // ignore rules the walk already listed it.
     if !respect_gitignore {
         return FileListing {
             files,
@@ -1477,8 +1492,8 @@ pub fn list_files_with_ignore(
     }
     let seen: HashSet<PathBuf> = files.iter().cloned().collect();
     let mut missing = Vec::new();
-    for rel in git::tracked_files_under(root) {
-        let full = root.join(&rel);
+    drop(tracked_set);
+    for full in tracked {
         if seen.contains(&full) || rejected.contains(&full) {
             continue;
         }
@@ -2917,6 +2932,26 @@ mod tests {
         assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
         assert!(!message.contains("The defaults exclude"), "{message}");
         assert!(!message.contains("ignored by Git"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlinks_are_not_reported_as_unfollowed_files() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        let root = project.path().join("links");
+        fs::create_dir_all(root.join("dir")).unwrap();
+        std::os::unix::fs::symlink(project.path().join("missing"), root.join("broken")).unwrap();
+        std::os::unix::fs::symlink(root.join("dir"), root.join("to-dir")).unwrap();
+        let res = scan_path(
+            &root,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(res.findings.is_empty(), "{:?}", res.findings);
     }
 
     #[test]
