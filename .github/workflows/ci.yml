@@ -55,7 +55,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: "1.90"
+          toolchain: "1.94"
           components: rustfmt, clippy
 
       - name: install Linux native dependencies
@@ -91,12 +91,6 @@ jobs:
         run: |
           sudo apt-get install -y dbus gnome-keyring
           dbus-run-session -- ./.github/scripts/ci/test-linux-env-store.sh target/release/shk
-
-      - name: optimized GTK string iterator regression
-        if: runner.os == 'Linux'
-        run: cargo test -p shk-desktop --release --test glib_regression --locked
-        env:
-          SHK_ALLOW_MISSING_UPDATER_PUBKEY: "1"
 
       - name: version (Unix)
         if: runner.os != 'Windows'
@@ -140,7 +134,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: "1.90"
+          toolchain: "1.94"
           components: llvm-tools-preview, rustfmt
 
       - name: install Linux native dependencies
@@ -167,7 +161,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: "1.90"
+          toolchain: "1.94"
           components: rustfmt
 
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
@@ -184,18 +178,8 @@ jobs:
         with:
           tool: cargo-deny@0.19.7
 
-      - name: verify reviewed dependency backports
-        run: |
-          python3 .github/scripts/ci/test-verify-glib-patch.py
-          python3 .github/scripts/ci/verify-glib-patch.py
-
       - name: cargo audit
-        # cargo-audit 0.22.1 matches path dependencies by name/version. This
-        # exception is valid only after verifying the exact upstream backport.
-        # Keep that verification adjacent to the exception, not in global config.
-        run: |
-          python3 .github/scripts/ci/verify-glib-patch.py
-          cargo audit --deny unsound --ignore RUSTSEC-2024-0429
+        run: cargo audit --deny unsound
 
       - name: cargo deny
         run: cargo deny check
@@ -243,7 +227,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: "1.90"
+          toolchain: "1.94"
 
       - name: install Linux build dependencies
         if: runner.os == 'Linux'

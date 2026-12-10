@@ -575,7 +575,7 @@ the recommended install.
 
 ## Build From Source
 
-Building from source requires Rust 1.90 or newer.
+Building from source requires Rust 1.94 or newer.
 
 ```bash
 git clone https://github.com/Kazuki-tam/security-harness-kit.git
