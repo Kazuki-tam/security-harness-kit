@@ -62,6 +62,17 @@ sha256_file() {
   fi
 }
 
+# Cloud Agent Builds run this script from the saved install command. Do the
+# desktop package and toolchain setup before the shk version short-circuit so
+# a Build that already has `shk` still prepares a Tauri build.
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "$(uname -s)" == "Linux" ]] && command -v apt-get >/dev/null 2>&1; then
+  bash "${repo_root}/.github/scripts/ci/install-linux-deps.sh" desktop
+fi
+if [[ -d /usr/local/rustup ]]; then
+  bash "${repo_root}/.cursor/ensure-cloud-toolchain.sh" "$repo_root"
+fi
+
 # Skip work when the pinned version is already present at INSTALL_DIR/shk (or
 # on PATH when using the default install directory).
 if [ -x "${INSTALL_DIR}/shk" ]; then
