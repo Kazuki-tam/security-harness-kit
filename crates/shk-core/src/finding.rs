@@ -158,7 +158,10 @@ impl ContextGuard {
     }
 
     /// Register a match reported at 1-based `line` / `column` (in chars).
-    /// Single-line matches are left to the per-line redaction.
+    /// Single-line matches are left to the per-line redaction, unless they
+    /// are long enough to reach past the redacted prefix of a long line
+    /// (see [`context_window`]): cut off there, such a value no longer
+    /// matches its rule, so it is redacted by range instead.
     pub(crate) fn add_match(
         &mut self,
         content: &str,
@@ -166,7 +169,8 @@ impl ContextGuard {
         column: usize,
         matched_text: &str,
     ) {
-        if !matched_text.contains('\n') || line == 0 || column == 0 {
+        let outlasts_window = matched_text.len() >= CONTEXT_REDACTION_WINDOW;
+        if !(matched_text.contains('\n') || outlasts_window) || line == 0 || column == 0 {
             return;
         }
         let Some((line_start, line_text)) = self.line(content, line - 1) else {
@@ -250,7 +254,10 @@ fn context_lines<'c>(
     (before, after)
 }
 
-/// Bytes of a context line that are redacted for display.
+/// Bytes of a context line that are redacted for display. A line longer
+/// than twice this is redacted over a prefix only, so a single-line match at
+/// least this long is registered with the [`ContextGuard`]: it is the only
+/// kind that can start inside the displayed prefix and end past both windows.
 const CONTEXT_REDACTION_WINDOW: usize = 16 * 1024;
 
 /// The prefix of `line` that is redacted for display: the whole line up to
@@ -484,6 +491,47 @@ mod tests {
             .expect("email match on line 2");
         let f = Finding::from_rule_match("x.js", &m, true, &content, &cfg);
         assert_eq!(f.context_before, vec!["[REDACTED: long line]".to_string()]);
+    }
+
+    #[test]
+    fn match_reaching_past_both_windows_is_redacted_in_context() {
+        let cfg = RuleEngineConfig::default();
+        // not real credential: synthetic detector fixture values only. The
+        // URL only matches once its `@host` is seen, past both windows.
+        let password = "p4ssw0rdchunk,".repeat(3 * CONTEXT_REDACTION_WINDOW / 14);
+        let url = format!("postgres://admin:{password}@db.example.com:5432/app");
+        assert!(url.len() > 2 * CONTEXT_REDACTION_WINDOW);
+        let content = format!("{url}\nowner admin@example.com\n");
+        let matches = shk_rules::scan_content(&content, "x.js", &cfg);
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.rule_id == "secret.database_url" && m.line == 1),
+            "the long URL must be detected"
+        );
+        let mut guard = ContextGuard::for_content(&content);
+        for m in &matches {
+            guard.add_match(&content, m.line, m.column, &m.matched_text);
+        }
+        let email = matches
+            .iter()
+            .find(|m| m.rule_id == "pii.email" && m.line == 2)
+            .expect("email match on line 2");
+        let f = Finding::from_rule_match_with_custom_context(
+            "x.js",
+            email,
+            Some(&guard),
+            &content,
+            &cfg,
+            &[],
+        );
+        assert_eq!(f.context_before.len(), 1);
+        assert!(
+            !f.context_before[0].contains("p4ssw0rd"),
+            "{}",
+            f.context_before[0]
+        );
+        assert!(f.context_before[0].contains("[REDACTED]"));
     }
 
     #[test]

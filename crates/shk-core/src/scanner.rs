@@ -151,7 +151,6 @@ struct GitHistorySelection {
     candidate_paths: usize,
     unique_blobs: usize,
     filtered_blobs: Vec<git::GitHistoryBlob>,
-    flag_warnings: Vec<Finding>,
 }
 
 fn is_probably_binary(head: &[u8]) -> bool {
@@ -312,19 +311,26 @@ fn prepend_policy_warnings(head: Vec<Finding>, tail: Vec<Finding>) -> Vec<Findin
     v
 }
 
-fn apply_scan_flag_overrides(policy: &mut Policy, opts: &ScanOptions) -> Vec<Finding> {
+fn apply_scan_flag_overrides(policy: &mut Policy, opts: &ScanOptions) {
     if opts.include_binary {
         policy.scan.include_binary = true;
     }
     if opts.follow_symlinks {
         policy.scan.follow_symlinks = true;
     }
-    let mut warnings = Vec::new();
-    if opts.artifacts {
-        let (limit, warning) =
-            normalize_artifact_max_file_size(policy.scan.artifact_max_file_size_bytes);
-        policy.scan.artifact_max_file_size_bytes = limit;
-        if let Some(message) = warning {
+}
+
+/// Brings `[scan] artifact_max_file_size_bytes` into its usable range for an
+/// artifacts scan and returns the warning to report when it was not.
+/// `--artifacts` only applies to directory and file targets, so `scan_path`
+/// is the one caller: the staged, changed-since, history and string scans
+/// never read the artifact settings.
+fn normalize_artifact_limit(policy: &mut Policy) -> Vec<Finding> {
+    let (limit, warning) =
+        normalize_artifact_max_file_size(policy.scan.artifact_max_file_size_bytes);
+    policy.scan.artifact_max_file_size_bytes = limit;
+    warning
+        .map(|message| {
             let mut finding = skipped_finding(
                 "policy.artifact_max_file_size_bytes",
                 "shk.toml".into(),
@@ -333,10 +339,10 @@ fn apply_scan_flag_overrides(policy: &mut Policy, opts: &ScanOptions) -> Vec<Fin
             // Low, like other policy warnings: visible, and below the default
             // high threshold. Loading the policy still succeeds.
             finding.severity = "low".into();
-            warnings.push(finding);
-        }
-    }
-    warnings
+            finding
+        })
+        .into_iter()
+        .collect()
 }
 
 /// Why a scan target was left entirely unscanned. Several causes can
@@ -1078,14 +1084,9 @@ pub struct ScanPart<'a> {
 /// Like [`scan_strings`], with per-part control over inline `shk-ignore`
 /// comments.
 pub fn scan_parts(root: &Path, parts: &[ScanPart<'_>], opts: ScanOptions) -> Result<ScanResult> {
-    // `--artifacts` only applies to directory and file targets.
-    let opts = ScanOptions {
-        artifacts: false,
-        ..opts
-    };
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let (mut policy, policy_path) = Policy::load_from_dir(&root)?;
-    let flag_warnings = apply_scan_flag_overrides(&mut policy, &opts);
+    apply_scan_flag_overrides(&mut policy, &opts);
     let include_context = opts.include_context || opts.json;
     let exit_threshold = if opts.use_pre_commit_threshold {
         opts.fail_on_override
@@ -1095,9 +1096,8 @@ pub fn scan_parts(root: &Path, parts: &[ScanPart<'_>], opts: ScanOptions) -> Res
             .unwrap_or_else(|| policy.scan_fail_on())
     };
 
-    let mut expired = flag_warnings;
-    expired.extend(suppression::expired_allowlist_warnings(&policy.allowlist));
-    let prepared = PreparedScan::new(&policy)?.for_mode(&opts);
+    let expired = suppression::expired_allowlist_warnings(&policy.allowlist);
+    let prepared = PreparedScan::new(&policy)?;
     let mut findings = Vec::new();
     let mut suppressed = 0;
     let mut deduplicated = 0;
@@ -1128,11 +1128,6 @@ pub fn scan_parts(root: &Path, parts: &[ScanPart<'_>], opts: ScanOptions) -> Res
 }
 
 pub fn scan_staged(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
-    // `--artifacts` only applies to directory and file targets.
-    let opts = ScanOptions {
-        artifacts: false,
-        ..opts
-    };
     let repo = git::discover_repo_root(cwd).context("not a git repository")?;
     let repo = fs::canonicalize(&repo).unwrap_or(repo);
     if !git::is_inside_git_work_tree(&repo) {
@@ -1156,11 +1151,6 @@ pub fn scan_staged(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
 }
 
 pub fn scan_changed_since(cwd: &Path, base: &str, opts: ScanOptions) -> Result<ScanResult> {
-    // `--artifacts` only applies to directory and file targets.
-    let opts = ScanOptions {
-        artifacts: false,
-        ..opts
-    };
     let repo = git::discover_repo_root(cwd).context("not a git repository")?;
     let repo = fs::canonicalize(&repo).unwrap_or(repo);
     if !git::is_inside_git_work_tree(&repo) {
@@ -1201,11 +1191,11 @@ fn scan_git_rel_paths(
     scan_file: impl Fn(&Path, &Path, &PreparedScan<'_>, bool) -> Result<ScanChunk> + Sync,
 ) -> Result<ScanResult> {
     let (mut policy, policy_path) = Policy::load_from_dir(repo)?;
-    let mut findings = apply_scan_flag_overrides(&mut policy, opts);
+    apply_scan_flag_overrides(&mut policy, opts);
     let filters = PathFilters::from_policy(&policy)?;
     let include_context = opts.include_context || opts.json;
-    findings.extend(suppression::expired_allowlist_warnings(&policy.allowlist));
-    let prepared = PreparedScan::new(&policy)?.for_mode(opts);
+    let mut findings = suppression::expired_allowlist_warnings(&policy.allowlist);
+    let prepared = PreparedScan::new(&policy)?;
     let filtered_paths: Vec<PathBuf> = paths
         .into_iter()
         .filter(|p| {
@@ -1249,11 +1239,6 @@ fn scan_git_rel_paths(
 }
 
 pub fn scan_git_history(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
-    // `--artifacts` only applies to directory and file targets.
-    let opts = ScanOptions {
-        artifacts: false,
-        ..opts
-    };
     let selection = select_git_history(cwd, &opts)?;
     let include_context = opts.include_context || opts.json;
     let exit_threshold = if opts.use_pre_commit_threshold {
@@ -1264,11 +1249,8 @@ pub fn scan_git_history(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
             .unwrap_or_else(|| selection.policy.scan_fail_on())
     };
 
-    let mut findings = selection.flag_warnings;
-    findings.extend(suppression::expired_allowlist_warnings(
-        &selection.policy.allowlist,
-    ));
-    let prepared = PreparedScan::new(&selection.policy)?.for_mode(&opts);
+    let mut findings = suppression::expired_allowlist_warnings(&selection.policy.allowlist);
+    let prepared = PreparedScan::new(&selection.policy)?;
     let scanned: Vec<String> = selection
         .filtered_blobs
         .iter()
@@ -1300,11 +1282,6 @@ pub fn scan_git_history(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
 }
 
 pub fn preview_git_history(cwd: &Path, opts: ScanOptions) -> Result<GitHistoryPreview> {
-    // `--artifacts` only applies to directory and file targets.
-    let opts = ScanOptions {
-        artifacts: false,
-        ..opts
-    };
     let selection = select_git_history(cwd, &opts)?;
     let sample_paths = selection
         .filtered_blobs
@@ -1338,7 +1315,7 @@ fn select_git_history(cwd: &Path, opts: &ScanOptions) -> Result<GitHistorySelect
         bail!("shk scan --git-history requires a Git repository");
     }
     let (mut policy, policy_path) = Policy::load_from_dir(&repo)?;
-    let flag_warnings = apply_scan_flag_overrides(&mut policy, opts);
+    apply_scan_flag_overrides(&mut policy, opts);
     let filters = PathFilters::from_policy(&policy)?;
     let history_opts = git_history_options(opts);
     // Path filters run before blobs are deduplicated: a blob committed under
@@ -1361,7 +1338,6 @@ fn select_git_history(cwd: &Path, opts: &ScanOptions) -> Result<GitHistorySelect
         candidate_paths,
         unique_blobs,
         filtered_blobs,
-        flag_warnings,
     })
 }
 
@@ -1642,7 +1618,12 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         None => policy_root_for_scan(&scan_root),
     };
     let (mut policy, policy_path) = Policy::load_from_dir(&policy_root)?;
-    let flag_warnings = apply_scan_flag_overrides(&mut policy, &opts);
+    apply_scan_flag_overrides(&mut policy, &opts);
+    let flag_warnings = if opts.artifacts {
+        normalize_artifact_limit(&mut policy)
+    } else {
+        Vec::new()
+    };
     if opts.sensitive_check {
         policy.rules.secrets = true;
         policy.rules.pii = true;
@@ -1872,6 +1853,20 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             let label = if rel.is_empty() { ".".into() } else { rel };
             findings.push(target_excluded_finding(label, why));
         }
+    }
+    // A build-output audit that left linked files unread must say so: with
+    // other files scanned, the result would otherwise read as complete.
+    if opts.artifacts && !listing.files.is_empty() && listing.skipped_symlinks > 0 {
+        let rel = rel_normalized(&scan_root, &policy_root);
+        findings.push(skipped_finding(
+            "scan.symlink_skipped",
+            if rel.is_empty() { ".".into() } else { rel },
+            format!(
+                "Skipped: {} symlinked file(s) not read because follow_symlinks is false. \
+                 Use --follow-symlinks to scan them.",
+                listing.skipped_symlinks
+            ),
+        ));
     }
     // Surface walk errors (permission denied, broken links, …) as info
     // findings instead of silently skipping whole subtrees.
@@ -2761,14 +2756,14 @@ mod tests {
             artifacts: true,
             ..ScanOptions::default()
         };
-        assert!(apply_scan_flag_overrides(&mut policy, &opts).is_empty());
+        assert!(normalize_artifact_limit(&mut policy).is_empty());
         let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
         assert_eq!(prepared.file_size_limit, 64 * 1024 * 1024);
         // Document extraction keeps the regular limit.
         assert_eq!(policy.scan.max_file_size_bytes, 64 * 1024 * 1024);
 
         let mut policy = Policy::default();
-        apply_scan_flag_overrides(&mut policy, &opts);
+        normalize_artifact_limit(&mut policy);
         let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
         assert_eq!(prepared.file_size_limit, 32 * 1024 * 1024);
         assert_eq!(policy.scan.max_file_size_bytes, 1_048_576);
@@ -2776,7 +2771,7 @@ mod tests {
         // A huge regular limit cannot lift artifacts mode past the cap.
         let mut policy = Policy::default();
         policy.scan.max_file_size_bytes = 10 * 1024 * 1024 * 1024;
-        apply_scan_flag_overrides(&mut policy, &opts);
+        normalize_artifact_limit(&mut policy);
         let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
         assert_eq!(
             prepared.file_size_limit,
@@ -2792,12 +2787,12 @@ mod tests {
             artifacts: true,
             ..ScanOptions::default()
         };
-        apply_scan_flag_overrides(&mut policy, &opts);
+        normalize_artifact_limit(&mut policy);
         let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
         assert_eq!(prepared.size_limit_key, "max_file_size_bytes");
 
         let mut policy = Policy::default();
-        apply_scan_flag_overrides(&mut policy, &opts);
+        normalize_artifact_limit(&mut policy);
         let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
         assert_eq!(prepared.size_limit_key, "artifact_max_file_size_bytes");
         let plain = PreparedScan::new(&policy)
@@ -2814,7 +2809,7 @@ mod tests {
             artifacts: true,
             ..ScanOptions::default()
         };
-        apply_scan_flag_overrides(&mut policy, &opts);
+        normalize_artifact_limit(&mut policy);
         let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
         assert_eq!(prepared.size_limit_key, "the --artifacts size cap");
     }
@@ -2941,6 +2936,46 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn artifacts_directory_scan_reports_unread_symlinked_files() {
+        let (project, dist) = artifact_project();
+        let outside = project.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(
+            outside.join("secret.js"),
+            format!("const k=\"{}\";\n", synthetic_openai_key()),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.js"), dist.join("link.js")).unwrap();
+        let opts = |artifacts, follow_symlinks| ScanOptions {
+            policy_root: Some(project.path().to_path_buf()),
+            artifacts,
+            follow_symlinks,
+            ..ScanOptions::default()
+        };
+        let skipped = |res: &ScanResult| -> Vec<String> {
+            res.findings
+                .iter()
+                .filter(|f| f.rule_id == "scan.symlink_skipped")
+                .map(|f| format!("{}: {}", f.file, f.message))
+                .collect()
+        };
+
+        let res = scan_path(&dist, opts(true, false)).unwrap();
+        let notes = skipped(&res);
+        assert_eq!(notes.len(), 1, "{:?}", res.findings);
+        assert!(notes[0].starts_with("dist: Skipped: 1 symlinked file(s)"));
+        assert!(!res.scanned_paths.iter().any(|p| p.contains("link.js")));
+
+        // Followed links are read, so there is nothing to report.
+        let res = scan_path(&dist, opts(true, true)).unwrap();
+        assert!(skipped(&res).is_empty(), "{:?}", res.findings);
+        // A plain scan keeps skipping links without a finding.
+        let res = scan_path(project.path(), opts(false, false)).unwrap();
+        assert!(skipped(&res).is_empty(), "{:?}", res.findings);
+    }
+
     #[test]
     fn dangling_symlinks_are_not_reported_as_unfollowed_files() {
         let project = tempfile::tempdir().unwrap();

@@ -572,11 +572,29 @@ fn scan_target_excluded_fails_only_at_info_and_hooks_still_scan_contents() {
 
 #[test]
 fn scan_artifacts_rejects_git_modes() {
-    let out = shk_cmd()
-        .args(["scan", "--artifacts", "--staged"])
-        .output()
-        .expect("run conflicting scan");
-    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    // The history options only `require` --git-history, which clap waives
+    // for a conflicting flag, so each one is rejected by name.
+    for flags in [
+        &["--staged"][..],
+        &["--git-history"],
+        &["--changed-since", "HEAD"],
+        &["--preview"],
+        &["--ref", "HEAD"],
+        &["--since", "1.day.ago"],
+        &["--max-commits", "1"],
+    ] {
+        let out = shk_cmd()
+            .args(["scan", "--artifacts"])
+            .args(flags)
+            .output()
+            .expect("run conflicting scan");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{flags:?}: {}",
+            output_log(&out)
+        );
+    }
 }
 
 #[test]
