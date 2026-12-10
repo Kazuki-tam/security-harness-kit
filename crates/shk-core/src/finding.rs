@@ -122,8 +122,9 @@ pub(crate) struct ContextGuard {
     ranges: Vec<(usize, usize)>,
     /// Byte offset of each line of the scanned text, as
     /// [`lines_with_offsets`] yields them, so context lines are found without
-    /// re-splitting the whole text for every finding.
-    line_starts: Vec<usize>,
+    /// re-splitting the whole text for every finding. Built on first use,
+    /// so a file without findings pays nothing.
+    line_starts: std::cell::OnceCell<Vec<usize>>,
 }
 
 impl ContextGuard {
@@ -133,21 +134,24 @@ impl ContextGuard {
                 .into_iter()
                 .map(|range| (range.start, range.end))
                 .collect(),
-            line_starts: lines_with_offsets(content)
-                .map(|(start, _)| start)
-                .collect(),
+            line_starts: std::cell::OnceCell::new(),
         }
+    }
+
+    fn line_starts(&self, content: &str) -> &[usize] {
+        self.line_starts.get_or_init(|| {
+            lines_with_offsets(content)
+                .map(|(start, _)| start)
+                .collect()
+        })
     }
 
     /// The 0-based line `idx` of `content` (the text this guard was built
     /// for) with its byte offset, without its line terminator.
     fn line<'c>(&self, content: &'c str, idx: usize) -> Option<(usize, &'c str)> {
-        let start = *self.line_starts.get(idx)?;
-        let end = self
-            .line_starts
-            .get(idx + 1)
-            .copied()
-            .unwrap_or(content.len());
+        let starts = self.line_starts(content);
+        let start = *starts.get(idx)?;
+        let end = starts.get(idx + 1).copied().unwrap_or(content.len());
         let raw = &content[start..end];
         let line = raw.strip_suffix('\n').unwrap_or(raw);
         Some((start, line.strip_suffix('\r').unwrap_or(line)))
@@ -233,7 +237,7 @@ fn context_lines<'c>(
     line_1based: usize,
     n: usize,
 ) -> (ContextLines<'c>, ContextLines<'c>) {
-    let count = guard.line_starts.len();
+    let count = guard.line_starts(content).len();
     if count == 0 || line_1based == 0 {
         return (vec![], vec![]);
     }

@@ -320,8 +320,6 @@ fn apply_scan_flag_overrides(policy: &mut Policy, opts: &ScanOptions) -> Vec<Fin
         let (limit, warning) =
             normalize_artifact_max_file_size(policy.scan.artifact_max_file_size_bytes);
         policy.scan.artifact_max_file_size_bytes = limit;
-        // Artifacts mode only ever raises the limit a regular scan uses.
-        policy.scan.max_file_size_bytes = policy.scan.max_file_size_bytes.max(limit);
         if let Some(message) = warning {
             let mut finding = skipped_finding(
                 "policy.artifact_max_file_size_bytes",
@@ -435,7 +433,9 @@ struct PreparedScan<'a> {
     custom: Vec<custom_rules::CompiledCustomRule>,
     cfg: shk_rules::RuleEngineConfig,
     apply_suppressions: bool,
-    /// The `[scan]` key that set `policy.scan.max_file_size_bytes`, named in
+    /// Files larger than this are skipped as `scan.file_too_large`.
+    file_size_limit: u64,
+    /// The `[scan]` key that set `file_size_limit`, named in
     /// `scan.file_too_large` so users raise the setting that applies.
     size_limit_key: &'static str,
     /// Bounds the bytes of files being read and scanned at once.
@@ -514,24 +514,33 @@ impl<'a> PreparedScan<'a> {
             custom,
             cfg,
             apply_suppressions,
+            file_size_limit: policy.scan.max_file_size_bytes,
             size_limit_key: "max_file_size_bytes",
             read_budget: ReadBudget::new(READ_BUDGET_BYTES),
         })
     }
 
-    /// Names `artifact_max_file_size_bytes` in size skips when, in
-    /// artifacts mode, that key (not a larger `max_file_size_bytes`) set the
-    /// limit.
+    /// In artifacts mode, raises the file size limit to
+    /// `artifact_max_file_size_bytes`. Artifacts mode never lowers the limit
+    /// a regular scan uses, and never goes past the artifact cap, so a typo
+    /// in `max_file_size_bytes` cannot make it read a huge file. Document
+    /// (Office) extraction keeps the regular limit.
     fn for_mode(mut self, opts: &ScanOptions) -> Self {
         let scan = &self.policy.scan;
-        if opts.artifacts && scan.max_file_size_bytes == scan.artifact_max_file_size_bytes {
-            self.size_limit_key = "artifact_max_file_size_bytes";
+        if opts.artifacts {
+            self.file_size_limit = scan
+                .max_file_size_bytes
+                .max(scan.artifact_max_file_size_bytes)
+                .min(crate::policy::ARTIFACT_MAX_FILE_SIZE_CAP_BYTES);
+            if scan.artifact_max_file_size_bytes >= scan.max_file_size_bytes {
+                self.size_limit_key = "artifact_max_file_size_bytes";
+            }
         }
         self
     }
 
     fn exceeds_size_limit(&self, size: u64) -> bool {
-        size > self.policy.scan.max_file_size_bytes
+        size > self.file_size_limit
     }
 
     fn file_too_large(&self, label: String) -> Finding {
@@ -540,7 +549,7 @@ impl<'a> PreparedScan<'a> {
             label,
             format!(
                 "Skipped: file exceeds {} ({})",
-                self.size_limit_key, self.policy.scan.max_file_size_bytes
+                self.size_limit_key, self.file_size_limit
             ),
         )
     }
@@ -1605,7 +1614,10 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             // do not list it as scanned.
             findings.push(skipped_finding(
                 "scan.symlink_skipped",
-                target.to_string_lossy().replace('\\', "/"),
+                target
+                    .file_name()
+                    .map(|name| rel_normalized(&scan_root.join(name), &policy_root))
+                    .unwrap_or_else(|| rel_s.clone()),
                 "Skipped: symlink target is outside the scan directory and follow_symlinks is false"
                     .into(),
             ));
@@ -1620,15 +1632,10 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             });
         }
         // Artifact patterns are relative to the scanned directory, which for
-        // a file target is its parent: the file is matched by its name. A
-        // directory a directory scan would prune (`**/node_modules/**`)
-        // excludes the file too when it appears in its project path.
+        // a file target is its parent: the file is matched by its name, just
+        // as a scan of that directory would match it.
         let allowed = if opts.artifacts {
-            let prune_dirs = prunable_dir_names(policy.scan.effective_artifact_exclude());
             filters.allows(&rel_normalized(&abs_target, &filter_root))
-                && !rel_s.rsplit_once('/').is_some_and(|(dirs, _)| {
-                    dirs.split('/').any(|d| prune_dirs.iter().any(|p| p == d))
-                })
         } else {
             filters.allows(&rel_s)
         };
@@ -2564,22 +2571,31 @@ mod tests {
     }
 
     #[test]
-    fn artifacts_file_target_is_matched_by_name_and_project_path() {
+    fn artifacts_file_target_is_matched_by_name_like_its_directory_scan() {
         let (project, dist) = artifact_project();
-        let dep = dist.join("node_modules/pkg/index.js");
-        fs::create_dir_all(dep.parent().unwrap()).unwrap();
+        let pkg_dist = dist.join("node_modules/pkg/dist");
+        fs::create_dir_all(&pkg_dist).unwrap();
+        let dep = pkg_dist.join("index.js");
         fs::write(&dep, format!("const k=\"{}\";\n", synthetic_openai_key())).unwrap();
+        fs::write(pkg_dist.join("logo.png"), "x").unwrap();
         let opts = || ScanOptions {
             policy_root: Some(project.path().to_path_buf()),
             artifacts: true,
             ..ScanOptions::default()
         };
-        let res = scan_path(&dep, opts()).unwrap();
-        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
-        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
-
-        let res = scan_path(&dist.join("assets/app.js"), opts()).unwrap();
-        assert_eq!(secret_files(&res), ["dist/assets/app.js"]);
+        // Named directly or through its own directory, the file is scanned;
+        // `**/node_modules/**` only prunes below the scanned directory.
+        let direct = scan_path(&dep, opts()).unwrap();
+        let via_dir = scan_path(&pkg_dist, opts()).unwrap();
+        assert_eq!(secret_files(&direct), secret_files(&via_dir));
+        assert_eq!(
+            secret_files(&direct),
+            ["dist/node_modules/pkg/dist/index.js"]
+        );
+        // The file name is matched against artifact_exclude.
+        let logo = scan_path(&pkg_dist.join("logo.png"), opts()).unwrap();
+        assert_eq!(logo.findings.len(), 1, "{:?}", logo.findings);
+        assert_eq!(logo.findings[0].rule_id, "scan.target_excluded");
     }
 
     #[test]
@@ -2603,11 +2619,26 @@ mod tests {
             ..ScanOptions::default()
         };
         assert!(apply_scan_flag_overrides(&mut policy, &opts).is_empty());
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(prepared.file_size_limit, 64 * 1024 * 1024);
+        // Document extraction keeps the regular limit.
         assert_eq!(policy.scan.max_file_size_bytes, 64 * 1024 * 1024);
 
         let mut policy = Policy::default();
         apply_scan_flag_overrides(&mut policy, &opts);
-        assert_eq!(policy.scan.max_file_size_bytes, 32 * 1024 * 1024);
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(prepared.file_size_limit, 32 * 1024 * 1024);
+        assert_eq!(policy.scan.max_file_size_bytes, 1_048_576);
+
+        // A huge regular limit cannot lift artifacts mode past the cap.
+        let mut policy = Policy::default();
+        policy.scan.max_file_size_bytes = 10 * 1024 * 1024 * 1024;
+        apply_scan_flag_overrides(&mut policy, &opts);
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(
+            prepared.file_size_limit,
+            crate::policy::ARTIFACT_MAX_FILE_SIZE_CAP_BYTES
+        );
     }
 
     #[test]
