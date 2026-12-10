@@ -135,7 +135,7 @@ confirm = true
 | `exclude` | Built-in generated file and media exclusions | Glob patterns excluded from scans. |
 | `max_file_size_bytes` | `1048576` | Files larger than this limit are skipped. |
 | `binary_detection_bytes` | `8192` | Number of leading bytes inspected for binary detection. |
-| `follow_symlinks` | `false` | Whether scanner traversal follows symlinks. |
+| `follow_symlinks` | `false` | Whether scanner traversal follows symlinks. A symlink to a directory above the scan root is reported as a walk error and is not descended into. |
 | `include_binary` | `false` | Whether binary-looking files are scanned instead of skipped. |
 
 Only an absent key falls back to the default. `include = []` scans nothing and `exclude = []` disables the built-in exclusions.
