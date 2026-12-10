@@ -575,7 +575,9 @@ the recommended install.
 
 ## Build From Source
 
-Building from source requires Rust 1.94 or newer.
+Building from source requires Rust 1.94 or newer. That minimum is the workspace
+MSRV (`rust-version` in the root `Cargo.toml`); Cargo rejects older toolchains.
+CI and the release workflows use the same 1.94 pin.
 
 ```bash
 git clone https://github.com/Kazuki-tam/security-harness-kit.git

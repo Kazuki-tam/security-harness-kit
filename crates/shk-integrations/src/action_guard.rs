@@ -7785,7 +7785,7 @@ mod tests {
             "git stash list; git branch --show-current",
             "cargo build --release",
             "cargo test -p shk-cli -- --nocapture",
-            "cargo +1.90 clippy --all-targets --all-features -- -D warnings",
+            "cargo +1.94 clippy --all-targets --all-features -- -D warnings",
             "cargo fmt --all -- --check",
             "npm install",
             "npm run build -- --watch",
