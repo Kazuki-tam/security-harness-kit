@@ -14,10 +14,15 @@ fail() {
   exit 1
 }
 
+# Follow the release pinned in install-shk.sh so bumping the pin does not
+# break this test.
+pinned="$(sed -n 's/^SHK_VERSION="\${SHK_VERSION:-v\([^}]*\)}"$/\1/p' "$install_shk")"
+[ -n "$pinned" ] || fail "could not read the pinned SHK_VERSION from $install_shk"
+
 mkdir -p "$tmp/bin"
-cat >"$tmp/bin/shk" <<'EOF'
+cat >"$tmp/bin/shk" <<EOF
 #!/bin/sh
-printf '%s\n' "shk 0.8.1"
+printf '%s\n' "shk ${pinned}"
 EOF
 chmod +x "$tmp/bin/shk"
 
@@ -45,7 +50,7 @@ stdout="$(
 status=$?
 set -e
 [ "$status" -eq 0 ] || fail "desktop package failure must not fail shk install (exit $status)"
-printf '%s\n' "$stdout" | grep -q 'shk already present: shk 0.8.1' || fail "shk was not reported present first: $stdout"
+printf '%s\n' "$stdout" | grep -qF "shk already present: shk ${pinned}" || fail "shk was not reported present first: $stdout"
 grep -q 'shk stays on PATH' "$tmp/stderr" || fail "missing warning on stderr: $(cat "$tmp/stderr")"
 grep -q '^deps desktop$' "$ORDER" || fail "deps script was not run with desktop: $(cat "$ORDER" 2>/dev/null || true)"
 if [ -d /usr/local/rustup ]; then
