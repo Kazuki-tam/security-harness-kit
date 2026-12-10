@@ -34,7 +34,7 @@ inputs:
   shk-version:
     description: shk release tag to install, or `latest`.
     required: false
-    default: v0.8.1
+    default: v0.8.2
 
 outputs:
   sarif-file:
