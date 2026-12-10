@@ -229,6 +229,20 @@ fn context_lines(
     (before, after)
 }
 
+/// Bytes of a context line that are redacted for display.
+const CONTEXT_REDACTION_WINDOW: usize = 16 * 1024;
+
+fn context_window(line: &str) -> &str {
+    if line.len() <= CONTEXT_REDACTION_WINDOW {
+        return line;
+    }
+    let mut end = CONTEXT_REDACTION_WINDOW;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
+}
+
 fn sanitized_context(
     content: &str,
     line_1based: usize,
@@ -244,6 +258,12 @@ fn sanitized_context(
         lines
             .into_iter()
             .map(|(line_start, line)| {
+                // Display keeps only the first 200 characters, so a minified
+                // multi-megabyte line is redacted over a bounded prefix. The
+                // window is far longer than any single credential, so a value
+                // that starts inside the displayed part is still matched in
+                // full and redacted.
+                let line = context_window(line);
                 let guarded = guard.redact_line(line_start, line);
                 let redacted = redact_line_for_display(&guarded, cfg);
                 crate::custom_rules::redact_line_for_display(&redacted, custom_rules)
@@ -358,6 +378,38 @@ pub struct ScanSummary {
 mod tests {
     use super::*;
     use shk_rules::RuleEngineConfig;
+
+    #[test]
+    fn context_of_a_huge_line_is_redacted_and_truncated() {
+        let cfg = RuleEngineConfig::default();
+        // not real credential or personal data: synthetic detector fixture value only
+        let neighbour = format!(
+            "{} user@secret.com {}",
+            "a;".repeat(50),
+            "b;".repeat(500_000)
+        );
+        let content = format!("{neighbour}\nowner admin@example.com\n{neighbour}\n");
+        let m = shk_rules::scan_content(&content, "x.js", &cfg)
+            .into_iter()
+            .find(|x| x.rule_id == "pii.email" && x.line == 2)
+            .expect("email match on line 2");
+        let f = Finding::from_rule_match("x.js", &m, true, &content, &cfg);
+        for line in f.context_before.iter().chain(&f.context_after) {
+            assert!(!line.contains("secret.com"), "{line}");
+            assert!(line.contains("[REDACTED]"), "{line}");
+            assert!(line.ends_with('…'), "{line}");
+            assert!(line.chars().count() <= 201, "{}", line.len());
+        }
+    }
+
+    #[test]
+    fn context_window_stops_on_a_char_boundary() {
+        let line = "é".repeat(CONTEXT_REDACTION_WINDOW);
+        let window = context_window(&line);
+        assert!(window.len() <= CONTEXT_REDACTION_WINDOW);
+        assert!(window.len() >= CONTEXT_REDACTION_WINDOW - 1);
+        assert_eq!(context_window("short"), "short");
+    }
 
     #[test]
     fn context_never_leaks_raw_email() {

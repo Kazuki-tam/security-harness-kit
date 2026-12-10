@@ -115,7 +115,7 @@ Document notes:
 
 Traversal and env-rule notes:
 - Hidden files (`.env`, `.envrc`, `.npmrc`, …) are scanned; the `.git` directory is always skipped, and `.gitignore` rules are honored inside Git repositories. Pass a gitignored file explicitly (`shk scan .env`) to scan it anyway.
-- Build output (`dist/`, `build/`) is excluded by default. Run `shk scan --artifacts dist` after a build to check bundles and source maps for embedded secrets: it ignores `.gitignore`, uses `[scan] artifact_exclude` instead of `include`/`exclude`, and raises the file size limit to 32 MiB. A plain `shk scan dist` reports `scan.target_excluded` instead of scanning.
+- Build output at the project root (`dist/`, `build/`) is excluded by default. Run `shk scan --artifacts dist` after a build to check bundles and source maps for embedded secrets: it ignores `.gitignore`, uses `[scan] artifact_exclude` instead of `include`/`exclude`, and raises the file size limit to 32 MiB. A plain `shk scan dist` reports `scan.target_excluded` instead of scanning; so does a directory whose files are all gitignored.
 - `env.sensitive_assignment` flags dotenv-style assignments of sensitive variable names (`*PASSWORD*`, `*SECRET*`, `*TOKEN*`, …) with non-placeholder values. It only applies to dotenv-style files (`.env`, `.env.local`, `dev.env`, …); `.env.example` and `.env.sample` templates and `encrypted:` (dotenvx) values are skipped. Disable with `[rules] env = false`.
 
 ## Masking
