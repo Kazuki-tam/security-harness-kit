@@ -252,7 +252,7 @@ In human-readable output, informational skip findings are hidden unless `--verbo
 
 Use `--include-binary` or `scan.include_binary = true` to opt into scanning binary-looking files.
 
-`shk scan --artifacts` uses `scan.artifact_max_file_size_bytes` (32 MiB by default) instead, so JavaScript bundles and source maps in build output are scanned rather than skipped.
+`shk scan --artifacts` uses `scan.artifact_max_file_size_bytes` (32 MiB by default, 128 MiB cap) instead, so JavaScript bundles and source maps in build output are scanned rather than skipped. A file is read only after its size is within that limit. There is no separate per-line cutoff. Context redaction looks at a bounded prefix of a long line, and displayed context is cut to 200 characters, so a minified line is not copied into the report.
 
 ## Document Text Extraction
 

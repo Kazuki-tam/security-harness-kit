@@ -113,7 +113,7 @@ pub enum Commands {
         ///
         /// Ignores .gitignore, matches [scan] artifact_exclude relative to PATH
         /// instead of include/exclude, and raises the per-file size limit to
-        /// [scan] artifact_max_file_size_bytes (32 MiB by default).
+        /// [scan] artifact_max_file_size_bytes (32 MiB by default, 128 MiB cap).
         #[arg(long, conflicts_with_all = ["staged", "changed_since", "git_history", "hook_mode"])]
         artifacts: bool,
         /// Interpret stdin as AI tool hook JSON and emit tool-specific hook output.

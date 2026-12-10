@@ -284,8 +284,9 @@ If you prefer to inline `shk` into an existing job, copy the **Install shk** and
 ## Scan Build Output
 
 The scan above checks source files. Build output (`dist/`, `build/`) is excluded by default, so a
-secret that the bundler inlined into shipped JavaScript or a source map is not caught there. To
-check it, run [`shk scan --artifacts`](commands.md#scanning-build-output) after the build step in
+secret that the bundler inlined into shipped JavaScript or a source map is not caught there.
+`shk scan dist` reports info `scan.target_excluded`, which does not fail `--fail-on high`. To
+check the build output, run [`shk scan --artifacts`](commands.md#scanning-build-output) after the build step in
 the job that already has `shk` on `PATH`:
 
 ```yaml
