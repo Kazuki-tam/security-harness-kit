@@ -20,7 +20,7 @@ This repository is a **local-first security harness CLI for AI coding agents** (
 
 ## Setup
 
-This repository commits `.cursor/environment.json` and `.cursor/install-shk.sh` so Cursor Cloud Agent Builds install a SHA-256-verified `shk` binary onto `PATH` before hooks run (see [Cursor Cloud Agents](docs/installation.md#cursor-cloud-agents)). Without `shk` on `PATH`, fail-closed `.cursor/hooks.json` blocks Shell/Read with exit `127`.
+This repository commits `.cursor/environment.json` and `.cursor/install-shk.sh` so Cursor Cloud Agent Builds install a SHA-256-verified `shk` binary onto `PATH` before hooks run (see [Cursor Cloud Agents](docs/installation.md#cursor-cloud-agents)). After `shk` is on `PATH`, the same script tries `.github/scripts/ci/install-linux-deps.sh desktop` on Linux (GTK/WebKit and the other Tauri packages) and, on the image rustup, pins Rust and pnpm to the versions CI uses. Those follow-ups warn and continue on failure so a package-install error does not leave hooks without `shk`. Without `shk` on `PATH`, fail-closed `.cursor/hooks.json` blocks Shell/Read with exit `127`.
 
 ```bash
 # From repository root
