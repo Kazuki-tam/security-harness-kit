@@ -2,7 +2,7 @@ use crate::custom_rules::{CompiledCustomRule, CustomMatch};
 use crate::policy::Severity;
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
-use shk_rules::{Kind, RuleEngineConfig, redact_line_for_display};
+use shk_rules::{Kind, RuleEngineConfig, redact_line_untruncated, truncate_for_display};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
@@ -120,6 +120,11 @@ fn kind_str(k: Kind) -> &'static str {
 pub(crate) struct ContextGuard {
     /// Byte ranges of the scanned text; unsorted and possibly overlapping.
     ranges: Vec<(usize, usize)>,
+    /// Byte offset of each line of the scanned text, as
+    /// [`lines_with_offsets`] yields them, so context lines are found without
+    /// re-splitting the whole text for every finding. Built on first use,
+    /// so a file without findings pays nothing.
+    line_starts: std::cell::OnceCell<Vec<usize>>,
 }
 
 impl ContextGuard {
@@ -129,11 +134,34 @@ impl ContextGuard {
                 .into_iter()
                 .map(|range| (range.start, range.end))
                 .collect(),
+            line_starts: std::cell::OnceCell::new(),
         }
     }
 
+    fn line_starts(&self, content: &str) -> &[usize] {
+        self.line_starts.get_or_init(|| {
+            lines_with_offsets(content)
+                .map(|(start, _)| start)
+                .collect()
+        })
+    }
+
+    /// The 0-based line `idx` of `content` (the text this guard was built
+    /// for) with its byte offset, without its line terminator.
+    fn line<'c>(&self, content: &'c str, idx: usize) -> Option<(usize, &'c str)> {
+        let starts = self.line_starts(content);
+        let start = *starts.get(idx)?;
+        let end = starts.get(idx + 1).copied().unwrap_or(content.len());
+        let raw = &content[start..end];
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        Some((start, line.strip_suffix('\r').unwrap_or(line)))
+    }
+
     /// Register a match reported at 1-based `line` / `column` (in chars).
-    /// Single-line matches are left to the per-line redaction.
+    /// Single-line matches are left to the per-line redaction, unless they
+    /// are long enough to reach past the redacted prefix of a long line
+    /// (see [`context_window`]): cut off there, such a value no longer
+    /// matches its rule, so it is redacted by range instead.
     pub(crate) fn add_match(
         &mut self,
         content: &str,
@@ -141,10 +169,11 @@ impl ContextGuard {
         column: usize,
         matched_text: &str,
     ) {
-        if !matched_text.contains('\n') || line == 0 || column == 0 {
+        let outlasts_window = matched_text.len() >= CONTEXT_REDACTION_WINDOW;
+        if !(matched_text.contains('\n') || outlasts_window) || line == 0 || column == 0 {
             return;
         }
-        let Some((line_start, line_text)) = lines_with_offsets(content).nth(line - 1) else {
+        let Some((line_start, line_text)) = self.line(content, line - 1) else {
             return;
         };
         let column_offset = line_text
@@ -206,28 +235,65 @@ fn lines_with_offsets(content: &str) -> impl Iterator<Item = (usize, &str)> {
 
 type ContextLines<'a> = Vec<(usize, &'a str)>;
 
-fn context_lines(
-    content: &str,
+fn context_lines<'c>(
+    content: &'c str,
+    guard: &ContextGuard,
     line_1based: usize,
     n: usize,
-) -> (ContextLines<'_>, ContextLines<'_>) {
-    let lines: ContextLines<'_> = lines_with_offsets(content).collect();
-    if lines.is_empty() || line_1based == 0 {
+) -> (ContextLines<'c>, ContextLines<'c>) {
+    let count = guard.line_starts(content).len();
+    if count == 0 || line_1based == 0 {
         return (vec![], vec![]);
     }
-    let idx = line_1based
-        .saturating_sub(1)
-        .min(lines.len().saturating_sub(1));
-    let start = idx.saturating_sub(n);
-    let before = lines[start..idx].to_vec();
-    let end = (idx + 1 + n).min(lines.len());
-    let after = if idx + 1 < lines.len() {
-        lines[idx + 1..end].to_vec()
-    } else {
-        vec![]
+    let idx = line_1based.saturating_sub(1).min(count - 1);
+    let lines = |range: std::ops::Range<usize>| -> ContextLines<'c> {
+        range.filter_map(|i| guard.line(content, i)).collect()
     };
+    let before = lines(idx.saturating_sub(n)..idx);
+    let after = lines(idx + 1..(idx + 1 + n).min(count));
     (before, after)
 }
+
+/// Bytes of a context line that are redacted for display. A line longer
+/// than twice this is redacted over a prefix only, so a single-line match at
+/// least this long is registered with the [`ContextGuard`]: it is the only
+/// kind that can start inside the displayed prefix and end past both windows.
+const CONTEXT_REDACTION_WINDOW: usize = 16 * 1024;
+
+/// The prefix of `line` that is redacted for display: the whole line up to
+/// `limit` bytes, otherwise cut just after the last separator (whitespace,
+/// quote, or JSON/JS punctuation) inside the first `limit` bytes, so the cut
+/// does not split a token such as a key, JWT, or email address. `None` when
+/// the second half of that span holds no separator.
+fn context_window(line: &str, limit: usize) -> Option<&str> {
+    if line.len() <= limit {
+        return Some(line);
+    }
+    let window = &line.as_bytes()[..limit];
+    let cut = window.iter().rposition(|b| {
+        b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'"' | b'\''
+                    | b'`'
+                    | b','
+                    | b';'
+                    | b'('
+                    | b')'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'<'
+                    | b'>'
+            )
+    })?;
+    // Separators are ASCII, so `cut + 1` is a char boundary.
+    (cut >= limit / 2).then(|| &line[..=cut])
+}
+
+/// Shown in place of a context line too long to redact for display.
+const LONG_LINE_PLACEHOLDER: &str = "[REDACTED: long line]";
 
 fn sanitized_context(
     content: &str,
@@ -239,14 +305,35 @@ fn sanitized_context(
     let Some(guard) = guard else {
         return (vec![], vec![]);
     };
-    let (before, after) = context_lines(content, line_1based, 1);
+    let (before, after) = context_lines(content, guard, line_1based, 1);
     let sanitize = |lines: ContextLines<'_>| -> Vec<String> {
         lines
             .into_iter()
             .map(|(line_start, line)| {
-                let guarded = guard.redact_line(line_start, line);
-                let redacted = redact_line_for_display(&guarded, cfg);
-                crate::custom_rules::redact_line_for_display(&redacted, custom_rules)
+                // Display keeps only the first DISPLAY_LINE_CHARS characters,
+                // so a minified multi-megabyte line is redacted over a
+                // bounded prefix instead of in full for every finding.
+                let render = |limit: usize| -> Option<String> {
+                    let window = context_window(line, limit)?;
+                    let guarded = guard.redact_line(line_start, window);
+                    let redacted = redact_line_untruncated(&guarded, cfg);
+                    Some(truncate_for_display(
+                        crate::custom_rules::redact_line_for_display(&redacted, custom_rules),
+                    ))
+                };
+                let wide = 2 * CONTEXT_REDACTION_WINDOW;
+                if line.len() <= wide {
+                    // Short enough to redact in full.
+                    return render(wide).unwrap_or_else(|| LONG_LINE_PLACEHOLDER.into());
+                }
+                // A value cut in two at a window's end no longer matches its
+                // rule. If the display reached it, doubling the window would
+                // redact it and change the display; only a display that both
+                // windows agree on is shown.
+                match (render(CONTEXT_REDACTION_WINDOW), render(wide)) {
+                    (Some(narrow), Some(wider)) if narrow == wider => narrow,
+                    _ => LONG_LINE_PLACEHOLDER.to_string(),
+                }
             })
             .collect()
     };
@@ -358,6 +445,108 @@ pub struct ScanSummary {
 mod tests {
     use super::*;
     use shk_rules::RuleEngineConfig;
+
+    #[test]
+    fn context_of_a_huge_line_is_redacted_and_truncated() {
+        let cfg = RuleEngineConfig::default();
+        // not real credential or personal data: synthetic detector fixture value only
+        let neighbour = format!(
+            "{} user@secret.com {}",
+            "a;".repeat(50),
+            "b;".repeat(500_000)
+        );
+        let content = format!("{neighbour}\nowner admin@example.com\n{neighbour}\n");
+        let m = shk_rules::scan_content(&content, "x.js", &cfg)
+            .into_iter()
+            .find(|x| x.rule_id == "pii.email" && x.line == 2)
+            .expect("email match on line 2");
+        let f = Finding::from_rule_match("x.js", &m, true, &content, &cfg);
+        for line in f.context_before.iter().chain(&f.context_after) {
+            assert!(!line.contains("secret.com"), "{line}");
+            assert!(line.contains("[REDACTED]"), "{line}");
+            assert!(line.ends_with('…'), "{line}");
+            assert!(line.chars().count() <= 201, "{}", line.len());
+        }
+    }
+
+    #[test]
+    fn cut_context_line_never_shows_a_value_split_by_the_window() {
+        let cfg = RuleEngineConfig::default();
+        // not real credential: synthetic detector fixture values only. A long
+        // JWT collapses to [REDACTED], which would pull an OpenAI-style key
+        // cut in two by the window into the displayed prefix.
+        let jwt_head = format!("eyJ{}.{}.", "a".repeat(30), "b".repeat(30));
+        let key = format!("sk-proj-{}", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let tail_len = CONTEXT_REDACTION_WINDOW - jwt_head.len() - 1 - 10;
+        let neighbour = format!(
+            "{jwt_head}{} {key} {}",
+            "c".repeat(tail_len),
+            "d;".repeat(20_000)
+        );
+        assert!(neighbour.find("sk-proj-").unwrap() + key.len() > CONTEXT_REDACTION_WINDOW);
+        let content = format!("{neighbour}\nowner admin@example.com\n");
+        let m = shk_rules::scan_content(&content, "x.js", &cfg)
+            .into_iter()
+            .find(|x| x.rule_id == "pii.email" && x.line == 2)
+            .expect("email match on line 2");
+        let f = Finding::from_rule_match("x.js", &m, true, &content, &cfg);
+        assert_eq!(f.context_before, vec!["[REDACTED: long line]".to_string()]);
+    }
+
+    #[test]
+    fn match_reaching_past_both_windows_is_redacted_in_context() {
+        let cfg = RuleEngineConfig::default();
+        // not real credential: synthetic detector fixture values only. The
+        // URL only matches once its `@host` is seen, past both windows.
+        let password = "p4ssw0rdchunk,".repeat(3 * CONTEXT_REDACTION_WINDOW / 14);
+        // The scheme is passed in so this source line is not itself a match.
+        let url = format!("{}://admin:{password}@db.example.com:5432/app", "postgres");
+        assert!(url.len() > 2 * CONTEXT_REDACTION_WINDOW);
+        let content = format!("{url}\nowner admin@example.com\n");
+        let matches = shk_rules::scan_content(&content, "x.js", &cfg);
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.rule_id == "secret.database_url" && m.line == 1),
+            "the long URL must be detected"
+        );
+        let mut guard = ContextGuard::for_content(&content);
+        for m in &matches {
+            guard.add_match(&content, m.line, m.column, &m.matched_text);
+        }
+        let email = matches
+            .iter()
+            .find(|m| m.rule_id == "pii.email" && m.line == 2)
+            .expect("email match on line 2");
+        let f = Finding::from_rule_match_with_custom_context(
+            "x.js",
+            email,
+            Some(&guard),
+            &content,
+            &cfg,
+            &[],
+        );
+        assert_eq!(f.context_before.len(), 1);
+        assert!(
+            !f.context_before[0].contains("p4ssw0rd"),
+            "{}",
+            f.context_before[0]
+        );
+        assert!(f.context_before[0].contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn context_window_cuts_after_a_separator_or_gives_up() {
+        let w = CONTEXT_REDACTION_WINDOW;
+        assert_eq!(context_window("short", w), Some("short"));
+        // No separator at all: the line is not shown.
+        assert_eq!(context_window(&"é".repeat(w), w), None);
+        let line = format!("{}, {}", "a".repeat(10_000), "b".repeat(20_000));
+        assert_eq!(context_window(&line, w), Some(&line[..=10_001]));
+        // A separator only in the first half of the window is too early.
+        let line = format!("{}, {}", "a".repeat(100), "b".repeat(20_000));
+        assert_eq!(context_window(&line, w), None);
+    }
 
     #[test]
     fn context_never_leaks_raw_email() {

@@ -65,6 +65,10 @@ max_file_size_bytes = 1048576
 binary_detection_bytes = 8192
 follow_symlinks = false
 include_binary = false
+# artifact_exclude applies only to `shk scan --artifacts`, matched relative to
+# the scanned directory. Omit it for the built-in defaults (.git/, node_modules/, media, fonts).
+# artifact_exclude = ["**/*.map"]
+artifact_max_file_size_bytes = 33554432
 
 [rules]
 secrets = true
@@ -137,8 +141,10 @@ confirm = true
 | `binary_detection_bytes` | `8192` | Number of leading bytes inspected for binary detection. |
 | `follow_symlinks` | `false` | Whether scanner traversal follows symlinks. A symlink to a directory above the scan root is reported as a walk error and is not descended into. |
 | `include_binary` | `false` | Whether binary-looking files are scanned instead of skipped. |
+| `artifact_exclude` | `.git/`, `node_modules/`, media, and font exclusions | Glob patterns excluded from `shk scan --artifacts`, matched relative to the scanned directory. `include` and `exclude` do not apply in that mode. Directories named by a `**/<name>/**` pattern are not descended into. |
+| `artifact_max_file_size_bytes` | `33554432` | Per-file size limit for `shk scan --artifacts` (the larger of this and `max_file_size_bytes` applies). `0` is replaced with 33554432. Values above 134217728 (128 MiB) are clamped to that cap. Both cases add a low `policy.artifact_max_file_size_bytes` finding and do not fail policy load. |
 
-Only an absent key falls back to the default. `include = []` scans nothing and `exclude = []` disables the built-in exclusions.
+Only an absent key falls back to the default. `include = []` scans nothing and `exclude = []` disables the built-in exclusions. There is no JSON schema for `shk.toml`. Unknown keys under `[scan]` are ignored, so `artifact_exclude` and `artifact_max_file_size_bytes` have to be spelled exactly. `shk policy init` writes `artifact_max_file_size_bytes` and leaves `artifact_exclude` commented. `shk doctor ignore` checks gitignore patterns, not these keys.
 
 Supported document formats (`.docx`, `.xlsx`, `.pptx`, and text-layer `.pdf`) are text-extracted before binary skipping. Office findings are labelled with internal entry paths such as `report.docx:word/document.xml`; PDF findings use the PDF path itself. Image-only PDFs are not OCRed and produce `scan.document_text_empty` when no text can be extracted.
 

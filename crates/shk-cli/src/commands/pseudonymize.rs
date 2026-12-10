@@ -1371,6 +1371,7 @@ fn check_remaining(project_root: &Path, policy: &Policy, output: &Path) -> Resul
         "scan.file_read_error",
         "scan.binary_skipped",
         "scan.walk_error",
+        "scan.target_excluded",
     ];
     let skipped: Vec<&str> = result
         .findings

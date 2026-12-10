@@ -81,6 +81,17 @@ pub struct ScanSection {
     pub follow_symlinks: bool,
     #[serde(default)]
     pub include_binary: bool,
+    /// Exclude patterns for `shk scan --artifacts`, matched against paths
+    /// relative to the scanned build-output directory. `None` = absent from
+    /// shk.toml → `effective_artifact_exclude()` returns built-in defaults
+    /// (dependencies, `.git`, media, fonts). `include` / `exclude` do not
+    /// apply in artifacts mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_exclude: Option<Vec<String>>,
+    /// Per-file size limit for `shk scan --artifacts`: JavaScript bundles and
+    /// source maps routinely exceed `max_file_size_bytes`.
+    #[serde(default = "default_artifact_max_file")]
+    pub artifact_max_file_size_bytes: u64,
 }
 
 impl ScanSection {
@@ -97,6 +108,13 @@ impl ScanSection {
             None => static_default_excludes(),
         }
     }
+
+    pub fn effective_artifact_exclude(&self) -> &[String] {
+        match &self.artifact_exclude {
+            Some(v) => v,
+            None => static_default_artifact_excludes(),
+        }
+    }
 }
 
 fn static_default_include() -> &'static [String] {
@@ -109,6 +127,25 @@ fn static_default_excludes() -> &'static [String] {
     use std::sync::OnceLock;
     static CELL: OnceLock<Vec<String>> = OnceLock::new();
     CELL.get_or_init(default_excludes)
+}
+
+fn static_default_artifact_excludes() -> &'static [String] {
+    use std::sync::OnceLock;
+    static CELL: OnceLock<Vec<String>> = OnceLock::new();
+    CELL.get_or_init(default_artifact_excludes)
+}
+
+/// Build output is exactly what the regular defaults leave out (`dist/`,
+/// `build/`), so artifacts mode keeps only the patterns for content that is
+/// never a bundle: Git metadata, installed dependencies, media and fonts.
+fn default_artifact_excludes() -> Vec<String> {
+    let mut patterns = vec!["**/.git/**".to_string(), "**/node_modules/**".to_string()];
+    patterns.extend(
+        default_excludes()
+            .into_iter()
+            .filter(|p| p.starts_with("**/*.")),
+    );
+    patterns
 }
 
 fn default_include() -> Vec<String> {
@@ -160,6 +197,40 @@ fn default_max_file() -> u64 {
     1_048_576
 }
 
+fn default_artifact_max_file() -> u64 {
+    33_554_432
+}
+
+/// Largest `[scan].artifact_max_file_size_bytes` `shk scan --artifacts` will
+/// honor. A larger value is clamped so a typo cannot make the scan read an
+/// unbounded file into memory. `0` would skip every file and falls back to
+/// the default. Policy load still succeeds: a `shk.toml` that fails to load
+/// makes blocking AI hooks deny every call.
+pub const ARTIFACT_MAX_FILE_SIZE_CAP_BYTES: u64 = 128 * 1024 * 1024;
+
+/// `(limit, warning)`. `warning` is `None` when `value` is already usable.
+pub fn normalize_artifact_max_file_size(value: u64) -> (u64, Option<String>) {
+    if value == 0 {
+        (
+            default_artifact_max_file(),
+            Some(
+                "[scan] artifact_max_file_size_bytes is 0, which would skip every file; using the default 33554432"
+                    .into(),
+            ),
+        )
+    } else if value > ARTIFACT_MAX_FILE_SIZE_CAP_BYTES {
+        (
+            ARTIFACT_MAX_FILE_SIZE_CAP_BYTES,
+            Some(format!(
+                "[scan] artifact_max_file_size_bytes ({value}) exceeds the {} byte cap; using {}",
+                ARTIFACT_MAX_FILE_SIZE_CAP_BYTES, ARTIFACT_MAX_FILE_SIZE_CAP_BYTES
+            )),
+        )
+    } else {
+        (value, None)
+    }
+}
+
 fn default_binary_detection() -> usize {
     8192
 }
@@ -173,6 +244,8 @@ impl Default for ScanSection {
             binary_detection_bytes: default_binary_detection(),
             follow_symlinks: false,
             include_binary: false,
+            artifact_exclude: None,
+            artifact_max_file_size_bytes: default_artifact_max_file(),
         }
     }
 }
@@ -913,6 +986,10 @@ max_file_size_bytes = 1048576
 binary_detection_bytes = 8192
 follow_symlinks = false
 include_binary = false
+# artifact_exclude applies only to `shk scan --artifacts`, matched relative to
+# the scanned directory. Omit it for the built-in defaults (.git/, node_modules/, media, fonts).
+# artifact_exclude = ["**/*.map"]
+artifact_max_file_size_bytes = 33554432
 
 [rules]
 secrets = true
@@ -1025,6 +1102,10 @@ max_file_size_bytes = 1048576
 binary_detection_bytes = 8192
 follow_symlinks = false
 include_binary = false
+# artifact_exclude applies only to `shk scan --artifacts`, matched relative to
+# the scanned directory. Omit it for the built-in defaults (.git/, node_modules/, media, fonts).
+# artifact_exclude = ["**/*.map"]
+artifact_max_file_size_bytes = 33554432
 
 [rules]
 secrets = true
@@ -1097,6 +1178,29 @@ required_patterns = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_excludes_keep_build_output_but_drop_dependencies_and_media() {
+        let scan = ScanSection::default();
+        let patterns = scan.effective_artifact_exclude();
+        for build_dir in ["dist/**", "build/**", "coverage/**"] {
+            assert!(!patterns.iter().any(|p| p == build_dir), "{build_dir}");
+        }
+        for kept in ["**/node_modules/**", "**/.git/**", "**/*.png", "**/*.woff2"] {
+            assert!(patterns.iter().any(|p| p == kept), "{kept}");
+        }
+        assert_eq!(scan.artifact_max_file_size_bytes, 32 * 1024 * 1024);
+        let (limit, warning) = normalize_artifact_max_file_size(0);
+        assert_eq!(limit, 32 * 1024 * 1024);
+        assert!(warning.is_some());
+        let (limit, warning) =
+            normalize_artifact_max_file_size(ARTIFACT_MAX_FILE_SIZE_CAP_BYTES + 1);
+        assert_eq!(limit, ARTIFACT_MAX_FILE_SIZE_CAP_BYTES);
+        assert!(warning.is_some());
+        let (limit, warning) = normalize_artifact_max_file_size(1024);
+        assert_eq!(limit, 1024);
+        assert!(warning.is_none());
+    }
 
     #[test]
     fn severity_parse_string_and_threshold_order_are_stable() {

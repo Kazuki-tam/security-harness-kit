@@ -2,7 +2,7 @@ use crate::custom_rules;
 use crate::document_masker;
 use crate::finding::{ContextGuard, Finding, ScanJsonReport, ScanSummary};
 use crate::git;
-use crate::policy::{ColorMode, Policy, Severity};
+use crate::policy::{ColorMode, Policy, Severity, normalize_artifact_max_file_size};
 use crate::suppression;
 use anyhow::{Context, Result, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -11,6 +11,8 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use zeroize::Zeroize;
 
 /// All fields default to the plain `shk scan <path>` behavior (no git modes,
@@ -42,6 +44,12 @@ pub struct ScanOptions {
     /// set this to the project root, otherwise allowlist/exclude entries in
     /// the project `shk.toml` are silently ignored.
     pub policy_root: Option<PathBuf>,
+    /// Build-output scan (`shk scan --artifacts`): `.gitignore` is not
+    /// honoured, `[scan] artifact_exclude` (matched relative to the scan
+    /// target) replaces `include` / `exclude`, and
+    /// `artifact_max_file_size_bytes` replaces `max_file_size_bytes`.
+    /// Filesystem scans only.
+    pub artifacts: bool,
 }
 
 pub struct ScanResult {
@@ -193,9 +201,10 @@ struct PathFilters {
 }
 
 /// Whether the policy's `[scan]` include / exclude patterns would skip `rel`,
-/// a policy-root-relative path using `/` separators. `scan_path` reports an
-/// excluded single-file target as scanned with no findings, so callers that
-/// need "was this file actually inspected" must ask first.
+/// a policy-root-relative path using `/` separators. For an excluded
+/// single-file target, `scan_path` leaves `scanned_paths` empty and reports
+/// only an info `scan.target_excluded` finding; callers that need to know up
+/// front whether a file will be inspected can ask here.
 pub fn path_is_excluded(policy: &Policy, rel: &str) -> Result<bool> {
     Ok(!PathFilters::from_policy(policy)?.allows(rel))
 }
@@ -215,6 +224,17 @@ impl PathFilters {
             exclude: build_exclude_set(policy.scan.effective_exclude())?,
             include: build_include_set(policy.scan.effective_include())?,
         })
+    }
+
+    fn for_artifacts(policy: &Policy) -> Result<Self> {
+        Ok(Self {
+            exclude: build_exclude_set(policy.scan.effective_artifact_exclude())?,
+            include: None,
+        })
+    }
+
+    fn excludes(&self, rel: &str) -> bool {
+        self.exclude.is_match(rel)
     }
 
     fn allows(&self, rel: &str) -> bool {
@@ -260,8 +280,11 @@ fn scan_root_for_target(target: &Path) -> PathBuf {
     if target.is_dir() {
         target.to_path_buf()
     } else {
+        // A bare file name has the empty path as its parent, which neither
+        // canonicalizes nor contains anything; it means the current directory.
         target
             .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."))
     }
@@ -297,12 +320,200 @@ fn apply_scan_flag_overrides(policy: &mut Policy, opts: &ScanOptions) {
     }
 }
 
+/// Brings `[scan] artifact_max_file_size_bytes` into its usable range for an
+/// artifacts scan and returns the warning to report when it was not.
+/// `--artifacts` only applies to directory and file targets, so `scan_path`
+/// is the one caller: the staged, changed-since, history and string scans
+/// never read the artifact settings.
+fn normalize_artifact_limit(policy: &mut Policy) -> Vec<Finding> {
+    let (limit, warning) =
+        normalize_artifact_max_file_size(policy.scan.artifact_max_file_size_bytes);
+    policy.scan.artifact_max_file_size_bytes = limit;
+    warning
+        .map(|message| {
+            let mut finding = skipped_finding(
+                "policy.artifact_max_file_size_bytes",
+                "shk.toml".into(),
+                message,
+            );
+            // Low, like other policy warnings: visible, and below the default
+            // high threshold. Loading the policy still succeeds.
+            finding.severity = "low".into();
+            finding
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Why a scan target was left entirely unscanned. Several causes can
+/// combine: some files excluded by patterns, the rest ignored by Git.
+#[derive(Clone, Copy, Default)]
+struct TargetExclusion {
+    /// `[scan]` include/exclude (or, with `artifacts`, `artifact_exclude`)
+    /// matched files.
+    patterns: bool,
+    /// The scan ran with `--artifacts`.
+    artifacts: bool,
+    /// The built-in default exclude list is in effect and matched a file.
+    default_patterns: bool,
+    /// `--artifacts` would scan at least one of the files left out.
+    artifacts_would_scan: bool,
+    /// Git ignore rules hid files (directory targets only).
+    gitignore: bool,
+    /// Symlinks were skipped because `follow_symlinks` is off.
+    symlinks: bool,
+}
+
+impl TargetExclusion {
+    fn any(self) -> bool {
+        self.patterns || self.gitignore || self.symlinks
+    }
+}
+
+/// Whether the exclude list in effect (`exclude`, or `artifact_exclude` for
+/// artifacts scans) is the built-in default.
+fn uses_default_excludes(policy: &Policy, artifacts: bool) -> bool {
+    if artifacts {
+        policy.scan.artifact_exclude.is_none()
+    } else {
+        policy.scan.exclude.is_none()
+    }
+}
+
+/// Info finding for a scan target that was left entirely unscanned, so
+/// "No findings." is not mistaken for a clean result.
+fn target_excluded_finding(rel: String, why: TargetExclusion) -> Finding {
+    let mut causes = Vec::new();
+    if why.patterns {
+        causes.push(if why.artifacts {
+            "matches [scan] artifact_exclude patterns"
+        } else {
+            "matches [scan] include/exclude patterns"
+        });
+    }
+    if why.gitignore {
+        causes.push("is ignored by Git");
+    }
+    if why.symlinks {
+        causes.push("is a symlink that is not followed");
+    }
+    let mut message = format!(
+        "Not scanned: every file in the target {}.",
+        causes.join(" or ")
+    );
+    if why.patterns && why.default_patterns {
+        message.push_str(if why.artifacts {
+            " The defaults exclude .git/, node_modules/, and media and font files."
+        } else {
+            " The defaults exclude dist/, build/, coverage/ and node_modules/ at \
+             the project root, and media and font files."
+        });
+    }
+    if why.gitignore {
+        message.push_str(" Pass a file explicitly to scan it.");
+    }
+    if why.symlinks {
+        message.push_str(" Use --follow-symlinks to follow them.");
+    }
+    if !why.artifacts && why.artifacts_would_scan {
+        message.push_str(" If this is build output, run `shk scan --artifacts <dir>`.");
+    }
+    skipped_finding("scan.target_excluded", rel, message)
+}
+
+/// Directory names that an exclude list drops at every depth: patterns of
+/// the exact form `**/<name>/**`. Pruning them keeps the walker out of trees
+/// such as `node_modules/` that `.gitignore` no longer prunes in artifacts
+/// mode. Any other pattern shape is only applied file by file.
+fn prunable_dir_names(patterns: &[String]) -> Vec<String> {
+    patterns
+        .iter()
+        .filter_map(|p| p.strip_prefix("**/")?.strip_suffix("/**"))
+        .filter(|name| {
+            !name.is_empty()
+                && !name
+                    .chars()
+                    .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\' | '/' | '!'))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 struct PreparedScan<'a> {
     policy: &'a Policy,
     allowlist: Vec<suppression::CompiledAllowlist>,
     custom: Vec<custom_rules::CompiledCustomRule>,
     cfg: shk_rules::RuleEngineConfig,
     apply_suppressions: bool,
+    /// Files larger than this are skipped as `scan.file_too_large`.
+    file_size_limit: u64,
+    /// The `[scan]` key that set `file_size_limit`, named in
+    /// `scan.file_too_large` so users raise the setting that applies.
+    size_limit_key: &'static str,
+    /// Bounds the bytes of files being read and scanned at once.
+    read_budget: ReadBudget,
+}
+
+/// Bytes of file content that parallel directory scans hold at once. With
+/// `--artifacts` a single file may be 128 MiB, and one file per thread would
+/// otherwise multiply that by the core count.
+const READ_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// A counting semaphore over bytes: a file waits until its size (capped at
+/// the whole budget) is free, so large files are scanned a few at a time.
+/// Small files wait only while large ones hold the budget. Permits use the
+/// size seen before the read: a file that grows meanwhile (or reports size
+/// 0, like `/proc` files) can read up to the size limit beyond its permit.
+struct ReadBudget {
+    capacity: u64,
+    available: std::sync::Mutex<u64>,
+    released: std::sync::Condvar,
+}
+
+struct ReadPermit<'b> {
+    budget: &'b ReadBudget,
+    bytes: u64,
+}
+
+impl ReadBudget {
+    fn new(bytes: u64) -> Self {
+        Self {
+            capacity: bytes,
+            available: std::sync::Mutex::new(bytes),
+            released: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, size: u64) -> ReadPermit<'_> {
+        let bytes = size.min(self.capacity);
+        let mut available = self
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *available < bytes {
+            available = self
+                .released
+                .wait(available)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *available -= bytes;
+        ReadPermit {
+            budget: self,
+            bytes,
+        }
+    }
+}
+
+impl Drop for ReadPermit<'_> {
+    fn drop(&mut self) {
+        let mut available = self
+            .budget
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *available += self.bytes;
+        self.budget.released.notify_all();
+    }
 }
 
 impl<'a> PreparedScan<'a> {
@@ -319,7 +530,49 @@ impl<'a> PreparedScan<'a> {
             custom,
             cfg,
             apply_suppressions,
+            file_size_limit: policy.scan.max_file_size_bytes,
+            size_limit_key: "max_file_size_bytes",
+            read_budget: ReadBudget::new(READ_BUDGET_BYTES),
         })
+    }
+
+    /// In artifacts mode, uses the larger of `max_file_size_bytes` and
+    /// `artifact_max_file_size_bytes`, capped at
+    /// [`ARTIFACT_MAX_FILE_SIZE_CAP_BYTES`](crate::policy::ARTIFACT_MAX_FILE_SIZE_CAP_BYTES)
+    /// so a typo in `max_file_size_bytes` cannot make it read a huge file.
+    /// Documents keep the regular limit (see `scan_document_bytes`).
+    fn for_mode(mut self, opts: &ScanOptions) -> Self {
+        let scan = &self.policy.scan;
+        if opts.artifacts {
+            let cap = crate::policy::ARTIFACT_MAX_FILE_SIZE_CAP_BYTES;
+            let wanted = scan
+                .max_file_size_bytes
+                .max(scan.artifact_max_file_size_bytes);
+            self.file_size_limit = wanted.min(cap);
+            self.size_limit_key = if wanted > cap {
+                "the --artifacts size cap"
+            } else if scan.artifact_max_file_size_bytes >= scan.max_file_size_bytes {
+                "artifact_max_file_size_bytes"
+            } else {
+                "max_file_size_bytes"
+            };
+        }
+        self
+    }
+
+    fn exceeds_size_limit(&self, size: u64) -> bool {
+        size > self.file_size_limit
+    }
+
+    fn file_too_large(&self, label: String) -> Finding {
+        skipped_finding(
+            "scan.file_too_large",
+            label,
+            format!(
+                "Skipped: file exceeds {} ({})",
+                self.size_limit_key, self.file_size_limit
+            ),
+        )
     }
 }
 
@@ -532,18 +785,23 @@ fn scan_one_path(
         return Ok(ScanChunk::empty());
     }
     let rel = rel_normalized(&full, label_root);
-    if meta.len() > prepared.policy.scan.max_file_size_bytes {
-        let f = vec![skipped_finding(
-            "scan.file_too_large",
-            rel,
-            format!(
-                "Skipped: file exceeds max_file_size_bytes ({})",
-                prepared.policy.scan.max_file_size_bytes
-            ),
-        )];
+    if prepared.exceeds_size_limit(meta.len()) {
+        let f = vec![prepared.file_too_large(rel)];
         return Ok(ScanChunk::skipped(f));
     }
-    let bytes = match fs::read(&full) {
+    let _permit = prepared.read_budget.acquire(meta.len());
+    // Never read more than one byte past the size limit: a file still being
+    // written (or a pseudo file that reports size 0) must not be loaded
+    // whole after it passed the size check above. `scan_bytes` reports one
+    // that went past the limit as `scan.file_too_large`.
+    let read = fs::File::open(&full).and_then(|file| {
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(prepared.file_size_limit.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(err) => {
             let f = vec![skipped_finding(
@@ -566,15 +824,8 @@ fn scan_staged_blob(
     include_context: bool,
 ) -> Result<ScanChunk> {
     let rel = rel_path.to_string_lossy().replace('\\', "/");
-    if size > prepared.policy.scan.max_file_size_bytes {
-        return Ok(ScanChunk::skipped(vec![skipped_finding(
-            "scan.file_too_large",
-            rel,
-            format!(
-                "Skipped: file exceeds max_file_size_bytes ({})",
-                prepared.policy.scan.max_file_size_bytes
-            ),
-        )]));
+    if prepared.exceeds_size_limit(size) {
+        return Ok(ScanChunk::skipped(vec![prepared.file_too_large(rel)]));
     }
     let bytes = git::staged_blob_bytes(repo, oid)?;
     scan_bytes(&rel, bytes, prepared, include_context)
@@ -588,15 +839,8 @@ fn scan_history_blob(
 ) -> Result<ScanChunk> {
     let rel = blob.path.to_string_lossy().replace('\\', "/");
     let label = history_display_label(blob);
-    if blob.size > prepared.policy.scan.max_file_size_bytes {
-        return Ok(ScanChunk::skipped(vec![skipped_finding(
-            "scan.file_too_large",
-            label,
-            format!(
-                "Skipped: file exceeds max_file_size_bytes ({})",
-                prepared.policy.scan.max_file_size_bytes
-            ),
-        )]));
+    if prepared.exceeds_size_limit(blob.size) {
+        return Ok(ScanChunk::skipped(vec![prepared.file_too_large(label)]));
     }
     let bytes = git::history_blob_bytes(repo, &blob.oid)?;
     scan_bytes_with_display(&rel, &label, bytes, prepared, include_context)
@@ -626,15 +870,8 @@ fn scan_bytes_with_display(
     prepared: &PreparedScan<'_>,
     include_context: bool,
 ) -> Result<ScanChunk> {
-    if bytes.len() as u64 > prepared.policy.scan.max_file_size_bytes {
-        let f = vec![skipped_finding(
-            "scan.file_too_large",
-            display_rel.to_string(),
-            format!(
-                "Skipped: file exceeds max_file_size_bytes ({})",
-                prepared.policy.scan.max_file_size_bytes
-            ),
-        )];
+    if prepared.exceeds_size_limit(bytes.len() as u64) {
+        let f = vec![prepared.file_too_large(display_rel.to_string())];
         bytes.zeroize();
         return Ok(ScanChunk::skipped(f));
     }
@@ -678,10 +915,15 @@ fn scan_bytes_with_display(
             let (decoded, _, malformed) = encoding.decode(&bytes);
             (decoded.into_owned(), malformed)
         }
-        None => (
-            String::from_utf8_lossy(&bytes).into_owned(),
-            std::str::from_utf8(&bytes).is_err(),
-        ),
+        // Valid UTF-8 (nearly every bundle) becomes the text without a copy,
+        // which halves the memory a large artifact holds while it is scanned.
+        None => match String::from_utf8(std::mem::take(&mut bytes)) {
+            Ok(text) => (text, false),
+            Err(err) => {
+                bytes = err.into_bytes();
+                (String::from_utf8_lossy(&bytes).into_owned(), true)
+            }
+        },
     };
     let non_utf8 = lossy && utf16.is_none();
     let mut result = scan_text_prepared(scan_rel, &text, prepared, include_context);
@@ -727,6 +969,25 @@ fn scan_document_bytes(
     prepared: &PreparedScan<'_>,
     include_context: bool,
 ) -> Result<Option<ScanChunk>> {
+    // Text extraction (zip expansion, PDF parsing) can use far more memory
+    // than the file's size, so documents keep the regular limit even when
+    // `--artifacts` raised the limit for other files.
+    // Above that limit, a file without a document header is not handed to
+    // extraction at all and is scanned as raw bytes instead.
+    let regular_limit = prepared.policy.scan.max_file_size_bytes;
+    if bytes.len() as u64 > regular_limit {
+        if !document_masker::looks_like_document(scan_rel, bytes) {
+            return Ok(None);
+        }
+        return Ok(Some(ScanChunk::skipped(vec![skipped_finding(
+            "scan.file_too_large",
+            display_rel.to_string(),
+            format!(
+                "Skipped: document exceeds max_file_size_bytes ({regular_limit}), which \
+                 limits text extraction"
+            ),
+        )])));
+    }
     let Some(entries) = document_masker::extract_document_text_entries(
         scan_rel,
         bytes,
@@ -1108,6 +1369,10 @@ pub struct FileListing {
     pub files: Vec<PathBuf>,
     /// Directory walk errors (permission denied, broken links, …).
     pub walk_errors: Vec<String>,
+    /// Directories that `prune_dirs` kept the walk out of.
+    pub pruned_dirs: usize,
+    /// Symlinks skipped because `follow_symlinks` was off.
+    pub skipped_symlinks: usize,
 }
 
 /// Lists the regular files below `root` the way `shk scan` does, keeping the
@@ -1121,27 +1386,50 @@ pub struct FileListing {
 pub fn list_files(
     root: &Path,
     follow_symlinks: bool,
+    keep: impl FnMut(&Path) -> bool,
+) -> FileListing {
+    list_files_with_ignore(root, follow_symlinks, true, &[], keep)
+}
+
+/// [`list_files`] with Git ignore rules optional: build output is usually
+/// ignored by Git, so `shk scan --artifacts` lists it with
+/// `respect_gitignore = false`. Directories below `root` whose name is in
+/// `prune_dirs` are not descended into.
+pub fn list_files_with_ignore(
+    root: &Path,
+    follow_symlinks: bool,
+    respect_gitignore: bool,
+    prune_dirs: &[String],
     mut keep: impl FnMut(&Path) -> bool,
 ) -> FileListing {
-    let mut walk = WalkBuilder::new(root);
-    // standard_filters must come first: it resets every filter (including
-    // hidden) and would otherwise override hidden(false) below.
-    walk.standard_filters(true);
-    walk.hidden(false);
-    walk.git_ignore(true);
-    walk.git_exclude(true);
-    // `.ignore` files are a ripgrep convention, not a Git one: honouring them
-    // would let the scanned tree switch the scan off with a one-line file.
-    walk.ignore(false);
-    // With hidden files included, keep the walker out of .git itself.
-    walk.filter_entry(|e| e.file_name() != std::ffi::OsStr::new(".git"));
-    if follow_symlinks {
-        walk.follow_links(true);
-    }
+    let pruned = Arc::new(AtomicUsize::new(0));
+    let walk = file_walker(
+        root,
+        follow_symlinks,
+        respect_gitignore,
+        prune_dirs,
+        Arc::clone(&pruned),
+    );
 
     let mut files: Vec<PathBuf> = Vec::new();
     let mut walk_errors: Vec<String> = Vec::new();
-    for entry in walk.build() {
+    let mut skipped_symlinks = 0usize;
+    // A tracked file is part of the repository even when a `.gitignore` rule
+    // matches it (`git add -f`), so ignore rules must not hide it. Without
+    // ignore rules the walk lists it anyway.
+    let tracked: Vec<PathBuf> = if respect_gitignore {
+        git::tracked_files_under(root)
+            .into_iter()
+            .map(|rel| root.join(rel))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tracked_set: HashSet<&Path> = tracked.iter().map(PathBuf::as_path).collect();
+    // Tracked files the walk reached but `keep` rejected: the tracked-files
+    // pass below must not ask `keep` about them a second time.
+    let mut rejected: HashSet<PathBuf> = HashSet::new();
+    for entry in walk {
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
@@ -1154,20 +1442,37 @@ pub fn list_files(
         // point outside the repository) are excluded when
         // follow_symlinks = false.
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            // Only a link to a regular file hides a file: a dangling link or
+            // one to a directory has nothing `--follow-symlinks` would read
+            // as a file here.
+            if entry.path_is_symlink()
+                && !follow_symlinks
+                && fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
+            {
+                skipped_symlinks += 1;
+            }
             continue;
         }
         let full = entry.into_path();
         if keep(&full) {
             files.push(full);
+        } else if tracked_set.contains(full.as_path()) {
+            rejected.insert(full);
         }
     }
-    // A tracked file is part of the repository even when a `.gitignore` rule
-    // matches it (`git add -f`), so ignore rules must not hide it.
+    if !respect_gitignore {
+        return FileListing {
+            files,
+            walk_errors,
+            pruned_dirs: pruned.load(Ordering::Relaxed),
+            skipped_symlinks,
+        };
+    }
     let seen: HashSet<PathBuf> = files.iter().cloned().collect();
     let mut missing = Vec::new();
-    for rel in git::tracked_files_under(root) {
-        let full = root.join(&rel);
-        if seen.contains(&full) || !keep(&full) {
+    drop(tracked_set);
+    for full in tracked {
+        if seen.contains(&full) || rejected.contains(&full) {
             continue;
         }
         let metadata = if follow_symlinks {
@@ -1175,7 +1480,7 @@ pub fn list_files(
         } else {
             fs::symlink_metadata(&full)
         };
-        if metadata.is_ok_and(|m| m.is_file()) {
+        if metadata.is_ok_and(|m| m.is_file()) && keep(&full) {
             missing.push(full);
         }
     }
@@ -1193,7 +1498,98 @@ pub fn list_files(
             }
         }
     }
-    FileListing { files, walk_errors }
+    FileListing {
+        files,
+        walk_errors,
+        pruned_dirs: pruned.load(Ordering::Relaxed),
+        skipped_symlinks,
+    }
+}
+
+/// The walker behind [`list_files_with_ignore`]. Each directory that
+/// `prune_dirs` keeps the walk out of increments `pruned`.
+fn file_walker(
+    root: &Path,
+    follow_symlinks: bool,
+    respect_gitignore: bool,
+    prune_dirs: &[String],
+    pruned: Arc<AtomicUsize>,
+) -> ignore::Walk {
+    let mut walk = WalkBuilder::new(root);
+    // standard_filters must come first: it resets every filter (including
+    // hidden) and would otherwise override hidden(false) below.
+    walk.standard_filters(true);
+    walk.hidden(false);
+    walk.git_ignore(respect_gitignore);
+    walk.git_exclude(respect_gitignore);
+    walk.git_global(respect_gitignore);
+    // `.ignore` files are a ripgrep convention, not a Git one: honouring them
+    // would let the scanned tree switch the scan off with a one-line file.
+    walk.ignore(false);
+    // With hidden files included, keep the walker out of .git itself.
+    let prune_dirs: Vec<std::ffi::OsString> = prune_dirs.iter().map(Into::into).collect();
+    walk.filter_entry(move |e| {
+        if e.file_name() == std::ffi::OsStr::new(".git") {
+            return false;
+        }
+        let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+        if is_dir && e.depth() > 0 && prune_dirs.iter().any(|name| e.file_name() == name) {
+            pruned.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    });
+    if follow_symlinks {
+        walk.follow_links(true);
+    }
+    walk.build()
+}
+
+/// What a walk of a directory target without Git ignore rules found, for
+/// explaining why the regular walk listed nothing.
+#[derive(Default)]
+struct IgnoredFilesProbe {
+    /// A file the path filters accept, so Git ignore rules hid it.
+    accepted: Option<PathBuf>,
+    /// Files the path filters reject.
+    rejected: usize,
+}
+
+/// Files an [`IgnoredFilesProbe`] looks at before it settles for what it has
+/// seen, so a huge ignored tree (node_modules) is not walked to the end.
+const IGNORED_FILES_PROBE_LIMIT: usize = 10_000;
+
+/// Walks `root` without Git ignore rules until a file `keep` accepts turns
+/// up or [`IGNORED_FILES_PROBE_LIMIT`] entries have been visited.
+fn probe_ignored_files(
+    root: &Path,
+    follow_symlinks: bool,
+    mut keep: impl FnMut(&Path) -> bool,
+    mut on_rejected: impl FnMut(&Path),
+) -> IgnoredFilesProbe {
+    let mut probe = IgnoredFilesProbe::default();
+    let walk = file_walker(
+        root,
+        follow_symlinks,
+        false,
+        &[],
+        Arc::new(AtomicUsize::new(0)),
+    );
+    for entry in walk.filter_map(Result::ok) {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if keep(entry.path()) {
+            probe.accepted = Some(entry.into_path());
+            break;
+        }
+        probe.rejected += 1;
+        on_rejected(entry.path());
+        if probe.rejected >= IGNORED_FILES_PROBE_LIMIT {
+            break;
+        }
+    }
+    probe
 }
 
 pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
@@ -1223,13 +1619,30 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
     };
     let (mut policy, policy_path) = Policy::load_from_dir(&policy_root)?;
     apply_scan_flag_overrides(&mut policy, &opts);
+    let flag_warnings = if opts.artifacts {
+        normalize_artifact_limit(&mut policy)
+    } else {
+        Vec::new()
+    };
     if opts.sensitive_check {
         policy.rules.secrets = true;
         policy.rules.pii = true;
         policy.rules.pii_languages = vec!["en".into(), "ja".into()];
         policy.allowlist.clear();
     }
-    let filters = PathFilters::from_policy(&policy)?;
+    let filters = if opts.artifacts {
+        PathFilters::for_artifacts(&policy)?
+    } else {
+        PathFilters::from_policy(&policy)?
+    };
+    // Artifact patterns describe the inside of a build-output directory, so
+    // they are matched relative to the scan target; labels (and allowlist
+    // paths) stay relative to the policy root either way.
+    let filter_root = if opts.artifacts {
+        scan_root.clone()
+    } else {
+        policy_root.clone()
+    };
     let include_context = opts.include_context || opts.json;
     let exit_threshold = if opts.use_pre_commit_threshold {
         opts.fail_on_override
@@ -1241,8 +1654,9 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
 
     let mut suppressed_total = 0u64;
     let mut deduplicated_total = 0u64;
-    let expired = suppression::expired_allowlist_warnings(&policy.allowlist);
-    let prepared = PreparedScan::with_suppressions(&policy, !opts.sensitive_check)?;
+    let mut expired = flag_warnings;
+    expired.extend(suppression::expired_allowlist_warnings(&policy.allowlist));
+    let prepared = PreparedScan::with_suppressions(&policy, !opts.sensitive_check)?.for_mode(&opts);
 
     if target.is_file() {
         let abs_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
@@ -1256,11 +1670,72 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
                     .unwrap_or_else(|| PathBuf::from("."))
             });
         let rel_s = rel.to_string_lossy().replace('\\', "/");
-        if !filters.allows(&rel_s) {
+        // A symlink named as the target canonicalizes outside its parent.
+        // Directory walks already skip those links when follow_symlinks is
+        // false; do the same for `--artifacts` so the mode cannot read a file
+        // the named path does not contain.
+        if opts.artifacts
+            && !policy.scan.follow_symlinks
+            && abs_target.strip_prefix(&scan_root).is_err()
+        {
             drop(prepared);
+            let mut findings = expired;
+            // Name the link the user passed, not the file it points to, and
+            // do not list it as scanned.
+            findings.push(skipped_finding(
+                "scan.symlink_skipped",
+                target
+                    .file_name()
+                    .map(|name| rel_normalized(&scan_root.join(name), &policy_root))
+                    .unwrap_or_else(|| rel_s.clone()),
+                "Skipped: symlink target is outside the scan directory and follow_symlinks is false"
+                    .into(),
+            ));
             return Ok(ScanResult {
-                findings: expired,
-                scanned_paths: vec![rel_s],
+                findings,
+                scanned_paths: Vec::new(),
+                policy,
+                policy_path,
+                exit_threshold,
+                suppressed: 0,
+                deduplicated: 0,
+            });
+        }
+        // Artifact patterns are relative to the scanned directory, which for
+        // a file target is its parent: the file is matched by its name, just
+        // as a scan of that directory would match it.
+        let filter_rel = if opts.artifacts {
+            // The name the user passed: with --follow-symlinks the canonical
+            // target may sit outside the directory, like a followed link in a
+            // directory walk, which is matched by its own name too.
+            target
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel_normalized(&abs_target, &filter_root))
+        } else {
+            rel_s.clone()
+        };
+        if !filters.allows(&filter_rel) {
+            drop(prepared);
+            let mut findings = expired;
+            let artifacts_would_scan = !opts.artifacts
+                && filters.excludes(&filter_rel)
+                && target.file_name().is_some_and(|name| {
+                    PathFilters::for_artifacts(&policy)
+                        .is_ok_and(|f| f.allows(&name.to_string_lossy()))
+                });
+            let why = TargetExclusion {
+                patterns: true,
+                artifacts: opts.artifacts,
+                default_patterns: uses_default_excludes(&policy, opts.artifacts)
+                    && filters.excludes(&filter_rel),
+                artifacts_would_scan,
+                ..TargetExclusion::default()
+            };
+            findings.push(target_excluded_finding(rel_s, why));
+            return Ok(ScanResult {
+                findings,
+                scanned_paths: Vec::new(),
                 policy,
                 policy_path,
                 exit_threshold,
@@ -1293,9 +1768,106 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
     }
 
     let mut findings = expired;
-    let listing = list_files(&scan_root, policy.scan.follow_symlinks, |full| {
-        filters.allows(&rel_normalized(full, &policy_root))
-    });
+    let prune_dirs = if opts.artifacts {
+        prunable_dir_names(policy.scan.effective_artifact_exclude())
+    } else {
+        Vec::new()
+    };
+    let mut filtered_out = 0usize;
+    // For a plain scan that ends up empty: would `--artifacts` have scanned
+    // one of the files the patterns left out? Only then is it suggested.
+    // `artifact_exclude` only matters to `--artifacts`: a bad glob there
+    // drops the hint instead of failing a plain scan.
+    let artifact_filters = if opts.artifacts {
+        None
+    } else {
+        PathFilters::for_artifacts(&policy).ok()
+    };
+    let mut artifacts_would_scan = false;
+    // Did an exclude pattern (rather than a missing include) reject a file?
+    let mut exclude_matched = false;
+    let mut note_rejected = |full: &Path| {
+        // A file that only missed `include` is not build output that
+        // `--artifacts` was made for, so it does not prompt the hint.
+        let excluded = filters.excludes(&rel_normalized(full, &filter_root));
+        exclude_matched |= excluded;
+        if excluded
+            && !artifacts_would_scan
+            && let Some(af) = &artifact_filters
+        {
+            artifacts_would_scan = af.allows(&rel_normalized(full, &scan_root));
+        }
+    };
+    let listing = list_files_with_ignore(
+        &scan_root,
+        policy.scan.follow_symlinks,
+        !opts.artifacts,
+        &prune_dirs,
+        |full| {
+            let allowed = filters.allows(&rel_normalized(full, &filter_root));
+            if !allowed {
+                filtered_out += 1;
+                note_rejected(full);
+            }
+            allowed
+        },
+    );
+    if listing.files.is_empty() {
+        // With nothing listed, any file the patterns accept was hidden by Git
+        // ignore rules, and any file they reject was excluded by them (even
+        // if Git ignores it too). Artifacts scans do not honour Git ignore
+        // rules, so there is nothing to probe.
+        let probe = if opts.artifacts {
+            IgnoredFilesProbe::default()
+        } else {
+            probe_ignored_files(
+                &scan_root,
+                policy.scan.follow_symlinks,
+                |full| filters.allows(&rel_normalized(full, &filter_root)),
+                &mut note_rejected,
+            )
+        };
+        let why = TargetExclusion {
+            patterns: filtered_out > 0 || listing.pruned_dirs > 0 || probe.rejected > 0,
+            artifacts: opts.artifacts,
+            // Pruned directories are matched by the default artifact
+            // excludes unless `artifact_exclude` is set.
+            default_patterns: uses_default_excludes(&policy, opts.artifacts)
+                && (exclude_matched || listing.pruned_dirs > 0),
+            // A file the probe accepted proves Git ignore rules hid it, and
+            // rejected files the regular walk never reached were hidden by
+            // Git as well.
+            gitignore: probe.accepted.is_some() || probe.rejected > filtered_out,
+            // A file Git hid from a plain scan is read by `--artifacts` unless
+            // `artifact_exclude` drops it too.
+            artifacts_would_scan: artifacts_would_scan
+                || probe.accepted.as_deref().is_some_and(|full| {
+                    artifact_filters
+                        .as_ref()
+                        .is_some_and(|af| af.allows(&rel_normalized(full, &scan_root)))
+                }),
+            symlinks: listing.skipped_symlinks > 0,
+        };
+        if why.any() {
+            let rel = rel_normalized(&scan_root, &policy_root);
+            let label = if rel.is_empty() { ".".into() } else { rel };
+            findings.push(target_excluded_finding(label, why));
+        }
+    }
+    // A build-output audit that left linked files unread must say so: with
+    // other files scanned, the result would otherwise read as complete.
+    if opts.artifacts && !listing.files.is_empty() && listing.skipped_symlinks > 0 {
+        let rel = rel_normalized(&scan_root, &policy_root);
+        findings.push(skipped_finding(
+            "scan.symlink_skipped",
+            if rel.is_empty() { ".".into() } else { rel },
+            format!(
+                "Skipped: {} symlinked file(s) not read because follow_symlinks is false. \
+                 Use --follow-symlinks to scan them.",
+                listing.skipped_symlinks
+            ),
+        ));
+    }
     // Surface walk errors (permission denied, broken links, …) as info
     // findings instead of silently skipping whole subtrees.
     for err in listing.walk_errors {
@@ -1342,7 +1914,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{AllowlistEntry, CustomRule, Policy};
+    use crate::policy::{AllowlistEntry, CustomRule, Policy, Severity};
 
     #[test]
     fn finding_deduper_keeps_only_rule_scoped_digest() {
@@ -1674,11 +2246,942 @@ mod tests {
         };
         let res = scan_path(&fixtures, opts).unwrap();
         assert!(res.policy_path.is_some(), "project shk.toml must be loaded");
+        let rule_ids: Vec<&str> = res.findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert_eq!(
+            rule_ids,
+            ["scan.target_excluded"],
+            "excluded fixtures must only report that they were not scanned"
+        );
+    }
+
+    fn artifact_project() -> (tempfile::TempDir, PathBuf) {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        fs::write(project.path().join(".gitignore"), "dist/\n").unwrap();
+        let dist = project.path().join("dist");
+        fs::create_dir_all(dist.join("assets")).unwrap();
+        fs::write(
+            dist.join("assets/app.js"),
+            format!("const k=\"{}\";\n", synthetic_openai_key()),
+        )
+        .unwrap();
+        fs::write(
+            dist.join("assets/app.js.map"),
+            format!(
+                "{{\"version\":3,\"sourcesContent\":[\"const k=\\\"{}\\\"\"]}}",
+                synthetic_openai_key()
+            ),
+        )
+        .unwrap();
+        (project, dist)
+    }
+
+    fn secret_files(res: &ScanResult) -> Vec<String> {
+        let mut files: Vec<String> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule_id.starts_with("secret."))
+            .map(|f| f.file.clone())
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    #[test]
+    fn excluded_directory_target_reports_target_excluded() {
+        let (project, dist) = artifact_project();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(secret_files(&res).is_empty());
+        let excluded: Vec<&Finding> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "scan.target_excluded")
+            .collect();
+        assert_eq!(excluded.len(), 1, "{:?}", res.findings);
+        assert_eq!(excluded[0].file, "dist");
+        assert!(excluded[0].message.contains("--artifacts"));
+
+        let single = scan_path(
+            &dist.join("assets/app.js"),
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(single.findings.len(), 1);
+        assert_eq!(single.findings[0].rule_id, "scan.target_excluded");
         assert!(
-            res.findings.is_empty(),
-            "excluded fixtures must not produce findings: {:?}",
+            single.scanned_paths.is_empty(),
+            "{:?}",
+            single.scanned_paths
+        );
+    }
+
+    #[test]
+    fn whole_tree_scan_does_not_report_target_excluded() {
+        let (project, _dist) = artifact_project();
+        fs::write(project.path().join("readme.txt"), "hello\n").unwrap();
+        let res = scan_path(
+            project.path(),
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            res.findings
+                .iter()
+                .all(|f| f.rule_id != "scan.target_excluded"),
+            "{:?}",
             res.findings
         );
+    }
+
+    #[test]
+    fn artifacts_mode_scans_gitignored_build_output() {
+        let (project, dist) = artifact_project();
+        for target in [project.path().to_path_buf(), dist.clone()] {
+            let res = scan_path(
+                &target,
+                ScanOptions {
+                    policy_root: Some(project.path().to_path_buf()),
+                    artifacts: true,
+                    ..ScanOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                secret_files(&res),
+                ["dist/assets/app.js", "dist/assets/app.js.map"],
+                "target {}",
+                target.display()
+            );
+        }
+    }
+
+    #[test]
+    fn artifacts_mode_uses_artifact_size_limit() {
+        let (project, dist) = artifact_project();
+        let mut big = "x".repeat(2 * 1024 * 1024);
+        big.push_str(&format!(";const k=\"{}\";\n", synthetic_openai_key()));
+        fs::write(dist.join("assets/vendor.js"), big).unwrap();
+        let opts = |artifacts| ScanOptions {
+            policy_root: Some(project.path().to_path_buf()),
+            artifacts,
+            ..ScanOptions::default()
+        };
+
+        let res = scan_path(&dist, opts(true)).unwrap();
+        assert!(secret_files(&res).contains(&"dist/assets/vendor.js".to_string()));
+
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\nartifact_max_file_size_bytes = 1048576\n",
+        )
+        .unwrap();
+        let res = scan_path(&dist, opts(true)).unwrap();
+        assert!(!secret_files(&res).contains(&"dist/assets/vendor.js".to_string()));
+        assert!(
+            res.findings.iter().any(|f| {
+                f.rule_id == "scan.file_too_large" && f.file == "dist/assets/vendor.js"
+            })
+        );
+    }
+
+    #[test]
+    fn artifacts_mode_reports_target_excluded_without_artifacts_hint() {
+        let (project, dist) = artifact_project();
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\nartifact_exclude = [\"**/*\"]\n",
+        )
+        .unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        let finding = &res.findings[0];
+        assert_eq!(finding.rule_id, "scan.target_excluded");
+        assert!(finding.message.contains("artifact_exclude"));
+        assert!(!finding.message.contains("--artifacts"));
+        // A custom list, so the built-in defaults are not described.
+        assert!(!finding.message.contains("The defaults"));
+    }
+
+    #[test]
+    fn file_target_outside_policy_root_is_matched_by_file_name() {
+        // `exclude` patterns are policy-root relative; a file outside the
+        // policy root is matched by its name, as `path_is_excluded` callers
+        // (pseudonymize --check-remaining) expect.
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\nexclude = [\"**/exports/**\"]\n",
+        )
+        .unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let exports = outside.path().join("exports");
+        fs::create_dir(&exports).unwrap();
+        let target = exports.join("out.txt");
+        fs::write(&target, format!("{}\n", synthetic_openai_key())).unwrap();
+        let res = scan_path(
+            &target,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!secret_files(&res).is_empty(), "{:?}", res.findings);
+        assert!(
+            res.findings
+                .iter()
+                .all(|f| f.rule_id != "scan.target_excluded")
+        );
+    }
+
+    #[test]
+    fn gitignored_directory_target_reports_target_excluded() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        fs::write(project.path().join(".gitignore"), "*.js\n").unwrap();
+        let out = project.path().join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(
+            out.join("app.js"),
+            format!("const k=\"{}\";\n", synthetic_openai_key()),
+        )
+        .unwrap();
+        let res = scan_path(
+            &out,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+        assert_eq!(res.findings[0].file, "out");
+        assert!(res.findings[0].message.contains("ignored by Git"));
+
+        // An empty directory has nothing to report.
+        let empty = project.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let res = scan_path(
+            &empty,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(res.findings.is_empty(), "{:?}", res.findings);
+    }
+
+    #[test]
+    fn artifacts_mode_prunes_excluded_dependency_dirs_and_names_its_size_key() {
+        let (project, dist) = artifact_project();
+        let deps = dist.join("node_modules/pkg");
+        fs::create_dir_all(&deps).unwrap();
+        fs::write(
+            deps.join("index.js"),
+            format!("const k=\"{}\";\n", synthetic_openai_key()),
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\nmax_file_size_bytes = 8\nartifact_max_file_size_bytes = 8\n",
+        )
+        .unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        let too_large: Vec<&Finding> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "scan.file_too_large")
+            .collect();
+        assert_eq!(too_large.len(), 2, "{:?}", res.findings);
+        assert!(
+            too_large
+                .iter()
+                .all(|f| f.message.contains("artifact_max_file_size_bytes")
+                    && !f.file.contains("node_modules"))
+        );
+    }
+
+    fn artifact_opts(project: &Path, artifacts: bool) -> ScanOptions {
+        ScanOptions {
+            policy_root: Some(project.to_path_buf()),
+            artifacts,
+            ..ScanOptions::default()
+        }
+    }
+
+    #[test]
+    fn artifacts_mode_scans_a_single_file_by_name() {
+        let (project, dist) = artifact_project();
+        let file = dist.join("assets/app.js");
+        let res = scan_path(&file, artifact_opts(project.path(), true)).unwrap();
+        assert_eq!(secret_files(&res), ["dist/assets/app.js"]);
+        assert_eq!(res.scanned_paths, ["dist/assets/app.js"]);
+    }
+
+    #[test]
+    fn artifacts_mode_keeps_allowlists_and_ignores_a_nested_policy() {
+        let (project, dist) = artifact_project();
+        fs::write(
+            dist.join("assets/app.js"),
+            format!("const k=\"{}\"; // shk-ignore\n", synthetic_openai_key()),
+        )
+        .unwrap();
+        fs::write(dist.join("assets/app.js.map"), "{\"version\":3}\n").unwrap();
+        fs::write(dist.join(".ignore"), "*\n").unwrap();
+        fs::create_dir_all(project.path().join(".git/info")).unwrap();
+        fs::write(project.path().join(".git/info/exclude"), "*.js\n").unwrap();
+        fs::write(
+            dist.join("shk.toml"),
+            "[rules]\nsecrets = false\n[scan]\nartifact_exclude = [\"**/*\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("shk.toml"),
+            "[[allowlist]]\nrule_id = \"secret.openai_api_key\"\npath = \"dist/**\"\n",
+        )
+        .unwrap();
+        let res = scan_path(&dist, artifact_opts(project.path(), true)).unwrap();
+        assert!(secret_files(&res).is_empty(), "{:?}", res.findings);
+        assert!(res.suppressed >= 1, "suppressed {}", res.suppressed);
+    }
+
+    #[test]
+    fn artifacts_mode_clamps_zero_and_oversized_limits() {
+        let (project, dist) = artifact_project();
+        for raw in ["0", "999999999999"] {
+            fs::write(
+                project.path().join("shk.toml"),
+                format!("[scan]\nartifact_max_file_size_bytes = {raw}\n"),
+            )
+            .unwrap();
+            let res = scan_path(&dist, artifact_opts(project.path(), true)).unwrap();
+            assert!(
+                secret_files(&res).contains(&"dist/assets/app.js".to_string()),
+                "{raw}: {:?}",
+                res.findings
+            );
+            let warning: Vec<_> = res
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == "policy.artifact_max_file_size_bytes")
+                .collect();
+            assert_eq!(warning.len(), 1, "{raw}: {:?}", res.findings);
+            assert_eq!(warning[0].severity, "low");
+            assert_eq!(res.exit_threshold, Severity::High);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifacts_mode_does_not_read_a_symlink_outside_the_named_file() {
+        let (project, dist) = artifact_project();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.js");
+        fs::write(
+            &secret,
+            format!("const k=\"{}\";\n", synthetic_openai_key()),
+        )
+        .unwrap();
+        let link = dist.join("escape.js");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let walked = scan_path(&dist, artifact_opts(project.path(), true)).unwrap();
+        assert!(
+            !walked.scanned_paths.iter().any(|p| p.contains("escape.js")),
+            "{:?}",
+            walked.scanned_paths
+        );
+
+        let named = scan_path(&link, artifact_opts(project.path(), true)).unwrap();
+        assert!(secret_files(&named).is_empty(), "{:?}", named.findings);
+        assert!(
+            named
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "scan.symlink_skipped"),
+            "{:?}",
+            named.findings
+        );
+    }
+
+    #[test]
+    fn artifacts_target_holding_only_pruned_dirs_reports_target_excluded() {
+        let (project, _dist) = artifact_project();
+        let layer = project.path().join("layer");
+        fs::create_dir_all(layer.join("nodejs/node_modules/pkg")).unwrap();
+        fs::write(layer.join("nodejs/node_modules/pkg/index.js"), "x\n").unwrap();
+        let res = scan_path(
+            &layer,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+        assert!(res.findings[0].message.contains("artifact_exclude"));
+    }
+
+    #[test]
+    fn target_hidden_by_patterns_and_gitignore_names_both_causes() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        fs::write(project.path().join(".gitignore"), "*.json\n").unwrap();
+        let out = project.path().join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("logo.png"), "x").unwrap();
+        fs::write(out.join("secrets.json"), "{}\n").unwrap();
+        let res = scan_path(
+            &out,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert!(
+            res.findings[0]
+                .message
+                .contains("include/exclude patterns or is ignored by Git"),
+            "{}",
+            res.findings[0].message
+        );
+    }
+
+    #[test]
+    fn target_both_gitignored_and_excluded_reports_target_excluded() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        fs::write(project.path().join(".gitignore"), "*.png\n").unwrap();
+        let images = project.path().join("images");
+        fs::create_dir(&images).unwrap();
+        fs::write(images.join("logo.png"), "x").unwrap();
+        let res = scan_path(
+            &images,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+        assert!(
+            res.findings[0]
+                .message
+                .contains("matches [scan] include/exclude")
+        );
+    }
+
+    #[test]
+    fn artifacts_file_target_is_matched_by_name_like_its_directory_scan() {
+        let (project, dist) = artifact_project();
+        let pkg_dist = dist.join("node_modules/pkg/dist");
+        fs::create_dir_all(&pkg_dist).unwrap();
+        let dep = pkg_dist.join("index.js");
+        fs::write(&dep, format!("const k=\"{}\";\n", synthetic_openai_key())).unwrap();
+        fs::write(pkg_dist.join("logo.png"), "x").unwrap();
+        let opts = || ScanOptions {
+            policy_root: Some(project.path().to_path_buf()),
+            artifacts: true,
+            ..ScanOptions::default()
+        };
+        // Named directly or through its own directory, the file is scanned;
+        // `**/node_modules/**` only prunes below the scanned directory.
+        let direct = scan_path(&dep, opts()).unwrap();
+        let via_dir = scan_path(&pkg_dist, opts()).unwrap();
+        assert_eq!(secret_files(&direct), secret_files(&via_dir));
+        assert_eq!(
+            secret_files(&direct),
+            ["dist/node_modules/pkg/dist/index.js"]
+        );
+        // The file name is matched against artifact_exclude.
+        let logo = scan_path(&pkg_dist.join("logo.png"), opts()).unwrap();
+        assert_eq!(logo.findings.len(), 1, "{:?}", logo.findings);
+        assert_eq!(logo.findings[0].rule_id, "scan.target_excluded");
+    }
+
+    #[test]
+    fn bare_file_name_scans_from_the_current_directory() {
+        assert_eq!(
+            scan_root_for_target(Path::new("link.js")),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            scan_root_for_target(Path::new("dist/link.js")),
+            PathBuf::from("dist")
+        );
+    }
+
+    #[test]
+    fn artifacts_mode_never_lowers_the_regular_size_limit() {
+        let mut policy = Policy::default();
+        policy.scan.max_file_size_bytes = 64 * 1024 * 1024;
+        let opts = ScanOptions {
+            artifacts: true,
+            ..ScanOptions::default()
+        };
+        assert!(normalize_artifact_limit(&mut policy).is_empty());
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(prepared.file_size_limit, 64 * 1024 * 1024);
+        // Document extraction keeps the regular limit.
+        assert_eq!(policy.scan.max_file_size_bytes, 64 * 1024 * 1024);
+
+        let mut policy = Policy::default();
+        normalize_artifact_limit(&mut policy);
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(prepared.file_size_limit, 32 * 1024 * 1024);
+        assert_eq!(policy.scan.max_file_size_bytes, 1_048_576);
+
+        // A huge regular limit cannot lift artifacts mode past the cap.
+        let mut policy = Policy::default();
+        policy.scan.max_file_size_bytes = 10 * 1024 * 1024 * 1024;
+        normalize_artifact_limit(&mut policy);
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(
+            prepared.file_size_limit,
+            crate::policy::ARTIFACT_MAX_FILE_SIZE_CAP_BYTES
+        );
+    }
+
+    #[test]
+    fn size_skip_names_the_key_that_set_the_limit() {
+        let mut policy = Policy::default();
+        policy.scan.max_file_size_bytes = 64 * 1024 * 1024;
+        let opts = ScanOptions {
+            artifacts: true,
+            ..ScanOptions::default()
+        };
+        normalize_artifact_limit(&mut policy);
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(prepared.size_limit_key, "max_file_size_bytes");
+
+        let mut policy = Policy::default();
+        normalize_artifact_limit(&mut policy);
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(prepared.size_limit_key, "artifact_max_file_size_bytes");
+        let plain = PreparedScan::new(&policy)
+            .unwrap()
+            .for_mode(&ScanOptions::default());
+        assert_eq!(plain.size_limit_key, "max_file_size_bytes");
+    }
+
+    #[test]
+    fn size_skip_names_the_cap_when_it_lowered_the_limit() {
+        let mut policy = Policy::default();
+        policy.scan.max_file_size_bytes = 200 * 1024 * 1024;
+        let opts = ScanOptions {
+            artifacts: true,
+            ..ScanOptions::default()
+        };
+        normalize_artifact_limit(&mut policy);
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(prepared.size_limit_key, "the --artifacts size cap");
+    }
+
+    #[test]
+    fn artifacts_mode_keeps_the_regular_limit_for_documents() {
+        let (project, dist) = artifact_project();
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        pdf.resize(2 * 1024 * 1024, b' ');
+        fs::write(dist.join("guide.pdf"), pdf).unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        let skip = res
+            .findings
+            .iter()
+            .find(|f| f.file == "dist/guide.pdf")
+            .expect("pdf finding");
+        assert_eq!(skip.rule_id, "scan.file_too_large");
+        assert!(
+            skip.message
+                .contains("document exceeds max_file_size_bytes")
+        );
+    }
+
+    #[test]
+    fn bad_artifact_exclude_glob_does_not_break_plain_scans() {
+        let (project, dist) = artifact_project();
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\nartifact_exclude = [\"a/{b\"]\n",
+        )
+        .unwrap();
+        let opts = |artifacts| ScanOptions {
+            policy_root: Some(project.path().to_path_buf()),
+            artifacts,
+            ..ScanOptions::default()
+        };
+        // Plain scans never use artifact_exclude: dist is reported as
+        // excluded, just without the --artifacts hint.
+        let res = scan_path(&dist, opts(false)).unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+        assert!(scan_path(&dist, opts(true)).is_err());
+    }
+
+    #[test]
+    fn artifacts_scans_a_renamed_text_file_with_a_document_extension_raw() {
+        let (project, dist) = artifact_project();
+        let mut text = format!("const k=\"{}\";\n", synthetic_openai_key());
+        text.push_str(&"x".repeat(2 * 1024 * 1024));
+        fs::write(dist.join("notes.pdf"), text).unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            secret_files(&res).contains(&"dist/notes.pdf".to_string()),
+            "{:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn custom_include_alone_still_describes_the_default_excludes() {
+        let (project, dist) = artifact_project();
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\ninclude = [\"src/**\", \"dist/**\"]\n",
+        )
+        .unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert!(
+            res.findings[0]
+                .message
+                .contains("The defaults exclude dist/")
+        );
+    }
+
+    #[test]
+    fn include_miss_alone_does_not_blame_the_default_excludes() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\ninclude = [\"src/**\"]\n",
+        )
+        .unwrap();
+        let docs = project.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("notes.txt"), "hello\n").unwrap();
+        let res = scan_path(
+            &docs,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        let message = &res.findings[0].message;
+        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+        assert!(!message.contains("The defaults exclude"), "{message}");
+        assert!(!message.contains("ignored by Git"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifacts_directory_scan_reports_unread_symlinked_files() {
+        let (project, dist) = artifact_project();
+        let outside = project.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(
+            outside.join("secret.js"),
+            format!("const k=\"{}\";\n", synthetic_openai_key()),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.js"), dist.join("link.js")).unwrap();
+        let opts = |artifacts, follow_symlinks| ScanOptions {
+            policy_root: Some(project.path().to_path_buf()),
+            artifacts,
+            follow_symlinks,
+            ..ScanOptions::default()
+        };
+        let skipped = |res: &ScanResult| -> Vec<String> {
+            res.findings
+                .iter()
+                .filter(|f| f.rule_id == "scan.symlink_skipped")
+                .map(|f| format!("{}: {}", f.file, f.message))
+                .collect()
+        };
+
+        let res = scan_path(&dist, opts(true, false)).unwrap();
+        let notes = skipped(&res);
+        assert_eq!(notes.len(), 1, "{:?}", res.findings);
+        assert!(notes[0].starts_with("dist: Skipped: 1 symlinked file(s)"));
+        assert!(!res.scanned_paths.iter().any(|p| p.contains("link.js")));
+
+        // Followed links are read, so there is nothing to report.
+        let res = scan_path(&dist, opts(true, true)).unwrap();
+        assert!(skipped(&res).is_empty(), "{:?}", res.findings);
+        // A plain scan keeps skipping links without a finding.
+        let res = scan_path(project.path(), opts(false, false)).unwrap();
+        assert!(skipped(&res).is_empty(), "{:?}", res.findings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlinks_are_not_reported_as_unfollowed_files() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        let root = project.path().join("links");
+        fs::create_dir_all(root.join("dir")).unwrap();
+        std::os::unix::fs::symlink(project.path().join("missing"), root.join("broken")).unwrap();
+        std::os::unix::fs::symlink(root.join("dir"), root.join("to-dir")).unwrap();
+        let res = scan_path(
+            &root,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(res.findings.is_empty(), "{:?}", res.findings);
+    }
+
+    #[test]
+    fn many_empty_directories_are_not_reported_as_ignored() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        let root = project.path().join("empty");
+        for i in 0..(IGNORED_FILES_PROBE_LIMIT + 50) {
+            fs::create_dir_all(root.join(format!("d{i}"))).unwrap();
+        }
+        let res = scan_path(
+            &root,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(res.findings.is_empty(), "{:?}", res.findings);
+    }
+
+    #[test]
+    fn tracked_excluded_files_are_counted_once() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        let root = project.path().join("pkg");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "x\n").unwrap();
+        fs::write(root.join("b.txt"), "y\n").unwrap();
+        git_ok(project.path(), &["add", "pkg"]);
+        let mut calls = 0usize;
+        let listing = list_files_with_ignore(&root, false, true, &[], |_| {
+            calls += 1;
+            false
+        });
+        assert!(listing.files.is_empty());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn gitignored_and_excluded_build_output_names_git_and_suggests_artifacts() {
+        let (project, dist) = artifact_project();
+        fs::write(project.path().join(".gitignore"), "dist/*\n").unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        let message = &res.findings[0].message;
+        assert!(
+            message.contains("include/exclude patterns or is ignored by Git"),
+            "{message}"
+        );
+        assert!(message.contains("--artifacts"), "{message}");
+    }
+
+    #[test]
+    fn media_only_target_does_not_suggest_artifacts() {
+        let project = tempfile::tempdir().unwrap();
+        let images = project.path().join("images");
+        fs::create_dir(&images).unwrap();
+        fs::write(images.join("logo.png"), "x").unwrap();
+        let opts = || ScanOptions {
+            policy_root: Some(project.path().to_path_buf()),
+            ..ScanOptions::default()
+        };
+        for target in [images.clone(), images.join("logo.png")] {
+            let res = scan_path(&target, opts()).unwrap();
+            assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+            assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+            assert!(
+                !res.findings[0].message.contains("--artifacts"),
+                "{}",
+                res.findings[0].message
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifacts_follow_symlinks_file_target_is_matched_by_link_name() {
+        let (project, dist) = artifact_project();
+        let vendor = project.path().join("node_modules/lib");
+        fs::create_dir_all(&vendor).unwrap();
+        fs::write(
+            vendor.join("vendor.js"),
+            format!("const k=\"{}\";\n", synthetic_openai_key()),
+        )
+        .unwrap();
+        let link = dist.join("vendor.js");
+        std::os::unix::fs::symlink(vendor.join("vendor.js"), &link).unwrap();
+        let res = scan_path(
+            &link,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                follow_symlinks: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!secret_files(&res).is_empty(), "{:?}", res.findings);
+    }
+
+    #[test]
+    fn read_budget_caps_a_permit_and_returns_it_on_drop() {
+        let budget = ReadBudget::new(READ_BUDGET_BYTES);
+        {
+            let whole = budget.acquire(u64::MAX);
+            assert_eq!(whole.bytes, READ_BUDGET_BYTES);
+            assert_eq!(*budget.available.lock().unwrap(), 0);
+        }
+        let a = budget.acquire(10);
+        let b = budget.acquire(20);
+        assert_eq!(*budget.available.lock().unwrap(), READ_BUDGET_BYTES - 30);
+        drop((a, b));
+        assert_eq!(*budget.available.lock().unwrap(), READ_BUDGET_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_holding_only_unfollowed_symlinks_reports_target_excluded() {
+        let (project, _dist) = artifact_project();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("real.js"), "x\n").unwrap();
+        let links = project.path().join("links");
+        fs::create_dir(&links).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("real.js"), links.join("app.js")).unwrap();
+        let res = scan_path(
+            &links,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+        assert!(
+            res.findings[0]
+                .message
+                .contains("is a symlink that is not followed"),
+            "{}",
+            res.findings[0].message
+        );
+    }
+
+    #[test]
+    fn prunable_dir_names_only_accepts_literal_any_depth_dirs() {
+        let patterns: Vec<String> = [
+            "**/node_modules/**",
+            "**/.git/**",
+            "dist/**",
+            "**/*.png",
+            "**/vendor*/**",
+            "**/a/b/**",
+            "**//**",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+        assert_eq!(prunable_dir_names(&patterns), ["node_modules", ".git"]);
+    }
+
+    #[test]
+    fn artifacts_mode_matches_artifact_exclude_relative_to_target() {
+        let (project, dist) = artifact_project();
+        // `exclude` would hide dist/ entirely; artifacts mode ignores it and
+        // applies `artifact_exclude` relative to the scanned directory.
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\nexclude = [\"dist/**\"]\nartifact_exclude = [\"**/*.map\"]\n",
+        )
+        .unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(secret_files(&res), ["dist/assets/app.js"]);
     }
 
     #[cfg(unix)]

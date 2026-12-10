@@ -21,6 +21,9 @@ To lead the release with hand-written notes, add `docs/release-notes/vX.Y.Z.md`
 (CLI) or `docs/release-notes/desktop-vX.Y.Z.md` (desktop) in the bump PR. The
 publish job puts them above the generated install and change lists. Write them
 whenever a release changes behavior for existing users.
+If `docs/release-notes/unreleased.md` exists, it holds the notes drafted
+since the last release: rename it to `vX.Y.Z.md` in the bump PR. The publish
+job only reads `<tag>.md`, so notes left in `unreleased.md` do not ship.
 Historical statements — e.g. the `desktop-v0.6.0` signing milestone in
 README.md and docs/installation.md — carry a `<!-- shk-version-pin -->` marker
 that bump-version respects; pin any new sentence that names a past release.

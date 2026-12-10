@@ -145,7 +145,8 @@ trusted publishing.
    release changes behavior for existing users, add
    `docs/release-notes/vX.Y.Z.md`; the publish job puts it above the generated
    release body. Delete the file once the release ships; the GitHub Release
-   keeps it.
+   keeps it. Draft the next release's notes in `docs/release-notes/unreleased.md`
+   and rename that file to `vX.Y.Z.md` in the version-bump PR.
 2. Run `.github/scripts/release/test.sh` locally or rely on the CI
    `release-scripts` job. After a cargo-dist bump, `DIST_VERSION` in
    `release.yml` must match `cargo-dist-version` in `dist-workspace.toml`, and

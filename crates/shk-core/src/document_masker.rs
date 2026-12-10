@@ -392,6 +392,20 @@ pub(crate) fn copy_entry_bounded<W: Write>(
     Ok(())
 }
 
+/// Whether `extract_document_text_entries` would treat `bytes` at `path` as
+/// a document: a `.docx` / `.xlsx` / `.pptx` path holding a zip archive, or
+/// a `.pdf` path holding a PDF header. A renamed text file is not one.
+pub fn looks_like_document(path: &str, bytes: &[u8]) -> bool {
+    if OoxmlFormat::from_path(path).is_some() {
+        return bytes.starts_with(b"PK\x03\x04");
+    }
+    // PDF readers accept the header anywhere in the first kilobyte.
+    is_pdf_path(path)
+        && bytes[..bytes.len().min(1024)]
+            .windows(5)
+            .any(|w| w == b"%PDF-")
+}
+
 fn is_pdf_path(path: &str) -> bool {
     Path::new(path)
         .extension()

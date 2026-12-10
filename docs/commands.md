@@ -323,6 +323,7 @@ shk scan . --verbose
 shk scan . --fail-on medium
 shk scan . --include-binary
 shk scan . --follow-symlinks
+shk scan --artifacts dist
 shk scan --staged
 shk scan . --changed-since origin/main
 shk scan --git-history
@@ -345,6 +346,7 @@ Options:
 | `--fail-on <severity>` | Override the configured failure threshold. Valid values: `info`, `low`, `medium`, `high`, `critical`. |
 | `--include-binary` | Scan binary-looking files instead of reporting `scan.binary_skipped` info findings. |
 | `--follow-symlinks` | Follow symlinks during traversal. |
+| `--artifacts` | Scan build output (bundles, source maps) for secrets embedded at build time. See [Scanning build output](#scanning-build-output). Cannot be combined with `--staged`, `--changed-since`, `--git-history` (or its `--preview`, `--ref`, `--since`, `--max-commits` options), or `--hook-mode`. |
 | `--staged` | Scan Git-staged files. Intended for pre-commit usage. |
 | `--changed-since <rev>` | Scan files changed on the current branch since the merge base with `<rev>`, using `git diff <rev>...HEAD`. Intended for PR/CI scans. |
 | `--git-history` | Scan committed Git history reachable from refs. Reports paths as `<commit>:<path>`. |
@@ -359,6 +361,7 @@ Traversal notes:
 - Hidden files and directories (`.env`, `.envrc`, `.npmrc`, …) are scanned. The `.git` directory itself is always skipped.
 - `.gitignore` and `.git/info/exclude` rules are honored inside Git repositories for untracked files. Because `shk doctor` recommends keeping `.env` in `.gitignore`, a gitignored, untracked `.env` in a Git repository is not part of a directory scan — pass it explicitly (`shk scan .env`) to scan it anyway.
 - A file that Git tracks is scanned even when a `.gitignore` rule matches it (`git add -f`). The tracked files come from `git ls-files`; when Git is unavailable or the listing fails, only the ignore rules apply. Tracked files with non-UTF-8 names and the contents of submodules are not added this way. `.ignore` files (a ripgrep convention) are not honored: the scanned tree cannot switch the scan off with one. Use `[scan].exclude` in `shk.toml` to leave paths out.
+- When every file in a scan target is left out, by `[scan]` include/exclude patterns (for example `shk scan dist` under the default excludes) or, for a directory target, by Git ignore rules or symlinks that are not followed, the scan reports an info finding `scan.target_excluded` instead of a bare "No findings.". The message names every cause, and an excluded file target is not listed in `scanned_paths`. It is shown without `--verbose`. JSON includes it in `findings`. SARIF reports it as `level: note` with security-severity `0.0`. It fails the scan only with `--fail-on info` (or `scan_fail_on = "info"`). `--hook-mode`, `--staged`, `--changed-since`, and `--git-history` do not emit it. Hook mode still scans the contents of an excluded path and still blocks when that content meets the hook threshold.
 - With `--follow-symlinks` (or `[scan].follow_symlinks`), a symlink to a directory above the scan root is a filesystem loop. `shk` reports `scan.walk_error` and does not descend into it, so the scan does not continue through that link into the rest of the filesystem. A symlink to a directory outside the root that does not contain the root is still followed.
 
 `--git-history` scans committed blobs from Git history, not the working tree or index. By default it uses `git log --all`, so local branches, tags, and remote-tracking refs are considered. Deleted secrets can still be detected because the older blob is read from the commit where the file existed. Uncommitted changes and unreachable objects are not scanned.
@@ -380,6 +383,27 @@ Exit codes:
 | `0` | No findings at or above the active threshold, audit mode reported findings, or command completed successfully. |
 | `1` | Scan findings met or exceeded the active threshold. |
 | `2` | Blocking AI pre-hook triggered, or a scan runtime or configuration error occurred. |
+
+### Scanning build output
+
+A regular scan leaves build output out: the default excludes cover `dist/`, `build/`, and `coverage/` at the project root, build directories are usually gitignored, and bundles often exceed the 1 MiB file limit (nested build directories such as `packages/web/dist/` are scanned, but large bundles there are skipped as `scan.file_too_large`). Secrets that a bundler inlined into shipped JavaScript or into a source map's `sourcesContent` are therefore not checked. Run a separate scan of the build output after the build:
+
+```bash
+npm run build
+shk scan --artifacts dist
+```
+
+With `--artifacts`:
+
+- `.gitignore`, `.git/info/exclude`, global Git excludes, and `.ignore` files are not honored. A `shk.toml` inside the build directory is not loaded unless that directory is the policy root.
+- `[scan].include` and `[scan].exclude` do not apply. `[scan].artifact_exclude` is used instead and is matched against paths relative to the scanned directory (by default `.git/`, `node_modules/`, media, and fonts are left out). Directories named by a pattern of the form `**/<name>/**`, such as `**/node_modules/**`, are not descended into. A file target (`shk scan --artifacts dist/app.js`) is matched by its file name, as a scan of its directory would match it; its findings are still reported as `dist/app.js`.
+- The per-file size limit is `[scan].artifact_max_file_size_bytes` (32 MiB by default, 128 MiB cap) instead of `max_file_size_bytes`, or `max_file_size_bytes` when that is larger, never above the 128 MiB cap. `0` uses the default. A value above 134217728 is clamped. Either case adds a low finding `policy.artifact_max_file_size_bytes`. A file over the limit is `scan.file_too_large`, and the message names the key that set the limit. Office and PDF documents keep the regular `max_file_size_bytes`, because text extraction can use far more memory than the file's size; larger ones are `scan.file_too_large`.
+- Symlinks inside the tree are not followed unless `--follow-symlinks`. When a directory scan leaves symlinked files unread, it reports one info `scan.symlink_skipped` for the directory with their count. Naming a symlink file whose target is outside that file's directory reports info `scan.symlink_skipped` for the link (not listed in `scanned_paths`) and does not read it. A symlink in PATH itself, the directory or a parent directory of a file target, is canonicalized and followed, the same way `shk scan` canonicalizes any target.
+- Allowlist entries, inline suppressions, thresholds, and finding paths are unchanged: paths are still reported relative to the project root, such as `dist/assets/index.js`.
+
+`shk scan --artifacts .` scans the whole tree, build output included, without honoring `.gitignore`, so other ignored directories (for example a Rust `target/`) are read too. Point `--artifacts` at the build directory where you can.
+
+Context lines in JSON output are redacted and cut to 200 characters, so a minified bundle does not copy whole multi-megabyte lines into the report. A line up to 32 KiB is redacted in full. For a longer line only the start is redacted, cut at a separator, and it is shown only when a 16 KiB and a 32 KiB start give the same display; otherwise it is shown as `[REDACTED: long line]`. A reported match of 16 KiB or more on such a line is redacted by its position, so a value that only matches past the start is not shown.
 
 ## `shk allowlist suggest`
 
