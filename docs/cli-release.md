@@ -144,7 +144,8 @@ trusted publishing.
 1. Update versions with `cargo run -p xtask -- bump-version X.Y.Z`. When the
    release changes behavior for existing users, add
    `docs/release-notes/vX.Y.Z.md`; the publish job puts it above the generated
-   release body.
+   release body. Delete the file once the release ships; the GitHub Release
+   keeps it.
 2. Run `.github/scripts/release/test.sh` locally or rely on the CI
    `release-scripts` job. After a cargo-dist bump, `DIST_VERSION` in
    `release.yml` must match `cargo-dist-version` in `dist-workspace.toml`, and
