@@ -366,7 +366,7 @@ fn uses_default_patterns(policy: &Policy, artifacts: bool) -> bool {
     if artifacts {
         policy.scan.artifact_exclude.is_none()
     } else {
-        policy.scan.include.is_none() && policy.scan.exclude.is_none()
+        policy.scan.exclude.is_none()
     }
 }
 
@@ -778,7 +778,17 @@ fn scan_one_path(
         return Ok(ScanChunk::skipped(f));
     }
     let _permit = prepared.read_budget.acquire(meta.len());
-    let bytes = match fs::read(&full) {
+    // Read at most one byte past the limit: a file still being written (a
+    // bundler running alongside) must not be loaded whole after it passed
+    // the size check above.
+    let read = fs::File::open(&full).and_then(|file| {
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(prepared.file_size_limit.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(err) => {
             let f = vec![skipped_finding(
@@ -950,7 +960,7 @@ fn scan_document_bytes(
     // than the file's size, so documents keep the regular limit even when
     // `--artifacts` raised the limit for other files.
     let regular_limit = prepared.policy.scan.max_file_size_bytes;
-    if bytes.len() as u64 > regular_limit && document_masker::is_document_path(scan_rel) {
+    if bytes.len() as u64 > regular_limit && document_masker::looks_like_document(scan_rel, bytes) {
         return Ok(Some(ScanChunk::skipped(vec![skipped_finding(
             "scan.file_too_large",
             display_rel.to_string(),
@@ -1507,7 +1517,9 @@ fn file_walker(
 #[derive(Default)]
 struct IgnoredFilesProbe {
     /// A file the path filters accept, so Git ignore rules hid it.
-    accepted: bool,
+    accepted: Option<PathBuf>,
+    /// The probe stopped at [`IGNORED_FILES_PROBE_LIMIT`] entries.
+    truncated: bool,
     /// A file the path filters reject.
     rejected: bool,
 }
@@ -1535,6 +1547,7 @@ fn probe_ignored_files(
     for entry in walk {
         visited += 1;
         if visited > IGNORED_FILES_PROBE_LIMIT {
+            probe.truncated = true;
             break;
         }
         let Ok(entry) = entry else { continue };
@@ -1542,7 +1555,7 @@ fn probe_ignored_files(
             continue;
         }
         if keep(entry.path()) {
-            probe.accepted = true;
+            probe.accepted = Some(entry.into_path());
             break;
         }
         probe.rejected = true;
@@ -1728,10 +1741,12 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
     let mut filtered_out = 0usize;
     // For a plain scan that ends up empty: would `--artifacts` have scanned
     // one of the files the patterns left out? Only then is it suggested.
+    // `artifact_exclude` only matters to `--artifacts`: a bad glob there
+    // drops the hint instead of failing a plain scan.
     let artifact_filters = if opts.artifacts {
         None
     } else {
-        Some(PathFilters::for_artifacts(&policy)?)
+        PathFilters::for_artifacts(&policy).ok()
     };
     let mut artifacts_would_scan = false;
     let listing = list_files_with_ignore(
@@ -1766,11 +1781,20 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             patterns: filtered_out > 0 || listing.pruned_dirs > 0 || probe.rejected,
             artifacts: opts.artifacts,
             default_patterns: uses_default_patterns(&policy, opts.artifacts),
-            // Only a file the probe saw proves Git ignore rules hid it; a probe
-            // cut short claims nothing.
-            gitignore: probe.accepted,
-            // A file Git hid from a plain scan is read by `--artifacts`.
-            artifacts_would_scan: artifacts_would_scan || probe.accepted,
+            // A file the probe accepted proves Git ignore rules hid it. So
+            // does a probe cut short when the regular walk saw no file at
+            // all: everything it walked past was hidden by Git.
+            gitignore: probe.accepted.is_some()
+                || (probe.truncated && filtered_out == 0 && listing.pruned_dirs == 0),
+            // A file Git hid from a plain scan is read by `--artifacts` unless
+            // `artifact_exclude` drops it too.
+            artifacts_would_scan: artifacts_would_scan
+                || probe.accepted.as_deref().is_some_and(|full| {
+                    artifact_filters
+                        .as_ref()
+                        .is_some_and(|af| af.allows(&rel_normalized(full, &scan_root)))
+                })
+                || (probe.truncated && filtered_out == 0),
             symlinks: listing.skipped_symlinks > 0,
         };
         if why.any() {
@@ -2749,6 +2773,73 @@ mod tests {
         assert!(
             skip.message
                 .contains("document exceeds max_file_size_bytes")
+        );
+    }
+
+    #[test]
+    fn bad_artifact_exclude_glob_does_not_break_plain_scans() {
+        let (project, dist) = artifact_project();
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\nartifact_exclude = [\"a/{b\"]\n",
+        )
+        .unwrap();
+        let opts = |artifacts| ScanOptions {
+            policy_root: Some(project.path().to_path_buf()),
+            artifacts,
+            ..ScanOptions::default()
+        };
+        // Plain scans never use artifact_exclude: dist is reported as
+        // excluded, just without the --artifacts hint.
+        let res = scan_path(&dist, opts(false)).unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+        assert!(scan_path(&dist, opts(true)).is_err());
+    }
+
+    #[test]
+    fn artifacts_scans_a_renamed_text_file_with_a_document_extension_raw() {
+        let (project, dist) = artifact_project();
+        let mut text = format!("const k=\"{}\";\n", synthetic_openai_key());
+        text.push_str(&"x".repeat(2 * 1024 * 1024));
+        fs::write(dist.join("notes.pdf"), text).unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            secret_files(&res).contains(&"dist/notes.pdf".to_string()),
+            "{:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn custom_include_alone_still_describes_the_default_excludes() {
+        let (project, dist) = artifact_project();
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\ninclude = [\"src/**\", \"dist/**\"]\n",
+        )
+        .unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert!(
+            res.findings[0]
+                .message
+                .contains("The defaults exclude dist/")
         );
     }
 
