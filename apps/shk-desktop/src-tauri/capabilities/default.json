@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default desktop app permissions",
+  "description": "Default desktop app permissions. core:default includes path and tray commands this app does not call. The deny entries remove that IPC: there is no bundled sidecar, and there is no tray icon.",
   "windows": ["main"],
   "permissions": [
     "core:default",
@@ -10,6 +10,23 @@
     "dialog:allow-save",
     "notification:allow-notify",
     "process:allow-restart",
-    "updater:default"
+    "updater:default",
+    "core:path:deny-resolve-external-bin",
+    "core:tray:deny-get-by-id",
+    "core:tray:deny-new",
+    "core:tray:deny-remove-by-id",
+    "core:tray:deny-set-icon",
+    "core:tray:deny-set-icon-as-template",
+    "core:tray:deny-set-icon-templated",
+    "core:tray:deny-set-icon-with-as-template",
+    "core:tray:deny-set-menu",
+    "core:tray:deny-set-native-icon",
+    "core:tray:deny-set-show-menu-on-left-click",
+    "core:tray:deny-set-show-menu-on-right-click",
+    "core:tray:deny-set-temp-dir-path",
+    "core:tray:deny-set-title",
+    "core:tray:deny-set-tooltip",
+    "core:tray:deny-set-visible",
+    "core:tray:deny-show-menu"
   ]
 }
