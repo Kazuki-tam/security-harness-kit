@@ -454,8 +454,10 @@ struct PreparedScan<'a> {
 const READ_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
 /// A counting semaphore over bytes: a file waits until its size (capped at
-/// the whole budget) is free, so small files never wait on each other and
-/// large ones are scanned a few at a time.
+/// the whole budget) is free, so large files are scanned a few at a time.
+/// Small files wait only while large ones hold the budget. Permits use the
+/// size seen before the read: a file that grows meanwhile (or reports size
+/// 0, like `/proc` files) can read up to the size limit beyond its permit.
 struct ReadBudget {
     capacity: u64,
     available: std::sync::Mutex<u64>,
@@ -1736,6 +1738,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             drop(prepared);
             let mut findings = expired;
             let artifacts_would_scan = !opts.artifacts
+                && filters.excludes(&filter_rel)
                 && target.file_name().is_some_and(|name| {
                     PathFilters::for_artifacts(&policy)
                         .is_ok_and(|f| f.allows(&name.to_string_lossy()))
@@ -1803,11 +1806,14 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
     // Did an exclude pattern (rather than a missing include) reject a file?
     let mut exclude_matched = false;
     let mut note_rejected = |full: &Path| {
-        let rel = rel_normalized(full, &filter_root);
-        if !exclude_matched {
-            exclude_matched = filters.excludes(&rel);
-        }
-        if !artifacts_would_scan && let Some(af) = &artifact_filters {
+        // A file that only missed `include` is not build output that
+        // `--artifacts` was made for, so it does not prompt the hint.
+        let excluded = filters.excludes(&rel_normalized(full, &filter_root));
+        exclude_matched |= excluded;
+        if excluded
+            && !artifacts_would_scan
+            && let Some(af) = &artifact_filters
+        {
             artifacts_would_scan = af.allows(&rel_normalized(full, &scan_root));
         }
     };
