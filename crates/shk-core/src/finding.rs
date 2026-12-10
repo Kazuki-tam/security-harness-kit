@@ -2,9 +2,7 @@ use crate::custom_rules::{CompiledCustomRule, CustomMatch};
 use crate::policy::Severity;
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
-use shk_rules::{
-    DISPLAY_LINE_CHARS, Kind, RuleEngineConfig, redact_line_untruncated, truncate_for_display,
-};
+use shk_rules::{Kind, RuleEngineConfig, redact_line_untruncated, truncate_for_display};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
@@ -252,16 +250,15 @@ fn context_lines<'c>(
 const CONTEXT_REDACTION_WINDOW: usize = 16 * 1024;
 
 /// The prefix of `line` that is redacted for display: the whole line up to
-/// [`CONTEXT_REDACTION_WINDOW`] bytes, otherwise cut just after the last
-/// separator (whitespace, quote, or JSON/JS punctuation) inside the window,
-/// so the cut never splits a token such as a key, JWT, or email address.
-/// `None` when the second half of the window holds no separator: such a
-/// line is not shown at all.
-fn context_window(line: &str) -> Option<&str> {
-    if line.len() <= CONTEXT_REDACTION_WINDOW {
+/// `limit` bytes, otherwise cut just after the last separator (whitespace,
+/// quote, or JSON/JS punctuation) inside the first `limit` bytes, so the cut
+/// does not split a token such as a key, JWT, or email address. `None` when
+/// the second half of that span holds no separator.
+fn context_window(line: &str, limit: usize) -> Option<&str> {
+    if line.len() <= limit {
         return Some(line);
     }
-    let window = &line.as_bytes()[..CONTEXT_REDACTION_WINDOW];
+    let window = &line.as_bytes()[..limit];
     let cut = window.iter().rposition(|b| {
         b.is_ascii_whitespace()
             || matches!(
@@ -281,7 +278,7 @@ fn context_window(line: &str) -> Option<&str> {
             )
     })?;
     // Separators are ASCII, so `cut + 1` is a char boundary.
-    (cut >= CONTEXT_REDACTION_WINDOW / 2).then(|| &line[..=cut])
+    (cut >= limit / 2).then(|| &line[..=cut])
 }
 
 /// Shown in place of a context line too long to redact for display.
@@ -305,20 +302,27 @@ fn sanitized_context(
                 // Display keeps only the first DISPLAY_LINE_CHARS characters,
                 // so a minified multi-megabyte line is redacted over a
                 // bounded prefix instead of in full for every finding.
-                let Some(window) = context_window(line) else {
-                    return LONG_LINE_PLACEHOLDER.to_string();
+                let render = |limit: usize| -> Option<String> {
+                    let window = context_window(line, limit)?;
+                    let guarded = guard.redact_line(line_start, window);
+                    let redacted = redact_line_untruncated(&guarded, cfg);
+                    Some(truncate_for_display(
+                        crate::custom_rules::redact_line_for_display(&redacted, custom_rules),
+                    ))
                 };
-                let guarded = guard.redact_line(line_start, window);
-                let redacted = redact_line_untruncated(&guarded, cfg);
-                let redacted =
-                    crate::custom_rules::redact_line_for_display(&redacted, custom_rules);
-                // When redactions shrink a cut window so far that the display
-                // would reach the cut, show nothing rather than reason about
-                // what lies past it.
-                if window.len() < line.len() && redacted.chars().count() <= DISPLAY_LINE_CHARS {
-                    return LONG_LINE_PLACEHOLDER.to_string();
+                let wide = 2 * CONTEXT_REDACTION_WINDOW;
+                if line.len() <= wide {
+                    // Short enough to redact in full.
+                    return render(wide).unwrap_or_else(|| LONG_LINE_PLACEHOLDER.into());
                 }
-                truncate_for_display(redacted)
+                // A value cut in two at a window's end no longer matches its
+                // rule. If the display reached it, doubling the window would
+                // redact it and change the display; only a display that both
+                // windows agree on is shown.
+                match (render(CONTEXT_REDACTION_WINDOW), render(wide)) {
+                    (Some(narrow), Some(wider)) if narrow == wider => narrow,
+                    _ => LONG_LINE_PLACEHOLDER.to_string(),
+                }
             })
             .collect()
     };
@@ -480,14 +484,15 @@ mod tests {
 
     #[test]
     fn context_window_cuts_after_a_separator_or_gives_up() {
-        assert_eq!(context_window("short"), Some("short"));
+        let w = CONTEXT_REDACTION_WINDOW;
+        assert_eq!(context_window("short", w), Some("short"));
         // No separator at all: the line is not shown.
-        assert_eq!(context_window(&"é".repeat(CONTEXT_REDACTION_WINDOW)), None);
+        assert_eq!(context_window(&"é".repeat(w), w), None);
         let line = format!("{}, {}", "a".repeat(10_000), "b".repeat(20_000));
-        assert_eq!(context_window(&line), Some(&line[..=10_001]));
+        assert_eq!(context_window(&line, w), Some(&line[..=10_001]));
         // A separator only in the first half of the window is too early.
         let line = format!("{}, {}", "a".repeat(100), "b".repeat(20_000));
-        assert_eq!(context_window(&line), None);
+        assert_eq!(context_window(&line, w), None);
     }
 
     #[test]

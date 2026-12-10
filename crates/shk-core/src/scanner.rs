@@ -346,6 +346,8 @@ struct TargetExclusion {
     patterns: bool,
     /// The scan ran with `--artifacts`.
     artifacts: bool,
+    /// The exclude list in effect is the built-in default.
+    default_patterns: bool,
     /// Git ignore rules hid files (directory targets only).
     gitignore: bool,
     /// Symlinks were skipped because `follow_symlinks` is off.
@@ -355,6 +357,16 @@ struct TargetExclusion {
 impl TargetExclusion {
     fn any(self) -> bool {
         self.patterns || self.gitignore || self.symlinks
+    }
+}
+
+/// Whether the include/exclude (or, for artifacts, `artifact_exclude`) lists
+/// in effect are the built-in defaults.
+fn uses_default_patterns(policy: &Policy, artifacts: bool) -> bool {
+    if artifacts {
+        policy.scan.artifact_exclude.is_none()
+    } else {
+        policy.scan.include.is_none() && policy.scan.exclude.is_none()
     }
 }
 
@@ -379,7 +391,7 @@ fn target_excluded_finding(rel: String, why: TargetExclusion) -> Finding {
         "Not scanned: every file in the target {}.",
         causes.join(" or ")
     );
-    if why.patterns {
+    if why.patterns && why.default_patterns {
         message.push_str(if why.artifacts {
             " The defaults exclude .git/, node_modules/, and media and font files."
         } else {
@@ -505,6 +517,17 @@ impl<'a> PreparedScan<'a> {
             size_limit_key: "max_file_size_bytes",
             read_budget: ReadBudget::new(READ_BUDGET_BYTES),
         })
+    }
+
+    /// Names `artifact_max_file_size_bytes` in size skips when, in
+    /// artifacts mode, that key (not a larger `max_file_size_bytes`) set the
+    /// limit.
+    fn for_mode(mut self, opts: &ScanOptions) -> Self {
+        let scan = &self.policy.scan;
+        if opts.artifacts && scan.max_file_size_bytes == scan.artifact_max_file_size_bytes {
+            self.size_limit_key = "artifact_max_file_size_bytes";
+        }
+        self
     }
 
     fn exceeds_size_limit(&self, size: u64) -> bool {
@@ -1015,11 +1038,7 @@ pub fn scan_parts(root: &Path, parts: &[ScanPart<'_>], opts: ScanOptions) -> Res
 
     let mut expired = flag_warnings;
     expired.extend(suppression::expired_allowlist_warnings(&policy.allowlist));
-    let mut prepared = PreparedScan::new(&policy)?;
-    if opts.artifacts && policy.scan.max_file_size_bytes == policy.scan.artifact_max_file_size_bytes
-    {
-        prepared.size_limit_key = "artifact_max_file_size_bytes";
-    }
+    let prepared = PreparedScan::new(&policy)?.for_mode(&opts);
     let mut findings = Vec::new();
     let mut suppressed = 0;
     let mut deduplicated = 0;
@@ -1117,10 +1136,7 @@ fn scan_git_rel_paths(
     let filters = PathFilters::from_policy(&policy)?;
     let include_context = opts.include_context || opts.json;
     findings.extend(suppression::expired_allowlist_warnings(&policy.allowlist));
-    let mut prepared = PreparedScan::new(&policy)?;
-    if opts.artifacts {
-        prepared.size_limit_key = "artifact_max_file_size_bytes";
-    }
+    let prepared = PreparedScan::new(&policy)?.for_mode(opts);
     let filtered_paths: Vec<PathBuf> = paths
         .into_iter()
         .filter(|p| {
@@ -1178,10 +1194,7 @@ pub fn scan_git_history(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
     findings.extend(suppression::expired_allowlist_warnings(
         &selection.policy.allowlist,
     ));
-    let mut prepared = PreparedScan::new(&selection.policy)?;
-    if opts.artifacts {
-        prepared.size_limit_key = "artifact_max_file_size_bytes";
-    }
+    let prepared = PreparedScan::new(&selection.policy)?.for_mode(&opts);
     let scanned: Vec<String> = selection
         .filtered_blobs
         .iter()
@@ -1465,8 +1478,6 @@ struct IgnoredFilesProbe {
     accepted: bool,
     /// A file the path filters reject.
     rejected: bool,
-    /// The probe stopped at [`IGNORED_FILES_PROBE_LIMIT`] without an answer.
-    truncated: bool,
 }
 
 /// Entries an [`IgnoredFilesProbe`] visits before it settles for what it has
@@ -1492,7 +1503,6 @@ fn probe_ignored_files(
     for entry in walk {
         visited += 1;
         if visited > IGNORED_FILES_PROBE_LIMIT {
-            probe.truncated = true;
             break;
         }
         let Ok(entry) = entry else { continue };
@@ -1567,10 +1577,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
     let mut deduplicated_total = 0u64;
     let mut expired = flag_warnings;
     expired.extend(suppression::expired_allowlist_warnings(&policy.allowlist));
-    let mut prepared = PreparedScan::with_suppressions(&policy, !opts.sensitive_check)?;
-    if opts.artifacts {
-        prepared.size_limit_key = "artifact_max_file_size_bytes";
-    }
+    let prepared = PreparedScan::with_suppressions(&policy, !opts.sensitive_check)?.for_mode(&opts);
 
     if target.is_file() {
         let abs_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
@@ -1631,12 +1638,13 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             let why = TargetExclusion {
                 patterns: true,
                 artifacts: opts.artifacts,
+                default_patterns: uses_default_patterns(&policy, opts.artifacts),
                 ..TargetExclusion::default()
             };
-            findings.push(target_excluded_finding(rel_s.clone(), why));
+            findings.push(target_excluded_finding(rel_s, why));
             return Ok(ScanResult {
                 findings,
-                scanned_paths: vec![rel_s],
+                scanned_paths: Vec::new(),
                 policy,
                 policy_path,
                 exit_threshold,
@@ -1703,8 +1711,10 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         let why = TargetExclusion {
             patterns: filtered_out > 0 || listing.pruned_dirs > 0 || probe.rejected,
             artifacts: opts.artifacts,
-            // A probe cut short cannot rule Git ignore rules out.
-            gitignore: probe.accepted || probe.truncated,
+            default_patterns: uses_default_patterns(&policy, opts.artifacts),
+            // Only a file the probe saw proves Git ignore rules hid it; a probe
+            // cut short claims nothing.
+            gitignore: probe.accepted,
             symlinks: listing.skipped_symlinks > 0,
         };
         if why.any() {
@@ -2164,6 +2174,11 @@ mod tests {
         .unwrap();
         assert_eq!(single.findings.len(), 1);
         assert_eq!(single.findings[0].rule_id, "scan.target_excluded");
+        assert!(
+            single.scanned_paths.is_empty(),
+            "{:?}",
+            single.scanned_paths
+        );
     }
 
     #[test]
@@ -2260,6 +2275,8 @@ mod tests {
         assert_eq!(finding.rule_id, "scan.target_excluded");
         assert!(finding.message.contains("artifact_exclude"));
         assert!(!finding.message.contains("--artifacts"));
+        // A custom list, so the built-in defaults are not described.
+        assert!(!finding.message.contains("The defaults"));
     }
 
     #[test]
@@ -2591,6 +2608,28 @@ mod tests {
         let mut policy = Policy::default();
         apply_scan_flag_overrides(&mut policy, &opts);
         assert_eq!(policy.scan.max_file_size_bytes, 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn size_skip_names_the_key_that_set_the_limit() {
+        let mut policy = Policy::default();
+        policy.scan.max_file_size_bytes = 64 * 1024 * 1024;
+        let opts = ScanOptions {
+            artifacts: true,
+            ..ScanOptions::default()
+        };
+        apply_scan_flag_overrides(&mut policy, &opts);
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(prepared.size_limit_key, "max_file_size_bytes");
+
+        let mut policy = Policy::default();
+        apply_scan_flag_overrides(&mut policy, &opts);
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(prepared.size_limit_key, "artifact_max_file_size_bytes");
+        let plain = PreparedScan::new(&policy)
+            .unwrap()
+            .for_mode(&ScanOptions::default());
+        assert_eq!(plain.size_limit_key, "max_file_size_bytes");
     }
 
     #[test]
