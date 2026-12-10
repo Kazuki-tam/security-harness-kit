@@ -2936,7 +2936,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg(unix)]
     #[test]
     fn artifacts_directory_scan_reports_unread_symlinked_files() {
         let (project, dist) = artifact_project();
@@ -2976,6 +2975,7 @@ mod tests {
         assert!(skipped(&res).is_empty(), "{:?}", res.findings);
     }
 
+    #[cfg(unix)]
     #[test]
     fn dangling_symlinks_are_not_reported_as_unfollowed_files() {
         let project = tempfile::tempdir().unwrap();
