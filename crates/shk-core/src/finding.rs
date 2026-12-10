@@ -499,7 +499,8 @@ mod tests {
         // not real credential: synthetic detector fixture values only. The
         // URL only matches once its `@host` is seen, past both windows.
         let password = "p4ssw0rdchunk,".repeat(3 * CONTEXT_REDACTION_WINDOW / 14);
-        let url = format!("postgres://admin:{password}@db.example.com:5432/app");
+        // The scheme is passed in so this source line is not itself a match.
+        let url = format!("{}://admin:{password}@db.example.com:5432/app", "postgres");
         assert!(url.len() > 2 * CONTEXT_REDACTION_WINDOW);
         let content = format!("{url}\nowner admin@example.com\n");
         let matches = shk_rules::scan_content(&content, "x.js", &cfg);
