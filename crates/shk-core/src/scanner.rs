@@ -315,15 +315,16 @@ fn apply_scan_flag_overrides(policy: &mut Policy, opts: &ScanOptions) {
 
 /// Info finding for a scan target that the path filters left entirely
 /// unscanned, so "No findings." is not mistaken for a clean result.
-fn target_excluded_finding(rel: String) -> Finding {
-    skipped_finding(
-        "scan.target_excluded",
-        rel,
+fn target_excluded_finding(rel: String, artifacts: bool) -> Finding {
+    let message = if artifacts {
+        "Not scanned: every file in the target matches [scan] artifact_exclude \
+         patterns (the defaults exclude .git/, node_modules/, media and font files)"
+    } else {
         "Not scanned: every file in the target matches [scan] include/exclude \
          patterns (the defaults exclude dist/, build/, coverage/, node_modules/ \
          and media files). For build output, run `shk scan --artifacts <dir>`"
-            .into(),
-    )
+    };
+    skipped_finding("scan.target_excluded", rel, message.into())
 }
 
 struct PreparedScan<'a> {
@@ -1204,7 +1205,11 @@ pub fn list_files_with_ignore(
         }
     }
     // A tracked file is part of the repository even when a `.gitignore` rule
-    // matches it (`git add -f`), so ignore rules must not hide it.
+    // matches it (`git add -f`), so ignore rules must not hide it. Without
+    // ignore rules the walk already listed it.
+    if !respect_gitignore {
+        return FileListing { files, walk_errors };
+    }
     let seen: HashSet<PathBuf> = files.iter().cloned().collect();
     let mut missing = Vec::new();
     for rel in git::tracked_files_under(root) {
@@ -1313,7 +1318,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         if !filters.allows(&rel_normalized(&abs_target, &filter_root)) {
             drop(prepared);
             let mut findings = expired;
-            findings.push(target_excluded_finding(rel_s.clone()));
+            findings.push(target_excluded_finding(rel_s.clone(), opts.artifacts));
             return Ok(ScanResult {
                 findings,
                 scanned_paths: vec![rel_s],
@@ -1364,11 +1369,8 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
     );
     if listing.files.is_empty() && filtered_out > 0 {
         let rel = rel_normalized(&scan_root, &policy_root);
-        findings.push(target_excluded_finding(if rel.is_empty() {
-            ".".into()
-        } else {
-            rel
-        }));
+        let label = if rel.is_empty() { ".".into() } else { rel };
+        findings.push(target_excluded_finding(label, opts.artifacts));
     }
     // Surface walk errors (permission denied, broken links, …) as info
     // findings instead of silently skipping whole subtrees.
@@ -1893,6 +1895,30 @@ mod tests {
                 f.rule_id == "scan.file_too_large" && f.file == "dist/assets/vendor.js"
             })
         );
+    }
+
+    #[test]
+    fn artifacts_mode_reports_target_excluded_without_artifacts_hint() {
+        let (project, dist) = artifact_project();
+        fs::write(
+            project.path().join("shk.toml"),
+            "[scan]\nartifact_exclude = [\"**/*\"]\n",
+        )
+        .unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        let finding = &res.findings[0];
+        assert_eq!(finding.rule_id, "scan.target_excluded");
+        assert!(finding.message.contains("artifact_exclude"));
+        assert!(!finding.message.contains("--artifacts"));
     }
 
     #[test]
