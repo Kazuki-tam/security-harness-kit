@@ -1,6 +1,5 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/glib"]
 members = [
     "apps/shk-desktop/src-tauri",
     "crates/shk-core",
@@ -17,7 +16,7 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/Kazuki-tam/security-harness-kit"
 homepage = "https://github.com/Kazuki-tam/security-harness-kit"
-rust-version = "1.90"
+rust-version = "1.94"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -81,7 +80,3 @@ opt-level = 2
 [profile.dist]
 inherits = "release"
 lto = "thin"
-
-# GTK3 needs glib 0.18; backport the upstream VariantStrIter safety fix.
-[patch.crates-io]
-glib = { path = "vendor/glib" }
