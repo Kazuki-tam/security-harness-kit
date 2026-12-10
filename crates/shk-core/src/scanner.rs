@@ -395,8 +395,8 @@ fn target_excluded_finding(rel: String, why: TargetExclusion) -> Finding {
         message.push_str(if why.artifacts {
             " The defaults exclude .git/, node_modules/, and media and font files."
         } else {
-            " The defaults exclude dist/, build/ and coverage/ at the project root, \
-             node_modules/, and media and font files."
+            " The defaults exclude dist/, build/, coverage/ and node_modules/ at \
+             the project root, and media and font files."
         });
     }
     if why.gitignore {
@@ -778,14 +778,17 @@ fn scan_one_path(
         return Ok(ScanChunk::skipped(f));
     }
     let _permit = prepared.read_budget.acquire(meta.len());
-    // Read at most one byte past the limit: a file still being written (a
-    // bundler running alongside) must not be loaded whole after it passed
-    // the size check above.
+    // The read stops one byte past the size the permit covers, so a file
+    // that grew in between neither escapes the size limit nor the budget.
     let read = fs::File::open(&full).and_then(|file| {
         use std::io::Read;
         let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(prepared.file_size_limit.saturating_add(1))
+        file.take(meta.len().saturating_add(1))
             .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > meta.len() {
+            bytes.zeroize();
+            return Err(std::io::Error::other("file grew while it was being read"));
+        }
         Ok(bytes)
     });
     let bytes = match read {
@@ -959,8 +962,13 @@ fn scan_document_bytes(
     // Text extraction (zip expansion, PDF parsing) can use far more memory
     // than the file's size, so documents keep the regular limit even when
     // `--artifacts` raised the limit for other files.
+    // Above that limit, a file without a document header is not handed to
+    // extraction at all and is scanned as raw bytes instead.
     let regular_limit = prepared.policy.scan.max_file_size_bytes;
-    if bytes.len() as u64 > regular_limit && document_masker::looks_like_document(scan_rel, bytes) {
+    if bytes.len() as u64 > regular_limit {
+        if !document_masker::looks_like_document(scan_rel, bytes) {
+            return Ok(None);
+        }
         return Ok(Some(ScanChunk::skipped(vec![skipped_finding(
             "scan.file_too_large",
             display_rel.to_string(),
@@ -1520,8 +1528,10 @@ struct IgnoredFilesProbe {
     accepted: Option<PathBuf>,
     /// The probe stopped at [`IGNORED_FILES_PROBE_LIMIT`] entries.
     truncated: bool,
-    /// A file the path filters reject.
-    rejected: bool,
+    /// Files the path filters reject.
+    rejected: usize,
+    /// A rejected file that `artifact_exclude` would let through.
+    rejected_artifact_ok: bool,
 }
 
 /// Entries an [`IgnoredFilesProbe`] visits before it settles for what it has
@@ -1534,6 +1544,7 @@ fn probe_ignored_files(
     root: &Path,
     follow_symlinks: bool,
     mut keep: impl FnMut(&Path) -> bool,
+    mut artifact_ok: impl FnMut(&Path) -> bool,
 ) -> IgnoredFilesProbe {
     let mut probe = IgnoredFilesProbe::default();
     let walk = file_walker(
@@ -1558,7 +1569,10 @@ fn probe_ignored_files(
             probe.accepted = Some(entry.into_path());
             break;
         }
-        probe.rejected = true;
+        probe.rejected += 1;
+        if !probe.rejected_artifact_ok && artifact_ok(entry.path()) {
+            probe.rejected_artifact_ok = true;
+        }
     }
     probe
 }
@@ -1773,22 +1787,33 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         let probe = if opts.artifacts {
             IgnoredFilesProbe::default()
         } else {
-            probe_ignored_files(&scan_root, policy.scan.follow_symlinks, |full| {
-                filters.allows(&rel_normalized(full, &filter_root))
-            })
+            probe_ignored_files(
+                &scan_root,
+                policy.scan.follow_symlinks,
+                |full| filters.allows(&rel_normalized(full, &filter_root)),
+                |full| {
+                    artifact_filters
+                        .as_ref()
+                        .is_some_and(|af| af.allows(&rel_normalized(full, &scan_root)))
+                },
+            )
         };
         let why = TargetExclusion {
-            patterns: filtered_out > 0 || listing.pruned_dirs > 0 || probe.rejected,
+            patterns: filtered_out > 0 || listing.pruned_dirs > 0 || probe.rejected > 0,
             artifacts: opts.artifacts,
             default_patterns: uses_default_patterns(&policy, opts.artifacts),
             // A file the probe accepted proves Git ignore rules hid it. So
             // does a probe cut short when the regular walk saw no file at
             // all: everything it walked past was hidden by Git.
+            // Rejected files the regular walk never reached were hidden by
+            // Git as well.
             gitignore: probe.accepted.is_some()
+                || probe.rejected > filtered_out
                 || (probe.truncated && filtered_out == 0 && listing.pruned_dirs == 0),
             // A file Git hid from a plain scan is read by `--artifacts` unless
             // `artifact_exclude` drops it too.
             artifacts_would_scan: artifacts_would_scan
+                || probe.rejected_artifact_ok
                 || probe.accepted.as_deref().is_some_and(|full| {
                     artifact_filters
                         .as_ref()
@@ -2841,6 +2866,27 @@ mod tests {
                 .message
                 .contains("The defaults exclude dist/")
         );
+    }
+
+    #[test]
+    fn gitignored_and_excluded_build_output_names_git_and_suggests_artifacts() {
+        let (project, dist) = artifact_project();
+        fs::write(project.path().join(".gitignore"), "dist/*\n").unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        let message = &res.findings[0].message;
+        assert!(
+            message.contains("include/exclude patterns or is ignored by Git"),
+            "{message}"
+        );
+        assert!(message.contains("--artifacts"), "{message}");
     }
 
     #[test]

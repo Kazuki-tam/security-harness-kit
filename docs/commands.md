@@ -403,7 +403,7 @@ With `--artifacts`:
 
 `shk scan --artifacts .` scans the whole tree, build output included, without honoring `.gitignore`, so other ignored directories (for example a Rust `target/`) are read too. Point `--artifacts` at the build directory where you can.
 
-Context lines in JSON output are redacted and cut to 200 characters, so a minified bundle does not copy whole multi-megabyte lines into the report. For a line over 16 KiB only the start is redacted, cut at a separator so no value is split; a line with no separator near that point is shown as `[REDACTED: long line]`.
+Context lines in JSON output are redacted and cut to 200 characters, so a minified bundle does not copy whole multi-megabyte lines into the report. A line up to 32 KiB is redacted in full. For a longer line only the start is redacted, cut at a separator, and it is shown only when a 16 KiB and a 32 KiB start give the same display; otherwise it is shown as `[REDACTED: long line]`.
 
 ## `shk allowlist suggest`
 
