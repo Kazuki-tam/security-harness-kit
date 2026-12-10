@@ -467,16 +467,19 @@ impl AiTool {
         }
     }
 
-    /// Environment variable the editor sets on every hook process to the
-    /// project directory, when it provides one.
-    pub fn project_dir_env(self) -> Option<&'static str> {
+    /// Environment variables the editor sets on every hook process to the
+    /// project directory, in order of preference. Empty when it provides none.
+    pub fn project_dir_envs(self) -> &'static [&'static str] {
         match self {
-            // Grok sets `CLAUDE_PROJECT_DIR` on every hook process.
-            Self::ClaudeCode | Self::Grok => Some("CLAUDE_PROJECT_DIR"),
-            Self::Cursor => Some("CURSOR_PROJECT_DIR"),
+            Self::ClaudeCode => &["CLAUDE_PROJECT_DIR"],
+            // Grok Build's Terminal UI documents `GROK_WORKSPACE_ROOT`; older
+            // builds set `CLAUDE_PROJECT_DIR` instead. A value whose path does
+            // not exist is skipped, in this order, before cwd.
+            Self::Grok => &["GROK_WORKSPACE_ROOT", "CLAUDE_PROJECT_DIR"],
+            Self::Cursor => &["CURSOR_PROJECT_DIR"],
             // The OpenCode plugin passes the project directory as the scan path.
             Self::Antigravity | Self::Codex | Self::Copilot | Self::Opencode | Self::Windsurf => {
-                None
+                &[]
             }
         }
     }
@@ -552,7 +555,8 @@ pub enum HooksCmd {
         global: bool,
         #[arg(long, value_enum)]
         tool: Option<AiTool>,
-        /// Cursor hooks only: sets `failClosed` in injected entries.
+        /// Cursor and Grok Build hooks: sets `failClosed` on blocking entries, so a
+        /// hook that crashes or times out denies the action.
         #[arg(long)]
         fail_closed: bool,
         /// Claude Code: merge recommended permissions.deny action guard entries.
@@ -562,8 +566,8 @@ pub enum HooksCmd {
         apply_deny: bool,
         /// Apply supported sandbox hardening for Claude Code and Codex.
         ///
-        /// Cursor does not expose a local sandbox setting in hooks.json; for Cursor this also
-        /// enables fail-closed managed hooks.
+        /// Cursor and Grok Build have no sandbox setting shk can write; for them this
+        /// enables fail-closed managed hooks instead.
         #[arg(long)]
         apply_sandbox: bool,
     },

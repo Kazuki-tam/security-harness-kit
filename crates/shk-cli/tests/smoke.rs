@@ -7137,8 +7137,15 @@ fn hooks_install_ai_grok_writes_schema_clean_hooks_and_is_idempotent() {
         "managed hook should not duplicate: {pre:?}"
     );
     let pre_cmd = managed[0]["hooks"][0]["command"].as_str().unwrap();
-    assert!(pre_cmd.contains("${CLAUDE_PROJECT_DIR:-.}"), "{pre_cmd}");
+    assert!(
+        pre_cmd.contains("${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}"),
+        "{pre_cmd}"
+    );
     assert_eq!(managed[0]["hooks"][0]["timeout"], 30);
+    assert!(
+        managed[0]["hooks"][0].get("failClosed").is_none(),
+        "fail-closed is opt-in: {managed:?}"
+    );
     assert!(managed[0].get("matcher").is_none(), "{managed:?}");
 
     let prompt = hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
@@ -7152,6 +7159,40 @@ fn hooks_install_ai_grok_writes_schema_clean_hooks_and_is_idempotent() {
         .as_str()
         .unwrap();
     assert!(post.contains("--post"), "{post}");
+}
+
+#[test]
+fn hooks_install_ai_grok_fail_closed_flags_gate_the_blocking_events() {
+    // `--apply-sandbox` implies fail-closed for Grok, as it does for Cursor.
+    for flag in ["--fail-closed", "--apply-sandbox"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shk.toml"), "").unwrap();
+        let out = shk_cmd()
+            .args(["hooks", "install-ai", "--tool", "grok", flag])
+            .current_dir(dir.path())
+            .output()
+            .expect("install-ai grok");
+        assert!(out.status.success(), "{flag}: {}", output_log(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("failClosed=true"),
+            "{flag}: {}",
+            output_log(&out)
+        );
+        let body =
+            std::fs::read_to_string(dir.path().join(".grok/hooks/shk-security.json")).unwrap();
+        let hooks: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let handler = |event: &str| &hooks["hooks"][event][0]["hooks"][0];
+        assert_eq!(handler("PreToolUse")["failClosed"], true, "{flag}: {body}");
+        assert_eq!(
+            handler("UserPromptSubmit")["failClosed"],
+            true,
+            "{flag}: {body}"
+        );
+        assert!(
+            handler("PostToolUse").get("failClosed").is_none(),
+            "{flag}: {body}"
+        );
+    }
 }
 
 #[test]
@@ -7213,6 +7254,197 @@ fn hook_mode_grok_denies_pre_tool_use_and_blocks_user_prompt() {
     let prompt_stdout: serde_json::Value =
         serde_json::from_slice(&prompt_out.stdout).expect("prompt stdout json");
     assert_eq!(prompt_stdout["decision"], "block");
+}
+
+#[test]
+fn hook_mode_grok_resolves_the_project_from_grok_workspace_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(project.join("shk.toml"), "").unwrap();
+    let prompt = serde_json::json!({
+        "hookEventName": "UserPromptSubmit",
+        // Model-controlled locations must not select the scan root.
+        "cwd": elsewhere,
+        "workspaceRoot": elsewhere,
+        // not real credential: synthetic detector fixture value only
+        "prompt": "please use sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"
+    })
+    .to_string();
+    // Global installs carry no path argument, so the root comes from the
+    // process environment. `GROK_WORKSPACE_ROOT` wins over the older
+    // `CLAUDE_PROJECT_DIR`. An empty value is skipped.
+    let cases: [(&[(&str, &Path)], usize); 3] = [
+        (
+            &[
+                ("GROK_WORKSPACE_ROOT", project.as_path()),
+                ("CLAUDE_PROJECT_DIR", elsewhere.as_path()),
+            ],
+            1,
+        ),
+        (&[("CLAUDE_PROJECT_DIR", project.as_path())], 2),
+        (
+            &[
+                ("GROK_WORKSPACE_ROOT", Path::new("")),
+                ("CLAUDE_PROJECT_DIR", project.as_path()),
+            ],
+            3,
+        ),
+    ];
+    for (envs, logged) in cases {
+        let mut cmd = shk_cmd();
+        cmd.args(["scan", "--hook-mode", "grok", "--log-blocked"])
+            .current_dir(&elsewhere)
+            .env_remove("GROK_WORKSPACE_ROOT")
+            .env_remove("CLAUDE_PROJECT_DIR");
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        let out = output_with_stdin(&mut cmd, &prompt);
+        assert_eq!(out.status.code(), Some(2), "{envs:?}: {}", output_log(&out));
+        let stdout: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(stdout["decision"], "block", "{envs:?}");
+        let log = std::fs::read_to_string(project.join(".shk/audit.log")).unwrap();
+        assert_eq!(log.lines().count(), logged, "{envs:?}: {log}");
+    }
+    assert!(!elsewhere.join(".shk").exists());
+}
+
+#[test]
+fn hook_mode_grok_project_dir_env_handles_relative_missing_and_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let other = dir.path().join("other");
+    let plain = dir.path().join("plain");
+    let relative = dir.path().join("rel-target");
+    for path in [&project, &other, &plain, &relative] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::create_dir_all(project.join("sub")).unwrap();
+    for path in [&project, &other, &relative] {
+        std::fs::write(path.join("shk.toml"), "").unwrap();
+    }
+    for repo in [&project, &other] {
+        let init = git_cmd().args(["init"]).current_dir(repo).status().unwrap();
+        assert!(init.success(), "git init {}", repo.display());
+    }
+    let sample = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/basic/insecure-sample.txt"),
+    )
+    .unwrap();
+    let prompt = serde_json::json!({
+        "hookEventName": "UserPromptSubmit",
+        "cwd": "/model/controlled",
+        "workspaceRoot": "/model/controlled",
+        "prompt": sample,
+    })
+    .to_string();
+    let clear = || {
+        for path in [&project, &other, &plain, &relative] {
+            let log_dir = path.join(".shk");
+            if log_dir.exists() {
+                std::fs::remove_dir_all(log_dir).unwrap();
+            }
+        }
+    };
+    let scan = |cwd: &Path, envs: &[(&str, &str)]| {
+        clear();
+        let mut cmd = shk_cmd();
+        cmd.args(["scan", "--hook-mode", "grok", "--log-blocked"])
+            .current_dir(cwd)
+            .env_remove("GROK_WORKSPACE_ROOT")
+            .env_remove("CLAUDE_PROJECT_DIR");
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        output_with_stdin(&mut cmd, &prompt)
+    };
+    let has_log = |path: &Path| path.join(".shk/audit.log").is_file();
+
+    // A relative path that exists wins over CLAUDE_PROJECT_DIR.
+    let out = scan(
+        dir.path(),
+        &[
+            ("GROK_WORKSPACE_ROOT", "rel-target"),
+            ("CLAUDE_PROJECT_DIR", other.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    assert!(
+        has_log(&relative),
+        "relative GROK_WORKSPACE_ROOT should win"
+    );
+    assert!(!has_log(&other));
+
+    // A relative path that does not exist is unset, so CLAUDE_PROJECT_DIR applies.
+    let out = scan(
+        &plain,
+        &[
+            ("GROK_WORKSPACE_ROOT", "does/not/exist"),
+            ("CLAUDE_PROJECT_DIR", project.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    assert!(
+        has_log(&project),
+        "missing relative GROK_WORKSPACE_ROOT should fall back: {}",
+        output_log(&out)
+    );
+    assert!(!has_log(&other));
+
+    // A missing absolute path falls back the same way. cwd is not its own
+    // checkout, so the fallback is visible instead of the cwd-checkout guard.
+    let missing = dir.path().join("no-such-dir");
+    let out = scan(
+        &plain,
+        &[
+            ("GROK_WORKSPACE_ROOT", missing.to_str().unwrap()),
+            ("CLAUDE_PROJECT_DIR", project.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    assert!(has_log(&project), "{}", output_log(&out));
+    assert!(!has_log(&other));
+
+    // Both missing: cwd is the project, and the decoy checkout is not used.
+    let also_missing = dir.path().join("also-missing");
+    let out = scan(
+        &project,
+        &[
+            ("GROK_WORKSPACE_ROOT", missing.to_str().unwrap()),
+            ("CLAUDE_PROJECT_DIR", also_missing.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    assert!(has_log(&project), "{}", output_log(&out));
+    assert!(!has_log(&other));
+
+    // `../other` is another checkout. cwd's own checkout wins.
+    let out = scan(&project, &[("GROK_WORKSPACE_ROOT", "../other")]);
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    assert!(has_log(&project));
+    assert!(!has_log(&other));
+
+    // Without a cwd checkout, the same relative traversal is followed.
+    let out = scan(&plain, &[("GROK_WORKSPACE_ROOT", "../other")]);
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    assert!(has_log(&other), "{}", output_log(&out));
+    assert!(!has_log(&project));
+
+    // An existing file is not a project directory and does not fall through.
+    let file = dir.path().join("not-a-dir");
+    std::fs::write(&file, "x").unwrap();
+    let out = scan(
+        &plain,
+        &[
+            ("GROK_WORKSPACE_ROOT", file.to_str().unwrap()),
+            ("CLAUDE_PROJECT_DIR", project.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    assert!(!has_log(&project));
 }
 
 #[test]

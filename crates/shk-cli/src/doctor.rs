@@ -1277,6 +1277,7 @@ struct DoctorReport {
     env_files: Vec<EnvFileStatus>,
     secret_store: SecretStoreDoctorStatus,
     opencode_plugin_drift: Option<String>,
+    grok_project_root_drift: Option<&'static str>,
     warning_count: usize,
 }
 
@@ -1293,6 +1294,7 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
     let env_files = collect_doctor_env_file_statuses(root);
     let secret_store = collect_secret_store_doctor_status(&policy);
     let opencode_plugin_drift = crate::hooks::opencode_plugin_drift(root);
+    let grok_project_root_drift = crate::hooks::grok_project_root_drift(root);
     let warning_count = doctor_warning_count(DoctorWarningInputs {
         hook_ok,
         ai_managed,
@@ -1305,6 +1307,7 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
         env_files: &env_files,
         secret_store: &secret_store,
         opencode_plugin_drift: opencode_plugin_drift.as_deref(),
+        grok_project_root_drift,
     });
     Ok(DoctorReport {
         hook_ok,
@@ -1318,6 +1321,7 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
         env_files,
         secret_store,
         opencode_plugin_drift,
+        grok_project_root_drift,
         warning_count,
     })
 }
@@ -1349,6 +1353,7 @@ pub fn run_all(root: &Path, json: bool, strict: bool) -> Result<()> {
             "git_pre_commit_shk": report.hook_ok,
             "ai_managed_hooks": report.ai_managed,
             "opencodePluginDrift": report.opencode_plugin_drift,
+            "grokProjectRootDrift": report.grok_project_root_drift,
             "shkExecutable": report.executable,
             "ignore": report.ignore,
             "claudePermissions": report.claude,
@@ -1427,6 +1432,9 @@ pub fn run_all(root: &Path, json: bool, strict: bool) -> Result<()> {
     if let Some(drift) = &report.opencode_plugin_drift {
         println!("  warning: {drift}");
     }
+    if let Some(drift) = report.grok_project_root_drift {
+        println!("  warning: {drift}");
+    }
     println!();
     print_shk_executable_status(&report.executable);
     println!();
@@ -1464,6 +1472,7 @@ struct DoctorWarningInputs<'a> {
     env_files: &'a [EnvFileStatus],
     secret_store: &'a SecretStoreDoctorStatus,
     opencode_plugin_drift: Option<&'a str>,
+    grok_project_root_drift: Option<&'static str>,
 }
 
 fn doctor_warning_count(inputs: DoctorWarningInputs<'_>) -> usize {
@@ -1489,6 +1498,7 @@ fn doctor_warning_count(inputs: DoctorWarningInputs<'_>) -> usize {
     warnings += env_file_warning_count(inputs.env_files);
     warnings += inputs.secret_store.warning_count;
     warnings += usize::from(inputs.opencode_plugin_drift.is_some());
+    warnings += usize::from(inputs.grok_project_root_drift.is_some());
     warnings
 }
 
@@ -1984,6 +1994,44 @@ mod tests {
 
         assert!(current.claude.pre_tool_matcher_ok);
         assert!(!outdated.claude.pre_tool_matcher_ok);
+        assert_eq!(outdated.warning_count, current.warning_count + 1);
+    }
+
+    #[test]
+    fn doctor_report_counts_outdated_grok_project_root_arg() {
+        let current = tempdir().unwrap();
+        let outdated = tempdir().unwrap();
+        for (dir, command) in [
+            (
+                current.path(),
+                r#"shk scan "${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}" --hook-mode grok"#,
+            ),
+            (
+                outdated.path(),
+                r#"shk scan "${CLAUDE_PROJECT_DIR:-.}" --hook-mode grok"#,
+            ),
+        ] {
+            fs::create_dir_all(dir.join(".grok/hooks")).unwrap();
+            let mut handler = serde_json::json!({
+                "type": "command",
+                "command": command,
+                "timeout": 30
+            });
+            handler["failClosed"] = serde_json::json!(true);
+            fs::write(
+                dir.join(".grok/hooks/shk-security.json"),
+                serde_json::to_string(&serde_json::json!({
+                    "hooks": { "PreToolUse": [{ "hooks": [handler] }] }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
+        let current = collect_doctor_report(current.path()).unwrap();
+        let outdated = collect_doctor_report(outdated.path()).unwrap();
+        assert!(current.grok_project_root_drift.is_none());
+        assert!(outdated.grok_project_root_drift.is_some());
         assert_eq!(outdated.warning_count, current.warning_count + 1);
     }
 

@@ -337,7 +337,7 @@ fn resolve_hook_repo_root(cwd: &Path, path_arg: &Path) -> PathBuf {
 
 /// Hook commands without a path argument (global installs, hand-edited
 /// entries) use the editor-provided project directory, the same value that
-/// project installs embed as `"${CLAUDE_PROJECT_DIR:-.}"`. The editor sets it
+/// project installs embed (e.g. `"${CLAUDE_PROJECT_DIR:-.}"`). The editor sets it
 /// on the hook process, so it is launch context rather than model input, and
 /// `resolve_hook_repo_root` still prefers cwd when it names another checkout.
 fn hook_path_arg_or_project_dir(path_arg: PathBuf, project_dir: Option<OsString>) -> PathBuf {
@@ -348,18 +348,35 @@ fn hook_path_arg_or_project_dir(path_arg: PathBuf, project_dir: Option<OsString>
 }
 
 /// The project path from the hook command or editor environment, or `None`
-/// for the `.` default. A path that no longer exists (stale install, moved
-/// project, unexpanded variable) is ignored so resolution falls back to cwd.
+/// for the `.` default. A path that does not exist (stale install, moved
+/// project, unexpanded variable) is ignored. Callers with a later candidate
+/// skip that value first; otherwise resolution falls back to cwd. An existing
+/// file is kept so a later variable cannot replace it.
 fn hook_explicit_path(cwd: &Path, path_arg: &Path) -> Option<PathBuf> {
-    if path_arg == Path::new(".") {
+    if path_arg.as_os_str().is_empty() || path_arg == Path::new(".") {
         return None;
     }
-    let path = if path_arg.is_absolute() {
+    let path = resolved_hook_path(cwd, path_arg);
+    path.exists().then_some(path)
+}
+
+/// `raw` is a usable editor project directory. Empty is absent. A path that
+/// does not exist is absent, so the next variable can apply. `.` and any
+/// existing path, including a file or a `../` traversal, are present.
+fn hook_env_dir_is_present(cwd: &Path, raw: &OsString) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let path = Path::new(raw);
+    path == Path::new(".") || resolved_hook_path(cwd, path).exists()
+}
+
+fn resolved_hook_path(cwd: &Path, path_arg: &Path) -> PathBuf {
+    if path_arg.is_absolute() {
         path_arg.to_path_buf()
     } else {
         cwd.join(path_arg)
-    };
-    path.exists().then_some(path)
+    }
 }
 
 /// Whether `root` is `ancestor` itself or a repository nested inside it.
@@ -528,8 +545,19 @@ fn run_hook_mode_inner(
 
     let hook_event = hook_event_from_stdin(stdin_trim, post);
     *event = hook_event;
-    let path_arg =
-        hook_path_arg_or_project_dir(path_arg, tool.project_dir_env().and_then(std::env::var_os));
+    // Process environment only. Payload fields such as `cwd` and
+    // `workspaceRoot` are model-controlled and must not select the policy
+    // root. Empty values, and values whose path does not exist, are skipped
+    // so a blank or stale `GROK_WORKSPACE_ROOT` falls through to
+    // `CLAUDE_PROJECT_DIR` and then to cwd. An existing path is kept,
+    // including a file and a `../` traversal; `resolve_hook_repo_root` still
+    // prefers cwd when that path names another checkout.
+    let project_dir = tool
+        .project_dir_envs()
+        .iter()
+        .filter_map(std::env::var_os)
+        .find(|dir| hook_env_dir_is_present(cwd, dir));
+    let path_arg = hook_path_arg_or_project_dir(path_arg, project_dir);
     let repo_root = resolve_hook_repo_root(cwd, path_arg.as_path());
     // File candidates are resolved from installer/process-controlled context.
     // Payload cwd fields are model-controlled and may add stricter action-guard
@@ -1318,6 +1346,21 @@ mod tests {
         assert_eq!(
             resolve_hook_repo_root(&sibling, &project),
             fs_canonical_or_same(sibling)
+        );
+    }
+
+    #[test]
+    fn hook_repo_root_ignores_an_unexpanded_nested_grok_project_dir() {
+        let checkout = tempfile::tempdir().unwrap();
+        init_test_repo(checkout.path());
+        // A shell that does not expand nested `${VAR:-default}` (Windows cmd,
+        // or PowerShell when the editor does not rewrite it) passes the
+        // literal argument. It is not a directory, so resolution uses cwd.
+        let unexpanded = Path::new("${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}");
+
+        assert_eq!(
+            resolve_hook_repo_root(checkout.path(), unexpanded),
+            fs_canonical_or_same(checkout.path().to_path_buf())
         );
     }
 

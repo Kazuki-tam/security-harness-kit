@@ -254,8 +254,9 @@ Managed user-prompt hooks use `--fail-on medium` so PII is blocked before it ent
 the agent context.
 
 Project hook commands stay portable so committed config files work across machines:
-Claude Code and Grok Build scan `"${CLAUDE_PROJECT_DIR:-.}"` (Grok sets that variable on
-every hook), Cursor scans `"${CURSOR_PROJECT_DIR:-.}"` (both editor-expanded, still
+Claude Code scans `"${CLAUDE_PROJECT_DIR:-.}"`, Grok Build scans
+`"${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}"` (Grok sets `GROK_WORKSPACE_ROOT` on
+every hook), Cursor scans `"${CURSOR_PROJECT_DIR:-.}"` (all editor-expanded, still
 process-controlled so model-controlled payload paths cannot select the scan policy or
 audit-log destination), Copilot/Antigravity/Windsurf resolve the
 project root from the hook process cwd, and the OpenCode plugin passes the
@@ -263,8 +264,11 @@ directory OpenCode loaded it for. Codex project hooks resolve that
 root dynamically with `$(git rev-parse --show-toplevel)` and also ensure `features.hooks = true`
 while installing `PreToolUse`, `PermissionRequest`, `UserPromptSubmit`, and `PostToolUse`.
 Global hooks have no embedded path: Claude Code, Grok Build, and Cursor read
-`CLAUDE_PROJECT_DIR` / `CURSOR_PROJECT_DIR` from the hook environment, and other tools
-use the session cwd. When the session moves into a nested repository (a
+`CLAUDE_PROJECT_DIR` / `GROK_WORKSPACE_ROOT` (then `CLAUDE_PROJECT_DIR`) /
+`CURSOR_PROJECT_DIR` from the hook environment, and other tools
+use the session cwd. A `GROK_WORKSPACE_ROOT` that is empty or whose path does
+not exist is treated as unset, so `CLAUDE_PROJECT_DIR` is next and cwd is last.
+A path that exists is kept, including a file and a `../` path out of the checkout. When the session moves into a nested repository (a
 `.claude/worktrees/` worktree, a submodule, or a nested clone) without its own
 `shk.toml`, the project's `shk.toml` still applies.
 
@@ -311,6 +315,7 @@ shk hooks install-ai --tool claude-code --global
 shk hooks install-ai --tool claude-code --apply-deny
 shk hooks install-ai --apply-sandbox
 shk hooks install-ai --tool cursor --fail-closed
+shk hooks install-ai --tool grok --fail-closed
 shk hooks install-ai --tool copilot
 shk hooks install-ai --tool antigravity
 shk hooks install-ai --tool grok
@@ -322,7 +327,9 @@ Important hook behavior:
 - Without `--tool`, installs managed hooks for Claude Code, Codex, Cursor, Copilot, Antigravity, Grok Build, OpenCode, and Windsurf.
 - `--audit` makes installed hooks non-blocking and writes metadata-only entries to `.shk/audit.log`.
 - `--log-blocked` keeps installed pre hooks blocking and writes metadata-only blocked-event entries to `.shk/audit.log`; post hooks stay non-blocking and write post audit entries. Inspect them with `shk audit`.
-- `--apply-sandbox` hardens supported tool sandbox settings. Cursor has no local sandbox setting in `hooks.json`, so this sets managed hooks fail-closed.
+- `--apply-sandbox` hardens supported tool sandbox settings. Cursor and Grok Build have no sandbox setting `shk` can write, so this sets their managed hooks fail-closed.
+- `--fail-closed` (Cursor and Grok Build) makes a hook that crashes or times out deny the action. Grok Build honors it on `PreToolUse` and `UserPromptSubmit` only. The current Grok hooks reference accepts `failClosed` and does not reject the hooks file for that key. Install `shk` on `PATH` first. The desktop app's fail-closed setting and `--apply-sandbox` also write it.
+- `shk doctor` warns when a managed Grok project hook still scans only `${CLAUDE_PROJECT_DIR:-.}` and not `GROK_WORKSPACE_ROOT`. Re-run `shk hooks install-ai --tool grok` to refresh it.
 - Pre-hook mode runs action guard before content scanning. Tune with `[action_guard]` in `shk.toml`.
 - A pre-tool call carrying more than 2 MiB of text in its arguments is denied as "too large to scan in full"; split the change into smaller steps (for example, several smaller writes).
 

@@ -22,6 +22,12 @@ const CODEX_GIT_ROOT_ARG: &str = r#""$(git rev-parse --show-toplevel)""#;
 // project root from the hook process cwd.
 const CLAUDE_PROJECT_DIR_ARG: &str = r#""${CLAUDE_PROJECT_DIR:-.}""#;
 const CURSOR_PROJECT_DIR_ARG: &str = r#""${CURSOR_PROJECT_DIR:-.}""#;
+/// Grok Build's Terminal UI documents `GROK_WORKSPACE_ROOT` on every hook
+/// process. `CLAUDE_PROJECT_DIR` stays as a fallback for older builds.
+/// Shells that do not expand nested `${VAR:-default}` leave this literal in
+/// the argument; `resolve_hook_repo_root` then uses cwd because that path
+/// does not exist.
+const GROK_PROJECT_DIR_ARG: &str = r#""${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}""#;
 /// Tool matcher of the managed Claude Code `PreToolUse` block. Existing installs
 /// keep the matcher they were written with, so `shk doctor` warns when a managed
 /// block's matcher differs from this one.
@@ -41,6 +47,8 @@ pub struct InstallAiOptions {
     pub log_blocked: bool,
     pub dry_run: bool,
     pub global: bool,
+    /// Cursor and Grok Build managed hooks. Set by the CLI `--fail-closed`
+    /// flag and by the desktop app's fail-closed setting.
     pub fail_closed: bool,
     pub apply_deny: bool,
     pub apply_sandbox: bool,
@@ -133,14 +141,13 @@ fn hook_scan_cli_command(tool: AiTool, audit: bool, log_blocked: bool, post: boo
 /// the project root for these tools, matching global installs). Shells that
 /// don't expand the variable leave a nonexistent path, which
 /// `resolve_hook_repo_root` resolves from cwd instead. Commands without the
-/// argument still read the same variable through `AiTool::project_dir_env`.
+/// argument still read the same variables through `AiTool::project_dir_envs`.
 fn project_hook_root_arg(tool: AiTool) -> Option<&'static str> {
     match tool {
         AiTool::ClaudeCode => Some(CLAUDE_PROJECT_DIR_ARG),
         AiTool::Cursor => Some(CURSOR_PROJECT_DIR_ARG),
         // Codex embeds CODEX_GIT_ROOT_ARG via codex_hook_command instead.
-        // Grok sets `CLAUDE_PROJECT_DIR` on every hook process.
-        AiTool::Grok => Some(CLAUDE_PROJECT_DIR_ARG),
+        AiTool::Grok => Some(GROK_PROJECT_DIR_ARG),
         // The OpenCode plugin passes its runtime project directory itself.
         AiTool::Codex
         | AiTool::Copilot
@@ -438,6 +445,9 @@ fn apply_tool(
     } else {
         None
     };
+    // Cursor and Grok Build have no sandbox setting shk can write, so
+    // `--apply-sandbox` hardens them by making their hooks fail closed.
+    let fail_closed = opts.fail_closed || opts.apply_sandbox;
     match tool {
         AiTool::ClaudeCode => apply_claude(path, opts, project_root.is_some(), root_arg),
         AiTool::Cursor => apply_cursor(
@@ -445,7 +455,7 @@ fn apply_tool(
             opts.audit,
             opts.log_blocked,
             opts.dry_run,
-            opts.fail_closed || opts.apply_sandbox,
+            fail_closed,
             root_arg,
         ),
         AiTool::Codex => apply_codex(
@@ -467,7 +477,14 @@ fn apply_tool(
             opts.apply_deny,
             root_arg,
         ),
-        AiTool::Grok => apply_grok(path, opts.audit, opts.log_blocked, opts.dry_run, root_arg),
+        AiTool::Grok => apply_grok(
+            path,
+            opts.audit,
+            opts.log_blocked,
+            opts.dry_run,
+            fail_closed,
+            root_arg,
+        ),
         AiTool::Opencode => apply_opencode(path, opts.audit, opts.log_blocked, opts.dry_run),
         AiTool::Windsurf => {
             apply_windsurf(path, opts.audit, opts.log_blocked, opts.dry_run, root_arg)
@@ -1446,6 +1463,44 @@ fn grok_command_is_managed(command: &str) -> bool {
     command.contains("shk scan") && command.contains("--hook-mode grok")
 }
 
+const GROK_PROJECT_ROOT_DRIFT: &str = ".grok/hooks/shk-security.json has a shk-managed command that still scans `${CLAUDE_PROJECT_DIR:-.}` without `GROK_WORKSPACE_ROOT` (older install or hand edit), so the scan root can follow the working directory instead of the Grok workspace; rerun `shk hooks install-ai --tool grok` (with `--audit`, `--log-blocked`, or `--fail-closed` if the hooks were installed that way)";
+
+/// Advisory when a managed project Grok command predates `GROK_WORKSPACE_ROOT`.
+/// `failClosed` is ignored here: it is a documented handler field.
+/// Global installs omit the path argument and are not drift. A missing or
+/// unreadable file is not drift; doctor only reads this project path.
+pub fn grok_project_root_drift(root: &Path) -> Option<&'static str> {
+    let text = fs::read_to_string(root.join(".grok/hooks/shk-security.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let groups = value.get("hooks")?.as_object()?;
+    let mut saw_stale = false;
+    for event_groups in groups.values() {
+        let Some(event_groups) = event_groups.as_array() else {
+            continue;
+        };
+        for group in event_groups {
+            let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            for handler in handlers {
+                let Some(command) = handler.get("command").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !grok_command_is_managed(command) {
+                    continue;
+                }
+                let uses_workspace_root = command.contains("GROK_WORKSPACE_ROOT");
+                let uses_legacy_only =
+                    command.contains("${CLAUDE_PROJECT_DIR:-.}") && !uses_workspace_root;
+                if uses_legacy_only {
+                    saw_stale = true;
+                }
+            }
+        }
+    }
+    saw_stale.then_some(GROK_PROJECT_ROOT_DRIFT)
+}
+
 /// Drops managed handlers from every matcher group of one event, then drops
 /// the groups that became empty as a result. User handlers sharing a group with
 /// a managed handler are kept, and pre-existing empty groups are left alone.
@@ -1470,24 +1525,38 @@ fn strip_managed_grok_handlers(groups: &mut Vec<Value>) -> usize {
     removed
 }
 
-fn grok_handler(command: String) -> Value {
-    json!({
+/// `failClosed` makes a timeout, crash, or unreadable output deny the action.
+/// Grok honors it only on `PreToolUse` and `UserPromptSubmit` (it ignores and
+/// logs it elsewhere), so callers pass `false` for other events and the key is
+/// left out rather than written as `false`.
+fn grok_handler(command: String, fail_closed: bool) -> Value {
+    let mut handler = json!({
         "type": "command",
         "command": command,
         "timeout": HOOK_CLI_TIMEOUT_SEC
-    })
+    });
+    if fail_closed {
+        handler["failClosed"] = json!(true);
+    }
+    handler
 }
 
-/// Grok reads every `*.json` file under `.grok/hooks/` and rejects unknown
-/// handler fields, so this file stays schema-clean. Managed handlers are the
-/// ones whose command contains `--hook-mode grok`. An omitted matcher matches
-/// every tool, including MCP tools named `server__tool`. The explicit timeout
-/// avoids Grok's 5-second observe-hook default, which fails open.
+/// Grok reads every `*.json` file under `.grok/hooks/`. The hooks reference
+/// documents `failClosed` and does not reject the file for that key; it honors
+/// the key on `PreToolUse` and `UserPromptSubmit` and ignores it, with a log,
+/// on every other event. Other undocumented handler fields stay omitted: a
+/// handler Grok cannot load does not run, and an unrun hook fails open.
+/// Managed handlers are the ones whose command contains `--hook-mode grok`.
+/// An omitted matcher matches every tool, including MCP tools named
+/// `server__tool`. The explicit timeout avoids Grok's 5-second `PreToolUse`
+/// default, which fails open. With `fail_closed`, the blocking events also
+/// deny when `shk` fails to run.
 fn apply_grok(
     path: &Path,
     audit: bool,
     log_blocked: bool,
     dry_run: bool,
+    fail_closed: bool,
     root_arg: Option<&str>,
 ) -> Result<String> {
     let commands = hook_scan_commands(AiTool::Grok, audit, log_blocked, root_arg);
@@ -1496,21 +1565,22 @@ fn apply_grok(
     } else {
         json!({ "hooks": {} })
     };
-    for (event, command) in [
-        ("UserPromptSubmit", commands.user_prompt),
-        ("PreToolUse", commands.pre),
-        ("PostToolUse", commands.post),
+    for (event, command, can_fail_closed) in [
+        ("UserPromptSubmit", commands.user_prompt, true),
+        ("PreToolUse", commands.pre, true),
+        ("PostToolUse", commands.post, false),
     ] {
-        push_grok_group(&mut root, event, grok_handler(command))?;
+        let handler = grok_handler(command, fail_closed && can_fail_closed);
+        push_grok_group(&mut root, event, handler)?;
     }
     save_json_formatted(path, &root, dry_run)?;
     Ok(if dry_run {
         format!(
-            "dry-run: would write managed UserPromptSubmit/PreToolUse/PostToolUse hooks (audit={audit}, logBlocked={log_blocked})"
+            "dry-run: would write managed UserPromptSubmit/PreToolUse/PostToolUse hooks (audit={audit}, logBlocked={log_blocked}, failClosed={fail_closed})"
         )
     } else {
         format!(
-            "wrote managed UserPromptSubmit/PreToolUse/PostToolUse hooks (audit={audit}, logBlocked={log_blocked})"
+            "wrote managed UserPromptSubmit/PreToolUse/PostToolUse hooks (audit={audit}, logBlocked={log_blocked}, failClosed={fail_closed})"
         )
     })
 }
@@ -2207,9 +2277,15 @@ mod tests {
             AiTool::Opencode,
             AiTool::Windsurf,
         ] {
-            let expected = tool
-                .project_dir_env()
-                .map(|env| format!("\"${{{env}:-.}}\""));
+            // Each variable falls back to the next, then to `.`.
+            let envs = tool.project_dir_envs();
+            let expected = (!envs.is_empty()).then(|| {
+                let chain = envs
+                    .iter()
+                    .rev()
+                    .fold(".".to_string(), |rest, env| format!("${{{env}:-{rest}}}"));
+                format!("\"{chain}\"")
+            });
             assert_eq!(
                 project_hook_root_arg(tool).map(str::to_string),
                 expected,
@@ -2229,6 +2305,78 @@ mod tests {
                 .any(|value| json_string_contains(value, needle)),
             _ => false,
         }
+    }
+
+    #[test]
+    fn grok_fail_closed_is_set_only_on_blocking_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shk-security.json");
+        apply_grok(&path, false, false, false, true, None).unwrap();
+        let root: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let handler = |event: &str| root["hooks"][event][0]["hooks"][0].clone();
+        for event in ["PreToolUse", "UserPromptSubmit"] {
+            assert_eq!(handler(event)["failClosed"], json!(true), "{event}: {root}");
+        }
+        // Grok ignores `failClosed` on PostToolUse, so it is not written there.
+        assert!(handler("PostToolUse").get("failClosed").is_none(), "{root}");
+
+        // Re-running without the flag replaces the managed handlers.
+        apply_grok(&path, false, false, false, false, None).unwrap();
+        let root: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for event in GROK_HOOK_EVENTS {
+            let groups = root["hooks"][*event].as_array().unwrap();
+            assert_eq!(groups.len(), 1, "{event}: {root}");
+            assert!(
+                groups[0]["hooks"][0].get("failClosed").is_none(),
+                "{event}: {root}"
+            );
+        }
+    }
+
+    #[test]
+    fn grok_project_root_drift_flags_the_legacy_argument_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join(".grok/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let path = hooks.join("shk-security.json");
+        let write = |command: &str, fail_closed: bool| {
+            let mut handler = json!({
+                "type": "command",
+                "command": command,
+                "timeout": 30
+            });
+            if fail_closed {
+                handler["failClosed"] = json!(true);
+            }
+            fs::write(
+                &path,
+                serde_json::to_string(&json!({
+                    "hooks": { "PreToolUse": [{ "hooks": [handler] }] }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        assert!(grok_project_root_drift(dir.path()).is_none());
+        write(
+            r#"shk scan "${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-.}}" --hook-mode grok"#,
+            true,
+        );
+        assert!(
+            grok_project_root_drift(dir.path()).is_none(),
+            "documented failClosed and the nested argument are current"
+        );
+        write(
+            r#"shk scan "${CLAUDE_PROJECT_DIR:-.}" --hook-mode grok"#,
+            false,
+        );
+        assert!(grok_project_root_drift(dir.path()).is_some());
+        write("shk scan --hook-mode grok", false);
+        assert!(
+            grok_project_root_drift(dir.path()).is_none(),
+            "a command with no path argument is a global install"
+        );
     }
 
     #[test]
@@ -2414,10 +2562,10 @@ mod tests {
             assert!(!body.contains(project_root.as_ref()), "{tool:?}: {body}");
             match tool {
                 AiTool::ClaudeCode | AiTool::Cursor | AiTool::Grok => {
-                    let expected = if tool == AiTool::Cursor {
-                        CURSOR_PROJECT_DIR_ARG
-                    } else {
-                        CLAUDE_PROJECT_DIR_ARG
+                    let expected = match tool {
+                        AiTool::Cursor => CURSOR_PROJECT_DIR_ARG,
+                        AiTool::Grok => GROK_PROJECT_DIR_ARG,
+                        _ => CLAUDE_PROJECT_DIR_ARG,
                     };
                     let config: Value = serde_json::from_str(&body).unwrap();
                     assert!(json_string_contains(&config, expected), "{tool:?}: {body}");
