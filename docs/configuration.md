@@ -65,6 +65,10 @@ max_file_size_bytes = 1048576
 binary_detection_bytes = 8192
 follow_symlinks = false
 include_binary = false
+# artifact_exclude applies only to `shk scan --artifacts`, matched relative to
+# the scanned directory. Omit it for the built-in defaults (.git/, node_modules/, media, fonts).
+# artifact_exclude = ["**/*.map"]
+artifact_max_file_size_bytes = 33554432
 
 [rules]
 secrets = true

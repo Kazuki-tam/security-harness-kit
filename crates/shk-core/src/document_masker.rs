@@ -392,6 +392,12 @@ pub(crate) fn copy_entry_bounded<W: Write>(
     Ok(())
 }
 
+/// Whether `extract_document_text_entries` extracts text from `path`
+/// (`.docx`, `.xlsx`, `.pptx`, `.pdf`) rather than leaving it to raw scanning.
+pub fn is_document_path(path: &str) -> bool {
+    OoxmlFormat::from_path(path).is_some() || is_pdf_path(path)
+}
+
 fn is_pdf_path(path: &str) -> bool {
     Path::new(path)
         .extension()

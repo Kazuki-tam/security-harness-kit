@@ -202,10 +202,10 @@ struct PathFilters {
 }
 
 /// Whether the policy's `[scan]` include / exclude patterns would skip `rel`,
-/// a policy-root-relative path using `/` separators. `scan_path` reports an
-/// excluded single-file target as scanned, with only an info
-/// `scan.target_excluded` finding, so callers that need "was this file
-/// actually inspected" should ask first.
+/// a policy-root-relative path using `/` separators. For an excluded
+/// single-file target, `scan_path` leaves `scanned_paths` empty and reports
+/// only an info `scan.target_excluded` finding; callers that need to know up
+/// front whether a file will be inspected can ask here.
 pub fn path_is_excluded(policy: &Policy, rel: &str) -> Result<bool> {
     Ok(!PathFilters::from_policy(policy)?.allows(rel))
 }
@@ -346,6 +346,8 @@ struct TargetExclusion {
     artifacts: bool,
     /// The exclude list in effect is the built-in default.
     default_patterns: bool,
+    /// `--artifacts` would scan at least one of the files left out.
+    artifacts_would_scan: bool,
     /// Git ignore rules hid files (directory targets only).
     gitignore: bool,
     /// Symlinks were skipped because `follow_symlinks` is off.
@@ -403,7 +405,7 @@ fn target_excluded_finding(rel: String, why: TargetExclusion) -> Finding {
     if why.symlinks {
         message.push_str(" Use --follow-symlinks to follow them.");
     }
-    if !why.artifacts && (why.patterns || why.gitignore) {
+    if !why.artifacts && why.artifacts_would_scan {
         message.push_str(" If this is build output, run `shk scan --artifacts <dir>`.");
     }
     skipped_finding("scan.target_excluded", rel, message)
@@ -451,6 +453,7 @@ const READ_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 /// the whole budget) is free, so small files never wait on each other and
 /// large ones are scanned a few at a time.
 struct ReadBudget {
+    capacity: u64,
     available: std::sync::Mutex<u64>,
     released: std::sync::Condvar,
 }
@@ -463,13 +466,14 @@ struct ReadPermit<'b> {
 impl ReadBudget {
     fn new(bytes: u64) -> Self {
         Self {
+            capacity: bytes,
             available: std::sync::Mutex::new(bytes),
             released: std::sync::Condvar::new(),
         }
     }
 
     fn acquire(&self, size: u64) -> ReadPermit<'_> {
-        let bytes = size.min(READ_BUDGET_BYTES);
+        let bytes = size.min(self.capacity);
         let mut available = self
             .available
             .lock()
@@ -520,21 +524,26 @@ impl<'a> PreparedScan<'a> {
         })
     }
 
-    /// In artifacts mode, raises the file size limit to
-    /// `artifact_max_file_size_bytes`. Artifacts mode never lowers the limit
-    /// a regular scan uses, and never goes past the artifact cap, so a typo
-    /// in `max_file_size_bytes` cannot make it read a huge file. Document
-    /// (Office) extraction keeps the regular limit.
+    /// In artifacts mode, uses the larger of `max_file_size_bytes` and
+    /// `artifact_max_file_size_bytes`, capped at
+    /// [`ARTIFACT_MAX_FILE_SIZE_CAP_BYTES`](crate::policy::ARTIFACT_MAX_FILE_SIZE_CAP_BYTES)
+    /// so a typo in `max_file_size_bytes` cannot make it read a huge file.
+    /// Documents keep the regular limit (see `scan_document_bytes`).
     fn for_mode(mut self, opts: &ScanOptions) -> Self {
         let scan = &self.policy.scan;
         if opts.artifacts {
-            self.file_size_limit = scan
+            let cap = crate::policy::ARTIFACT_MAX_FILE_SIZE_CAP_BYTES;
+            let wanted = scan
                 .max_file_size_bytes
-                .max(scan.artifact_max_file_size_bytes)
-                .min(crate::policy::ARTIFACT_MAX_FILE_SIZE_CAP_BYTES);
-            if scan.artifact_max_file_size_bytes >= scan.max_file_size_bytes {
-                self.size_limit_key = "artifact_max_file_size_bytes";
-            }
+                .max(scan.artifact_max_file_size_bytes);
+            self.file_size_limit = wanted.min(cap);
+            self.size_limit_key = if wanted > cap {
+                "the --artifacts size cap"
+            } else if scan.artifact_max_file_size_bytes >= scan.max_file_size_bytes {
+                "artifact_max_file_size_bytes"
+            } else {
+                "max_file_size_bytes"
+            };
         }
         self
     }
@@ -937,6 +946,20 @@ fn scan_document_bytes(
     prepared: &PreparedScan<'_>,
     include_context: bool,
 ) -> Result<Option<ScanChunk>> {
+    // Text extraction (zip expansion, PDF parsing) can use far more memory
+    // than the file's size, so documents keep the regular limit even when
+    // `--artifacts` raised the limit for other files.
+    let regular_limit = prepared.policy.scan.max_file_size_bytes;
+    if bytes.len() as u64 > regular_limit && document_masker::is_document_path(scan_rel) {
+        return Ok(Some(ScanChunk::skipped(vec![skipped_finding(
+            "scan.file_too_large",
+            display_rel.to_string(),
+            format!(
+                "Skipped: document exceeds max_file_size_bytes ({regular_limit}), which \
+                 limits text extraction"
+            ),
+        )])));
+    }
     let Some(entries) = document_masker::extract_document_text_entries(
         scan_rel,
         bytes,
@@ -1635,17 +1658,30 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         // a file target is its parent: the file is matched by its name, just
         // as a scan of that directory would match it.
         let allowed = if opts.artifacts {
-            filters.allows(&rel_normalized(&abs_target, &filter_root))
+            // The name the user passed: with --follow-symlinks the canonical
+            // target may sit outside the directory, like a followed link in a
+            // directory walk, which is matched by its own name too.
+            let name = target
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel_normalized(&abs_target, &filter_root));
+            filters.allows(&name)
         } else {
             filters.allows(&rel_s)
         };
         if !allowed {
             drop(prepared);
             let mut findings = expired;
+            let artifacts_would_scan = !opts.artifacts
+                && target.file_name().is_some_and(|name| {
+                    PathFilters::for_artifacts(&policy)
+                        .is_ok_and(|f| f.allows(&name.to_string_lossy()))
+                });
             let why = TargetExclusion {
                 patterns: true,
                 artifacts: opts.artifacts,
                 default_patterns: uses_default_patterns(&policy, opts.artifacts),
+                artifacts_would_scan,
                 ..TargetExclusion::default()
             };
             findings.push(target_excluded_finding(rel_s, why));
@@ -1690,6 +1726,14 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         Vec::new()
     };
     let mut filtered_out = 0usize;
+    // For a plain scan that ends up empty: would `--artifacts` have scanned
+    // one of the files the patterns left out? Only then is it suggested.
+    let artifact_filters = if opts.artifacts {
+        None
+    } else {
+        Some(PathFilters::for_artifacts(&policy)?)
+    };
+    let mut artifacts_would_scan = false;
     let listing = list_files_with_ignore(
         &scan_root,
         policy.scan.follow_symlinks,
@@ -1699,6 +1743,9 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             let allowed = filters.allows(&rel_normalized(full, &filter_root));
             if !allowed {
                 filtered_out += 1;
+                if !artifacts_would_scan && let Some(af) = &artifact_filters {
+                    artifacts_would_scan = af.allows(&rel_normalized(full, &scan_root));
+                }
             }
             allowed
         },
@@ -1722,6 +1769,8 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             // Only a file the probe saw proves Git ignore rules hid it; a probe
             // cut short claims nothing.
             gitignore: probe.accepted,
+            // A file Git hid from a plain scan is read by `--artifacts`.
+            artifacts_would_scan: artifacts_would_scan || probe.accepted,
             symlinks: listing.skipped_symlinks > 0,
         };
         if why.any() {
@@ -2661,6 +2710,94 @@ mod tests {
             .unwrap()
             .for_mode(&ScanOptions::default());
         assert_eq!(plain.size_limit_key, "max_file_size_bytes");
+    }
+
+    #[test]
+    fn size_skip_names_the_cap_when_it_lowered_the_limit() {
+        let mut policy = Policy::default();
+        policy.scan.max_file_size_bytes = 200 * 1024 * 1024;
+        let opts = ScanOptions {
+            artifacts: true,
+            ..ScanOptions::default()
+        };
+        apply_scan_flag_overrides(&mut policy, &opts);
+        let prepared = PreparedScan::new(&policy).unwrap().for_mode(&opts);
+        assert_eq!(prepared.size_limit_key, "the --artifacts size cap");
+    }
+
+    #[test]
+    fn artifacts_mode_keeps_the_regular_limit_for_documents() {
+        let (project, dist) = artifact_project();
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        pdf.resize(2 * 1024 * 1024, b' ');
+        fs::write(dist.join("guide.pdf"), pdf).unwrap();
+        let res = scan_path(
+            &dist,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        let skip = res
+            .findings
+            .iter()
+            .find(|f| f.file == "dist/guide.pdf")
+            .expect("pdf finding");
+        assert_eq!(skip.rule_id, "scan.file_too_large");
+        assert!(
+            skip.message
+                .contains("document exceeds max_file_size_bytes")
+        );
+    }
+
+    #[test]
+    fn media_only_target_does_not_suggest_artifacts() {
+        let project = tempfile::tempdir().unwrap();
+        let images = project.path().join("images");
+        fs::create_dir(&images).unwrap();
+        fs::write(images.join("logo.png"), "x").unwrap();
+        let opts = || ScanOptions {
+            policy_root: Some(project.path().to_path_buf()),
+            ..ScanOptions::default()
+        };
+        for target in [images.clone(), images.join("logo.png")] {
+            let res = scan_path(&target, opts()).unwrap();
+            assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+            assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+            assert!(
+                !res.findings[0].message.contains("--artifacts"),
+                "{}",
+                res.findings[0].message
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifacts_follow_symlinks_file_target_is_matched_by_link_name() {
+        let (project, dist) = artifact_project();
+        let vendor = project.path().join("node_modules/lib");
+        fs::create_dir_all(&vendor).unwrap();
+        fs::write(
+            vendor.join("vendor.js"),
+            format!("const k=\"{}\";\n", synthetic_openai_key()),
+        )
+        .unwrap();
+        let link = dist.join("vendor.js");
+        std::os::unix::fs::symlink(vendor.join("vendor.js"), &link).unwrap();
+        let res = scan_path(
+            &link,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                follow_symlinks: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!secret_files(&res).is_empty(), "{:?}", res.findings);
     }
 
     #[test]
