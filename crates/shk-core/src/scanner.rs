@@ -11,6 +11,8 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use zeroize::Zeroize;
 
 /// All fields default to the plain `shk scan <path>` behavior (no git modes,
@@ -321,6 +323,8 @@ enum TargetExclusion {
     Patterns,
     /// Git ignore rules hid every file (directory targets only).
     GitIgnore,
+    /// Some files matched include/exclude, Git ignore rules hid the rest.
+    PatternsAndGitIgnore,
     /// `[scan] artifact_exclude` matched every file (`--artifacts`).
     ArtifactPatterns,
 }
@@ -339,6 +343,11 @@ fn target_excluded_finding(rel: String, reason: TargetExclusion) -> Finding {
             "Not scanned: every file in the target is ignored by Git. Pass a file \
              explicitly to scan it; if this is build output, run \
              `shk scan --artifacts <dir>`"
+        }
+        TargetExclusion::PatternsAndGitIgnore => {
+            "Not scanned: every file in the target matches [scan] include/exclude \
+             patterns or is ignored by Git. Pass a file explicitly to scan it; if \
+             this is build output, run `shk scan --artifacts <dir>`"
         }
         TargetExclusion::ArtifactPatterns => {
             "Not scanned: every file in the target matches [scan] artifact_exclude \
@@ -1169,6 +1178,8 @@ pub struct FileListing {
     pub files: Vec<PathBuf>,
     /// Directory walk errors (permission denied, broken links, …).
     pub walk_errors: Vec<String>,
+    /// Directories that `prune_dirs` kept the walk out of.
+    pub pruned_dirs: usize,
 }
 
 /// Lists the regular files below `root` the way `shk scan` does, keeping the
@@ -1198,33 +1209,18 @@ pub fn list_files_with_ignore(
     prune_dirs: &[String],
     mut keep: impl FnMut(&Path) -> bool,
 ) -> FileListing {
-    let mut walk = WalkBuilder::new(root);
-    // standard_filters must come first: it resets every filter (including
-    // hidden) and would otherwise override hidden(false) below.
-    walk.standard_filters(true);
-    walk.hidden(false);
-    walk.git_ignore(respect_gitignore);
-    walk.git_exclude(respect_gitignore);
-    walk.git_global(respect_gitignore);
-    // `.ignore` files are a ripgrep convention, not a Git one: honouring them
-    // would let the scanned tree switch the scan off with a one-line file.
-    walk.ignore(false);
-    // With hidden files included, keep the walker out of .git itself.
-    let prune_dirs: Vec<std::ffi::OsString> = prune_dirs.iter().map(Into::into).collect();
-    walk.filter_entry(move |e| {
-        if e.file_name() == std::ffi::OsStr::new(".git") {
-            return false;
-        }
-        let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
-        !(is_dir && e.depth() > 0 && prune_dirs.iter().any(|name| e.file_name() == name))
-    });
-    if follow_symlinks {
-        walk.follow_links(true);
-    }
+    let pruned = Arc::new(AtomicUsize::new(0));
+    let walk = file_walker(
+        root,
+        follow_symlinks,
+        respect_gitignore,
+        prune_dirs,
+        Arc::clone(&pruned),
+    );
 
     let mut files: Vec<PathBuf> = Vec::new();
     let mut walk_errors: Vec<String> = Vec::new();
-    for entry in walk.build() {
+    for entry in walk {
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
@@ -1248,7 +1244,11 @@ pub fn list_files_with_ignore(
     // matches it (`git add -f`), so ignore rules must not hide it. Without
     // ignore rules the walk already listed it.
     if !respect_gitignore {
-        return FileListing { files, walk_errors };
+        return FileListing {
+            files,
+            walk_errors,
+            pruned_dirs: pruned.load(Ordering::Relaxed),
+        };
     }
     let seen: HashSet<PathBuf> = files.iter().cloned().collect();
     let mut missing = Vec::new();
@@ -1280,7 +1280,68 @@ pub fn list_files_with_ignore(
             }
         }
     }
-    FileListing { files, walk_errors }
+    FileListing {
+        files,
+        walk_errors,
+        pruned_dirs: pruned.load(Ordering::Relaxed),
+    }
+}
+
+/// The walker behind [`list_files_with_ignore`]. Each directory that
+/// `prune_dirs` keeps the walk out of increments `pruned`.
+fn file_walker(
+    root: &Path,
+    follow_symlinks: bool,
+    respect_gitignore: bool,
+    prune_dirs: &[String],
+    pruned: Arc<AtomicUsize>,
+) -> ignore::Walk {
+    let mut walk = WalkBuilder::new(root);
+    // standard_filters must come first: it resets every filter (including
+    // hidden) and would otherwise override hidden(false) below.
+    walk.standard_filters(true);
+    walk.hidden(false);
+    walk.git_ignore(respect_gitignore);
+    walk.git_exclude(respect_gitignore);
+    walk.git_global(respect_gitignore);
+    // `.ignore` files are a ripgrep convention, not a Git one: honouring them
+    // would let the scanned tree switch the scan off with a one-line file.
+    walk.ignore(false);
+    // With hidden files included, keep the walker out of .git itself.
+    let prune_dirs: Vec<std::ffi::OsString> = prune_dirs.iter().map(Into::into).collect();
+    walk.filter_entry(move |e| {
+        if e.file_name() == std::ffi::OsStr::new(".git") {
+            return false;
+        }
+        let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+        if is_dir && e.depth() > 0 && prune_dirs.iter().any(|name| e.file_name() == name) {
+            pruned.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    });
+    if follow_symlinks {
+        walk.follow_links(true);
+    }
+    walk.build()
+}
+
+/// Whether a walk of `root` without Git ignore rules finds a regular file
+/// that `keep` accepts. Stops at the first one.
+fn any_file_ignoring_gitignore(
+    root: &Path,
+    follow_symlinks: bool,
+    mut keep: impl FnMut(&Path) -> bool,
+) -> bool {
+    file_walker(
+        root,
+        follow_symlinks,
+        false,
+        &[],
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .filter_map(Result::ok)
+    .any(|entry| entry.file_type().is_some_and(|ft| ft.is_file()) && keep(entry.path()))
 }
 
 pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
@@ -1429,27 +1490,19 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         },
     );
     if listing.files.is_empty() {
-        let reason = if filtered_out > 0 {
-            Some(if opts.artifacts {
-                TargetExclusion::ArtifactPatterns
-            } else {
-                TargetExclusion::Patterns
-            })
-        } else if !opts.artifacts
-            && !list_files_with_ignore(
-                &scan_root,
-                policy.scan.follow_symlinks,
-                false,
-                &[],
-                |full| filters.allows(&rel_normalized(full, &filter_root)),
-            )
-            .files
-            .is_empty()
-        {
-            // Only Git ignore rules stood between the target and the scan.
-            Some(TargetExclusion::GitIgnore)
-        } else {
-            None
+        let by_patterns = filtered_out > 0 || listing.pruned_dirs > 0;
+        // With nothing listed, any file the patterns accept was hidden by Git
+        // ignore rules. Artifacts scans do not honour those rules.
+        let by_gitignore = !opts.artifacts
+            && any_file_ignoring_gitignore(&scan_root, policy.scan.follow_symlinks, |full| {
+                filters.allows(&rel_normalized(full, &filter_root))
+            });
+        let reason = match (by_patterns, by_gitignore) {
+            (true, true) => Some(TargetExclusion::PatternsAndGitIgnore),
+            (true, false) if opts.artifacts => Some(TargetExclusion::ArtifactPatterns),
+            (true, false) => Some(TargetExclusion::Patterns),
+            (false, true) => Some(TargetExclusion::GitIgnore),
+            (false, false) => None,
         };
         if let Some(reason) = reason {
             let rel = rel_normalized(&scan_root, &policy_root);
@@ -2112,6 +2165,53 @@ mod tests {
                 .iter()
                 .all(|f| f.message.contains("artifact_max_file_size_bytes")
                     && !f.file.contains("node_modules"))
+        );
+    }
+
+    #[test]
+    fn artifacts_target_holding_only_pruned_dirs_reports_target_excluded() {
+        let (project, _dist) = artifact_project();
+        let layer = project.path().join("layer");
+        fs::create_dir_all(layer.join("nodejs/node_modules/pkg")).unwrap();
+        fs::write(layer.join("nodejs/node_modules/pkg/index.js"), "x\n").unwrap();
+        let res = scan_path(
+            &layer,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                artifacts: true,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert_eq!(res.findings[0].rule_id, "scan.target_excluded");
+        assert!(res.findings[0].message.contains("artifact_exclude"));
+    }
+
+    #[test]
+    fn target_hidden_by_patterns_and_gitignore_names_both_causes() {
+        let project = tempfile::tempdir().unwrap();
+        git_ok(project.path(), &["init", "-q"]);
+        fs::write(project.path().join(".gitignore"), "*.json\n").unwrap();
+        let out = project.path().join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("logo.png"), "x").unwrap();
+        fs::write(out.join("secrets.json"), "{}\n").unwrap();
+        let res = scan_path(
+            &out,
+            ScanOptions {
+                policy_root: Some(project.path().to_path_buf()),
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
+        assert!(
+            res.findings[0]
+                .message
+                .contains("include/exclude patterns or is ignored by Git"),
+            "{}",
+            res.findings[0].message
         );
     }
 

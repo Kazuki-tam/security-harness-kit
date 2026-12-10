@@ -1229,14 +1229,51 @@ fn japanese_postal_code_valid(candidate: &str) -> bool {
 pub struct LineIndex<'a> {
     content: &'a str,
     newline_offsets: Vec<usize>,
+    /// `(byte_offset, chars_before_offset)` roughly every
+    /// [`CHAR_CHECKPOINT_BYTES`], so a column on a multi-megabyte minified
+    /// line is counted from a nearby checkpoint instead of the line start.
+    /// Empty for content shorter than one interval.
+    char_checkpoints: Vec<(usize, usize)>,
 }
+
+/// Interval between [`LineIndex`] character-count checkpoints.
+const CHAR_CHECKPOINT_BYTES: usize = 64 * 1024;
 
 impl<'a> LineIndex<'a> {
     pub fn new(content: &'a str) -> Self {
+        let mut char_checkpoints = Vec::new();
+        if content.len() > CHAR_CHECKPOINT_BYTES {
+            let (mut offset, mut chars) = (0usize, 0usize);
+            char_checkpoints.push((0, 0));
+            while offset + CHAR_CHECKPOINT_BYTES < content.len() {
+                let mut next = offset + CHAR_CHECKPOINT_BYTES;
+                while !content.is_char_boundary(next) {
+                    next += 1;
+                }
+                chars += content[offset..next].chars().count();
+                offset = next;
+                char_checkpoints.push((offset, chars));
+            }
+        }
         Self {
             content,
             newline_offsets: content.match_indices('\n').map(|(idx, _)| idx).collect(),
+            char_checkpoints,
         }
+    }
+
+    /// Number of `char`s in `content[..byte_idx]`; `byte_idx` must be a char
+    /// boundary.
+    fn chars_before(&self, byte_idx: usize) -> usize {
+        let k = self
+            .char_checkpoints
+            .partition_point(|&(offset, _)| offset <= byte_idx);
+        let (offset, chars) = if k == 0 {
+            (0, 0)
+        } else {
+            self.char_checkpoints[k - 1]
+        };
+        chars + self.content[offset..byte_idx].chars().count()
     }
 
     /// Returns `(zero_based_line_idx, line_start_byte, line_end_byte_exclusive_of_newline)`
@@ -1261,7 +1298,11 @@ impl<'a> LineIndex<'a> {
     pub fn line_col(&self, byte_idx: usize) -> (usize, usize) {
         let (line_idx, line_start, _) = self.bounds(byte_idx);
         let clamped = byte_idx.min(self.content.len());
-        let col = self.content[line_start..clamped].chars().count() + 1;
+        let col = if clamped - line_start > CHAR_CHECKPOINT_BYTES {
+            self.chars_before(clamped) - self.chars_before(line_start) + 1
+        } else {
+            self.content[line_start..clamped].chars().count() + 1
+        };
         (line_idx + 1, col)
     }
 
@@ -1771,6 +1812,26 @@ fn built_in_rule_match_is_valid(
 /// Apply the same patterns used for detection, replacing hits with `[REDACTED]`.
 /// Used for JSON context lines so adjacent code does not leak secrets (spec §6).
 pub fn redact_line_for_display(line: &str, cfg: &RuleEngineConfig) -> String {
+    truncate_for_display(redact_line_untruncated(line, cfg))
+}
+
+/// Characters of a context line kept by [`truncate_for_display`].
+pub const DISPLAY_LINE_CHARS: usize = 200;
+
+/// Cuts a redacted line to [`DISPLAY_LINE_CHARS`] characters, marking the cut
+/// with `…`.
+pub fn truncate_for_display(line: String) -> String {
+    if line.chars().count() > DISPLAY_LINE_CHARS {
+        let t: String = line.chars().take(DISPLAY_LINE_CHARS).collect();
+        format!("{t}…")
+    } else {
+        line
+    }
+}
+
+/// [`redact_line_for_display`] without the final cut to
+/// [`DISPLAY_LINE_CHARS`].
+pub fn redact_line_untruncated(line: &str, cfg: &RuleEngineConfig) -> String {
     let mut s = line.to_string();
     for r in RULES.iter() {
         if !rule_applies(r, cfg) {
@@ -1794,13 +1855,7 @@ pub fn redact_line_for_display(line: &str, cfg: &RuleEngineConfig) -> String {
     if cfg.ai_context {
         s = redact_ai_context_line(&s);
     }
-    const MAX: usize = 200;
-    if s.chars().count() > MAX {
-        let t: String = s.chars().take(MAX).collect();
-        format!("{t}…")
-    } else {
-        s
-    }
+    s
 }
 
 /// Env rules only fire on dotenv-style files (`.env`, `.env.local`, `dev.env`, ...);
@@ -1862,6 +1917,26 @@ pub fn scan_content(content: &str, rel_path: &str, cfg: &RuleEngineConfig) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn line_index_columns_on_long_lines_match_a_plain_char_count() {
+        // Multi-byte chars straddle checkpoint boundaries; the second line
+        // starts mid-content so both checkpoint lookups are exercised.
+        let first = "é".repeat(50_000);
+        let second = format!("{}x{}", "あa".repeat(70_000), "b".repeat(10));
+        let content = format!("{first}\n{second}\n");
+        let index = LineIndex::new(&content);
+        let line2_start = first.len() + 1;
+        for rel in [0usize, 1, 65_536, 131_071, 200_000, second.len() - 1] {
+            let mut byte = line2_start + rel;
+            while !content.is_char_boundary(byte) {
+                byte -= 1;
+            }
+            let expected = content[line2_start..byte].chars().count() + 1;
+            assert_eq!(index.line_col(byte), (2, expected), "byte {byte}");
+        }
+        let mid = first.len() / 2;
+        assert_eq!(index.line_col(mid), (1, mid / 2 + 1));
+    }
 
     #[test]
     fn line_index_handles_empty_content() {

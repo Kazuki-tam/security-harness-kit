@@ -2,7 +2,9 @@ use crate::custom_rules::{CompiledCustomRule, CustomMatch};
 use crate::policy::Severity;
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
-use shk_rules::{Kind, RuleEngineConfig, redact_line_for_display};
+use shk_rules::{
+    DISPLAY_LINE_CHARS, Kind, RuleEngineConfig, redact_line_untruncated, truncate_for_display,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
@@ -232,6 +234,10 @@ fn context_lines(
 /// Bytes of a context line that are redacted for display.
 const CONTEXT_REDACTION_WINDOW: usize = 16 * 1024;
 
+/// Redacted characters that must separate the displayed prefix of a cut
+/// context line from the cut.
+const CONTEXT_CUT_MARGIN_CHARS: usize = 4 * 1024;
+
 fn context_window(line: &str) -> &str {
     if line.len() <= CONTEXT_REDACTION_WINDOW {
         return line;
@@ -258,15 +264,24 @@ fn sanitized_context(
         lines
             .into_iter()
             .map(|(line_start, line)| {
-                // Display keeps only the first 200 characters, so a minified
-                // multi-megabyte line is redacted over a bounded prefix. The
-                // window is far longer than any single credential, so a value
-                // that starts inside the displayed part is still matched in
-                // full and redacted.
-                let line = context_window(line);
-                let guarded = guard.redact_line(line_start, line);
-                let redacted = redact_line_for_display(&guarded, cfg);
-                crate::custom_rules::redact_line_for_display(&redacted, custom_rules)
+                // Display keeps only the first DISPLAY_LINE_CHARS characters,
+                // so a minified multi-megabyte line is redacted over a
+                // bounded prefix instead of in full for every finding.
+                let window = context_window(line);
+                let guarded = guard.redact_line(line_start, window);
+                let redacted = redact_line_untruncated(&guarded, cfg);
+                let redacted =
+                    crate::custom_rules::redact_line_for_display(&redacted, custom_rules);
+                // A value cut in two at the window's end no longer matches
+                // its rule. That is harmless while the displayed prefix ends
+                // well before the cut; when redactions shrank the window so
+                // far that the display could reach it, show nothing instead.
+                if window.len() < line.len()
+                    && redacted.chars().count() < DISPLAY_LINE_CHARS + CONTEXT_CUT_MARGIN_CHARS
+                {
+                    return "[REDACTED: long line]".to_string();
+                }
+                truncate_for_display(redacted)
             })
             .collect()
     };
@@ -400,6 +415,30 @@ mod tests {
             assert!(line.ends_with('…'), "{line}");
             assert!(line.chars().count() <= 201, "{}", line.len());
         }
+    }
+
+    #[test]
+    fn cut_context_line_never_shows_a_value_split_by_the_window() {
+        let cfg = RuleEngineConfig::default();
+        // not real credential: synthetic detector fixture values only. A long
+        // JWT collapses to [REDACTED], which would pull an OpenAI-style key
+        // cut in two by the window into the displayed prefix.
+        let jwt_head = format!("eyJ{}.{}.", "a".repeat(30), "b".repeat(30));
+        let key = format!("sk-proj-{}", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let tail_len = CONTEXT_REDACTION_WINDOW - jwt_head.len() - 1 - 10;
+        let neighbour = format!(
+            "{jwt_head}{} {key} {}",
+            "c".repeat(tail_len),
+            "d;".repeat(20_000)
+        );
+        assert!(neighbour.find("sk-proj-").unwrap() + key.len() > CONTEXT_REDACTION_WINDOW);
+        let content = format!("{neighbour}\nowner admin@example.com\n");
+        let m = shk_rules::scan_content(&content, "x.js", &cfg)
+            .into_iter()
+            .find(|x| x.rule_id == "pii.email" && x.line == 2)
+            .expect("email match on line 2");
+        let f = Finding::from_rule_match("x.js", &m, true, &content, &cfg);
+        assert_eq!(f.context_before, vec!["[REDACTED: long line]".to_string()]);
     }
 
     #[test]
