@@ -475,6 +475,99 @@ fn scan_artifacts_checks_gitignored_build_output() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
     let scanned = v["scanned_paths"].as_array().expect("scanned paths");
     assert_eq!(scanned, &vec![serde_json::json!("dist/app.js")]);
+
+    let out = shk_cmd()
+        .args(["scan", "--artifacts", "dist/app.js", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run single-file artifacts scan");
+    assert_eq!(out.status.code(), Some(1), "{}", output_log(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(v["scanned_paths"], serde_json::json!(["dist/app.js"]));
+}
+
+#[test]
+fn scan_target_excluded_fails_only_at_info_and_hooks_still_scan_contents() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path());
+    std::fs::write(tmp.path().join(".gitignore"), "dist/\n").expect("gitignore");
+    std::fs::create_dir(tmp.path().join("dist")).expect("mkdir");
+    std::fs::write(tmp.path().join("dist/clean.js"), "const k = 1;\n").expect("clean");
+    let secret = tmp.path().join("dist/app.js");
+    std::fs::write(
+        &secret,
+        format!("const k=\"{}\";\n", synthetic_openai_key('a')),
+    )
+    .expect("secret");
+
+    for fail_on in ["low", "medium", "high", "critical"] {
+        let out = shk_cmd()
+            .args(["scan", "dist", "--fail-on", fail_on, "--json"])
+            .current_dir(tmp.path())
+            .output()
+            .expect("excluded scan");
+        assert!(
+            out.status.success(),
+            "--fail-on {fail_on}: {}",
+            output_log(&out)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert!(
+            v["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| { f["rule_id"] == "scan.target_excluded" && f["severity"] == "info" }),
+            "{fail_on}: {v}"
+        );
+    }
+    let info = shk_cmd()
+        .args(["scan", "dist", "--fail-on", "info"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("info threshold");
+    assert_eq!(info.status.code(), Some(1), "{}", output_log(&info));
+
+    let sarif = shk_cmd()
+        .args(["scan", "dist", "--sarif"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("sarif");
+    assert!(sarif.status.success(), "{}", output_log(&sarif));
+    let v: serde_json::Value = serde_json::from_slice(&sarif.stdout).expect("sarif json");
+    assert!(
+        v["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ruleId"] == "scan.target_excluded" && r["level"] == "note"),
+        "{v}"
+    );
+
+    let allow = output_with_stdin(
+        shk_cmd()
+            .args(["scan", ".", "--hook-mode", "cursor"])
+            .current_dir(tmp.path()),
+        &serde_json::json!({ "file_path": tmp.path().join("dist/clean.js") }).to_string(),
+    );
+    assert!(allow.status.success(), "{}", output_log(&allow));
+    assert!(
+        !String::from_utf8_lossy(&allow.stdout).contains("scan.target_excluded"),
+        "{}",
+        output_log(&allow)
+    );
+    let deny = output_with_stdin(
+        shk_cmd()
+            .args(["scan", ".", "--hook-mode", "cursor"])
+            .current_dir(tmp.path()),
+        &serde_json::json!({ "file_path": secret }).to_string(),
+    );
+    assert_eq!(
+        deny.status.code(),
+        Some(2),
+        "hooks still scan excluded file contents: {}",
+        output_log(&deny)
+    );
 }
 
 #[test]

@@ -201,6 +201,36 @@ fn default_artifact_max_file() -> u64 {
     33_554_432
 }
 
+/// Largest `[scan].artifact_max_file_size_bytes` `shk scan --artifacts` will
+/// honor. A larger value is clamped so a typo cannot make the scan read an
+/// unbounded file into memory. `0` would skip every file and falls back to
+/// the default. Policy load still succeeds: a `shk.toml` that fails to load
+/// makes blocking AI hooks deny every call.
+pub const ARTIFACT_MAX_FILE_SIZE_CAP_BYTES: u64 = 128 * 1024 * 1024;
+
+/// `(limit, warning)`. `warning` is `None` when `value` is already usable.
+pub fn normalize_artifact_max_file_size(value: u64) -> (u64, Option<String>) {
+    if value == 0 {
+        (
+            default_artifact_max_file(),
+            Some(
+                "[scan] artifact_max_file_size_bytes is 0, which would skip every file; using the default 33554432"
+                    .into(),
+            ),
+        )
+    } else if value > ARTIFACT_MAX_FILE_SIZE_CAP_BYTES {
+        (
+            ARTIFACT_MAX_FILE_SIZE_CAP_BYTES,
+            Some(format!(
+                "[scan] artifact_max_file_size_bytes ({value}) exceeds the {} byte cap; using {}",
+                ARTIFACT_MAX_FILE_SIZE_CAP_BYTES, ARTIFACT_MAX_FILE_SIZE_CAP_BYTES
+            )),
+        )
+    } else {
+        (value, None)
+    }
+}
+
 fn default_binary_detection() -> usize {
     8192
 }
@@ -956,6 +986,10 @@ max_file_size_bytes = 1048576
 binary_detection_bytes = 8192
 follow_symlinks = false
 include_binary = false
+# artifact_exclude applies only to `shk scan --artifacts`, matched relative to
+# the scanned directory. Omit it for the built-in defaults (.git/, node_modules/, media, fonts).
+# artifact_exclude = ["**/*.map"]
+artifact_max_file_size_bytes = 33554432
 
 [rules]
 secrets = true
@@ -1068,6 +1102,10 @@ max_file_size_bytes = 1048576
 binary_detection_bytes = 8192
 follow_symlinks = false
 include_binary = false
+# artifact_exclude applies only to `shk scan --artifacts`, matched relative to
+# the scanned directory. Omit it for the built-in defaults (.git/, node_modules/, media, fonts).
+# artifact_exclude = ["**/*.map"]
+artifact_max_file_size_bytes = 33554432
 
 [rules]
 secrets = true
@@ -1152,6 +1190,16 @@ mod tests {
             assert!(patterns.iter().any(|p| p == kept), "{kept}");
         }
         assert_eq!(scan.artifact_max_file_size_bytes, 32 * 1024 * 1024);
+        let (limit, warning) = normalize_artifact_max_file_size(0);
+        assert_eq!(limit, 32 * 1024 * 1024);
+        assert!(warning.is_some());
+        let (limit, warning) =
+            normalize_artifact_max_file_size(ARTIFACT_MAX_FILE_SIZE_CAP_BYTES + 1);
+        assert_eq!(limit, ARTIFACT_MAX_FILE_SIZE_CAP_BYTES);
+        assert!(warning.is_some());
+        let (limit, warning) = normalize_artifact_max_file_size(1024);
+        assert_eq!(limit, 1024);
+        assert!(warning.is_none());
     }
 
     #[test]
