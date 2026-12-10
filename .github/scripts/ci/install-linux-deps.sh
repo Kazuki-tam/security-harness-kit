@@ -39,7 +39,10 @@ write_file() {
   fi
 }
 
-ubuntu_archive_pattern='archive\.ubuntu\.com|security\.ubuntu\.com|ec2\.archive\.ubuntu\.com|azure\.archive\.ubuntu\.com|mirror\+file:'
+# archive.ubuntu.com is amd64/i386. arm64 and the other ports architectures
+# use ports.ubuntu.com, including mirrors such as *.ec2.ports.ubuntu.com.
+# archive.ubuntu.com also matches azure.archive and ec2.archive mirrors.
+ubuntu_archive_pattern='(archive|security|ports)\.ubuntu\.com|mirror\+file:'
 
 ubuntu_archive_configured() {
   local etc="$1"
@@ -66,9 +69,51 @@ ubuntu_source_list() {
   return 1
 }
 
+apt_arch() {
+  if [ -n "${SHK_APT_ARCH:-}" ]; then
+    printf '%s\n' "$SHK_APT_ARCH"
+    return 0
+  fi
+  if command -v dpkg >/dev/null 2>&1; then
+    dpkg --print-architecture
+    return 0
+  fi
+  case "$(uname -m)" in
+    x86_64|amd64) printf 'amd64\n' ;;
+    aarch64|arm64) printf 'arm64\n' ;;
+    armv7l|armhf) printf 'armhf\n' ;;
+    ppc64le) printf 'ppc64el\n' ;;
+    riscv64) printf 'riscv64\n' ;;
+    s390x) printf 's390x\n' ;;
+    *)
+      echo "cannot map $(uname -m) to a Debian architecture" >&2
+      return 1
+      ;;
+  esac
+}
+
+# Prints the primary archive URI, then the security-pocket URI.
+# amd64 and i386 use archive.ubuntu.com. Every other Ubuntu architecture is
+# published on ports.ubuntu.com, including its security pocket.
+ubuntu_archive_uris() {
+  local arch="$1"
+  case "$arch" in
+    amd64|i386)
+      printf '%s\n' "http://archive.ubuntu.com/ubuntu/" "http://security.ubuntu.com/ubuntu/"
+      ;;
+    arm64|armhf|ppc64el|riscv64|s390x)
+      printf '%s\n' "http://ports.ubuntu.com/ubuntu-ports/" "http://ports.ubuntu.com/ubuntu-ports/"
+      ;;
+    *)
+      echo "unsupported apt architecture for Ubuntu archive restore: ${arch}" >&2
+      return 1
+      ;;
+  esac
+}
+
 restore_ubuntu_sources() {
   local dest="$1"
-  local codename keyring tmp
+  local codename keyring tmp arch primary security
   if [ ! -r /etc/os-release ]; then
     echo "Ubuntu archive sources are missing and /etc/os-release is unreadable" >&2
     exit 1
@@ -79,6 +124,12 @@ restore_ubuntu_sources() {
     echo "cannot determine Ubuntu codename for archive sources" >&2
     exit 1
   fi
+  arch="$(apt_arch)"
+  primary="$(ubuntu_archive_uris "$arch" | sed -n '1p')"
+  security="$(ubuntu_archive_uris "$arch" | sed -n '2p')"
+  if [ -z "$primary" ] || [ -z "$security" ]; then
+    exit 1
+  fi
   keyring="/usr/share/keyrings/ubuntu-archive-keyring.gpg"
   if [ ! -f "$keyring" ]; then
     echo "missing ${keyring}; refusing to add an unsigned Ubuntu archive" >&2
@@ -87,18 +138,18 @@ restore_ubuntu_sources() {
   tmp="$(mktemp)"
   cat >"$tmp" <<EOF
 Types: deb
-URIs: http://archive.ubuntu.com/ubuntu/
+URIs: ${primary}
 Suites: ${codename} ${codename}-updates ${codename}-backports
 Components: main universe restricted multiverse
 Signed-By: ${keyring}
 
 Types: deb
-URIs: http://security.ubuntu.com/ubuntu/
+URIs: ${security}
 Suites: ${codename}-security
 Components: main universe restricted multiverse
 Signed-By: ${keyring}
 EOF
-  echo "Ubuntu archive sources are missing or empty; restoring official ${codename} sources to ${dest}" >&2
+  echo "Ubuntu archive sources are missing or empty; restoring official ${codename} ${arch} sources to ${dest}" >&2
   mkdir -p "$(dirname "$dest")"
   write_file "$tmp" "$dest"
   rm -f "$tmp"
@@ -120,7 +171,7 @@ ensure_ubuntu_archive() {
 # Returns 0 when apt-get update output contacted an Ubuntu archive.
 ubuntu_archive_refreshed() {
   local log="$1"
-  grep -Eq 'archive\.ubuntu\.com|security\.ubuntu\.com|ec2\.archive\.ubuntu\.com|azure\.archive\.ubuntu\.com' "$log"
+  grep -Eq '(archive|security|ports)\.ubuntu\.com' "$log"
 }
 
 main() {

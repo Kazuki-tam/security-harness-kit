@@ -293,4 +293,6 @@ jobs:
         run: ./.github/scripts/ci/test-verify-cli-linkage.sh
 
       - name: test Linux apt source restore
-        run: ./.github/scripts/ci/test-install-linux-deps.sh
+        run: |
+          ./.github/scripts/ci/test-install-linux-deps.sh
+          ./.github/scripts/ci/test-install-shk.sh

@@ -62,32 +62,25 @@ sha256_file() {
   fi
 }
 
-# Cloud Agent Builds run this script from the saved install command. Do the
-# desktop package and toolchain setup before the shk version short-circuit so
-# a Build that already has `shk` still prepares a Tauri build.
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ "$(uname -s)" == "Linux" ]] && command -v apt-get >/dev/null 2>&1; then
-  bash "${repo_root}/.github/scripts/ci/install-linux-deps.sh" desktop
-fi
-if [[ -d /usr/local/rustup ]]; then
-  bash "${repo_root}/.cursor/ensure-cloud-toolchain.sh" "$repo_root"
-fi
-
-# Skip work when the pinned version is already present at INSTALL_DIR/shk (or
-# on PATH when using the default install directory).
+# Skip the download when the pinned version is already present. Do not exit:
+# desktop packages and the toolchain pin run afterwards and must not be able
+# to skip, or to block, putting shk on PATH.
+shk_ready=0
 if [ -x "${INSTALL_DIR}/shk" ]; then
   current="$("${INSTALL_DIR}/shk" --version 2>/dev/null || true)"
   if [ "$current" = "shk ${EXPECTED_BARE}" ]; then
     echo "shk already present: ${current}"
-    exit 0
+    shk_ready=1
   fi
 elif [ -z "${SHK_CLI_UNMANAGED_INSTALL:-}" ] && command -v shk >/dev/null 2>&1; then
   current="$(shk --version 2>/dev/null || true)"
   if [ "$current" = "shk ${EXPECTED_BARE}" ]; then
     echo "shk already present: ${current}"
-    exit 0
+    shk_ready=1
   fi
 fi
+
+if [ "$shk_ready" -eq 0 ]; then
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) TARGET="x86_64-unknown-linux-gnu" ;;
@@ -147,3 +140,22 @@ install_binary "${WORKDIR}/shk-cli-${TARGET}/shk" "${INSTALL_DIR}/shk"
 
 echo "${INSTALL_DIR}/shk"
 "${INSTALL_DIR}/shk" --version
+fi
+
+# shk is already on PATH. Desktop packages and the toolchain pin are for
+# Tauri builds. Either one failing (apt, a non-Ubuntu Debian without
+# ubuntu-archive-keyring.gpg, a rustup download) must not fail this script:
+# fail-closed hooks block every Shell/Read when shk is missing.
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "$(uname -s)" == "Linux" ]] && command -v apt-get >/dev/null 2>&1; then
+  deps="${SHK_LINUX_DEPS_SCRIPT:-${repo_root}/.github/scripts/ci/install-linux-deps.sh}"
+  if ! bash "$deps" desktop; then
+    echo "warning: desktop Linux packages were not installed; shk stays on PATH" >&2
+  fi
+fi
+if [[ -d /usr/local/rustup ]]; then
+  toolchain="${SHK_TOOLCHAIN_SCRIPT:-${repo_root}/.cursor/ensure-cloud-toolchain.sh}"
+  if ! bash "$toolchain" "$repo_root"; then
+    echo "warning: CI toolchain pin failed; shk stays on PATH" >&2
+  fi
+fi
