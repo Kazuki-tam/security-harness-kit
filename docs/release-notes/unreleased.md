@@ -22,4 +22,4 @@ Blocking pre hooks now deny two more groups of shell commands. If a project's ag
 
 ## Fixed
 
-- The action guard reads a command line that ends in a backslash as one line before it looks for a heredoc body. A command behind such a line (`cat <<EOF | \` / `  sudo tee /etc/hosts`) was taken for the first line of the body and not checked. The same holds for a heredoc delimiter that a trailing backslash splits.
+- The action guard reads a command line that ends in a backslash as one line before it looks for a heredoc body. A command behind such a line (`cat <<EOF | \` / `  sudo tee /etc/hosts`) was taken for the first line of the body and not checked. The same holds for a line that a quote left open runs on into, and for a heredoc delimiter that a trailing backslash splits.

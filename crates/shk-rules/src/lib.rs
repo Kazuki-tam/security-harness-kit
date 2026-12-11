@@ -1992,21 +1992,28 @@ fn apply_schema_declarations(content: &str, cfg: &RuleEngineConfig, matches: &mu
     let calls = (0..lines.len())
         .map(|index| schema_item_call(&lines, index))
         .collect::<Vec<_>>();
-    // For each line, the column its part of a reference call ends before.
-    let mut reference_end = vec![0usize; lines.len()];
+    // For each line, the column the text of a reference call ends before:
+    // of the call of the item on that line, and of one that runs on from a
+    // line above.
+    let mut own_end = vec![0usize; lines.len()];
+    let mut continued_end = vec![0usize; lines.len()];
     for (index, call) in calls.iter().enumerate() {
         let Some(SchemaCall {
             reference: true,
-            end: Some((last, column)),
+            text_ends,
             ..
         }) = call
         else {
             continue;
         };
-        for line in &mut reference_end[index..*last] {
-            *line = usize::MAX;
+        for (offset, column) in text_ends.iter().enumerate() {
+            let ends = if offset == 0 {
+                &mut own_end
+            } else {
+                &mut continued_end
+            };
+            ends[index + offset] = ends[index + offset].max(*column);
         }
-        reference_end[*last] = reference_end[*last].max(*column);
     }
     matches.retain(|found| {
         let Some(index) = found
@@ -2016,7 +2023,14 @@ fn apply_schema_declarations(content: &str, cfg: &RuleEngineConfig, matches: &mu
         else {
             return true;
         };
-        if is_name_keyed(found.kind, found.rule_id) && found.column < reference_end[index] {
+        // The item itself, and what reads a setting of its call for a key
+        // (`api_key="entry-name"`). An item on a later line of the call is
+        // still judged: an argument does not start a line with a name in
+        // upper case and `=`.
+        if is_name_keyed(found.kind, found.rule_id)
+            && (found.column < own_end[index]
+                || (found.kind != Kind::Env && found.column < continued_end[index]))
+        {
             return false;
         }
         if found.kind != Kind::Secret {
@@ -2082,9 +2096,10 @@ struct SchemaCall<'a> {
     key: &'a str,
     /// Every argument is a reference: the call carries no value.
     reference: bool,
-    /// The line the call closes on, from 0, and the column behind its `)`,
-    /// counted in characters from 1. `None` when it is never closed.
-    end: Option<(usize, usize)>,
+    /// For each line the call runs over, from the item's own, the column
+    /// its text ends before: the comment on that line, or what stands
+    /// behind the closing `)`. Counted in characters from 1.
+    text_ends: Vec<usize>,
 }
 
 /// The item on line `index` (from 0), when its value opens a resolver call.
@@ -2104,23 +2119,25 @@ fn schema_item_call<'a>(lines: &[&'a str], index: usize) -> Option<SchemaCall<'a
     }
     let mut call = String::new();
     let mut reader = CallReader::default();
+    let mut text_ends = Vec::new();
     for (offset, line) in lines[index..]
         .iter()
         .take(MAX_SCHEMA_CALL_LINES)
         .enumerate()
     {
         let text = if offset == 0 { value } else { line };
-        if let Some(end) = reader.read_line(text, &mut call) {
+        let (text_end, closed) = reader.read_line(text, &mut call);
+        let before = line.len() - text.len() + text_end;
+        text_ends.push(line[..before].chars().count() + 1);
+        if closed {
             // Nothing may follow the call except a comment.
-            let tail = text[end..].trim_start();
+            let tail = text[text_end..].trim_start();
             let reference = (tail.is_empty() || tail.starts_with('#'))
-                && resolver_call_is_reference(call.trim(), 0);
-            let behind = line.len() - text.len() + end;
-            let column = line[..behind].chars().count() + 1;
+                && resolver_call_is_reference(call.trim(), 0, key);
             return Some(SchemaCall {
                 key,
                 reference,
-                end: Some((index + offset, column)),
+                text_ends,
             });
         }
         call.push('\n');
@@ -2129,7 +2146,7 @@ fn schema_item_call<'a>(lines: &[&'a str], index: usize) -> Option<SchemaCall<'a
     Some(SchemaCall {
         key,
         reference: false,
-        end: None,
+        text_ends,
     })
 }
 
@@ -2139,39 +2156,46 @@ fn schema_item_call<'a>(lines: &[&'a str], index: usize) -> Option<SchemaCall<'a
 struct CallReader {
     depth: usize,
     quote: Option<char>,
+    escaped: bool,
 }
 
 impl CallReader {
     /// Adds `line` to `call` without its comment
-    /// (`awsSecret("prod/key"), # primary`). Returns the offset behind the
-    /// closing `)` when the call ends on this line. A `)` in a comment is
-    /// not it (`op("op://…") # rotated monthly (see wiki)`).
-    fn read_line(&mut self, line: &str, call: &mut String) -> Option<usize> {
-        let mut previous = ' ';
+    /// (`awsSecret("prod/key"), # primary`). Returns where the call's text
+    /// ends on this line, and whether that is its closing `)`. A `)` in a
+    /// comment is not it (`op("op://…") # rotated monthly (see wiki)`).
+    fn read_line(&mut self, line: &str, call: &mut String) -> (usize, bool) {
+        // A comment starts at `#` behind a blank or at the start of a line.
+        let mut after_blank = true;
         for (index, ch) in line.char_indices() {
             if let Some(open) = self.quote {
-                if ch == open {
+                // A backslash keeps the quote it stands before (`\"`).
+                if std::mem::take(&mut self.escaped) {
+                } else if ch == '\\' {
+                    self.escaped = true;
+                } else if ch == open {
                     self.quote = None;
                 }
             } else {
                 match ch {
-                    '#' if previous.is_whitespace() => return None,
+                    '#' if after_blank => return (index, false),
                     _ if RESOLVER_QUOTES.contains(&ch) => self.quote = Some(ch),
                     '(' => self.depth += 1,
                     ')' => {
                         self.depth = self.depth.saturating_sub(1);
                         if self.depth == 0 {
                             call.push(ch);
-                            return Some(index + ch.len_utf8());
+                            return (index + ch.len_utf8(), true);
                         }
                     }
                     _ => {}
                 }
             }
             call.push(ch);
-            previous = ch;
+            after_blank = matches!(ch, ' ' | '\t');
         }
-        None
+        self.escaped = false;
+        (line.len(), false)
     }
 }
 
@@ -2288,7 +2312,7 @@ const RESOLVER_SETTINGS: &[(&str, &[&str])] = &[
 /// `SCHEMA_LOOKUP_RESOLVERS`. A quoted literal is a value when `op` or a
 /// function that is not listed wraps it (`op("correct-horse-battery-staple")`,
 /// `x("…")`), and so is a bare number or switch (`x(2024)`, `x(true)`).
-fn resolver_call_is_reference(call: &str, depth: usize) -> bool {
+fn resolver_call_is_reference(call: &str, depth: usize, key: &str) -> bool {
     if depth > MAX_RESOLVER_CALL_DEPTH {
         return false;
     }
@@ -2314,7 +2338,7 @@ fn resolver_call_is_reference(call: &str, depth: usize) -> bool {
         // `varlock(prompt)` asks for the value when it is needed.
         "varlock" if inner == "prompt" => true,
         _ if SCHEMA_LOOKUP_RESOLVERS.contains(&name) => {
-            args.all(|arg| lookup_arg_is_reference(arg, depth))
+            args.all(|arg| lookup_arg_is_reference(arg, depth, key))
         }
         _ => {
             let settings = RESOLVER_SETTINGS
@@ -2322,6 +2346,7 @@ fn resolver_call_is_reference(call: &str, depth: usize) -> bool {
                 .find(|(function, _)| *function == name)
                 .map_or(&[][..], |(_, settings)| *settings);
             let args = args.collect::<Vec<_>>();
+            let passes_on = SCHEMA_PASS_ON_FUNCTIONS.contains(&name);
             // `op(dev, op://vault/item/field)`: the 1Password instance to
             // read from, by its id, ahead of the item path.
             let instance = name == "op"
@@ -2332,15 +2357,21 @@ fn resolver_call_is_reference(call: &str, depth: usize) -> bool {
                 let named = arg
                     .split_once('=')
                     .is_some_and(|(setting, _)| settings.contains(&setting.trim_end()));
-                named || resolver_arg_is_reference(arg, depth)
+                named || resolver_arg_is_reference(arg, depth, key, passes_on)
             })
         }
     }
 }
 
-/// A plugin instance id (`dev`, `prod-eu`), written without quotes.
+/// Varlock functions that hand one of their arguments on as the value. A
+/// literal among them is judged as the item's own value would be.
+const SCHEMA_PASS_ON_FUNCTIONS: &[&str] = &["cache", "fallback", "if", "remap"];
+
+/// A plugin instance id (`dev`, `prod-eu`), written without quotes. A longer
+/// word may be a value.
 fn is_instance_id(arg: &str) -> bool {
-    arg.starts_with(|c: char| c.is_ascii_alphabetic())
+    arg.len() <= 16
+        && arg.starts_with(|c: char| c.is_ascii_alphabetic())
         && arg
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
@@ -2350,7 +2381,7 @@ fn is_instance_id(arg: &str) -> bool {
 /// setting or a command, taken as written. A call among the arguments still
 /// has to be a reference itself, except `concat`, which builds the name
 /// (`awsSecret(concat("app/", $APP_ENV, "/api-key"))`).
-fn lookup_arg_is_reference(arg: &str, depth: usize) -> bool {
+fn lookup_arg_is_reference(arg: &str, depth: usize, key: &str) -> bool {
     if arg.starts_with(RESOLVER_QUOTES) || !arg.contains('(') {
         return true;
     }
@@ -2361,12 +2392,14 @@ fn lookup_arg_is_reference(arg: &str, depth: usize) -> bool {
     match concat_parts {
         Some(parts) if depth < MAX_RESOLVER_CALL_DEPTH => parts
             .into_iter()
-            .all(|part| lookup_arg_is_reference(part.trim(), depth + 1)),
-        _ => resolver_call_is_reference(arg, depth + 1),
+            .all(|part| lookup_arg_is_reference(part.trim(), depth + 1, key)),
+        _ => resolver_call_is_reference(arg, depth + 1, key),
     }
 }
 
-fn resolver_arg_is_reference(arg: &str, depth: usize) -> bool {
+/// `passes_on`: the function is one of `SCHEMA_PASS_ON_FUNCTIONS`, for the
+/// item named `key`.
+fn resolver_arg_is_reference(arg: &str, depth: usize, key: &str, passes_on: bool) -> bool {
     // A setting (`allowMissing=true`, `production=awsSecret("prod/key")`):
     // what counts is its value.
     let (arg, setting) = match arg.split_once('=') {
@@ -2374,7 +2407,7 @@ fn resolver_arg_is_reference(arg: &str, depth: usize) -> bool {
         _ => (arg, false),
     };
     if arg.contains('(') && !arg.starts_with(RESOLVER_QUOTES) {
-        return resolver_call_is_reference(arg, depth + 1);
+        return resolver_call_is_reference(arg, depth + 1, key);
     }
     // `$NAME`: another variable of the schema.
     if arg.strip_prefix('$').is_some_and(is_env_var_name) {
@@ -2387,6 +2420,9 @@ fn resolver_arg_is_reference(arg: &str, depth: usize) -> bool {
         || literal == "undefined"
         || (setting && (matches!(literal, "true" | "false") || is_number_with_unit(literal)))
         || resolver_literal_is_reference(literal)
+        // What the item would not be reported for as its own value
+        // (`PASSWORD_MIN_LENGTH=if(forEnv(production), 12, 8)`).
+        || (passes_on && !env_assignment_valid(&format!("{key}={literal}")))
 }
 
 /// `8`, `30`, `1h`, `15m`, `500ms`: a count or a duration. Longer digit runs
@@ -2458,9 +2494,13 @@ fn split_resolver_args(inner: &str) -> Option<Vec<&str>> {
     let mut start = 0;
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (index, ch) in inner.char_indices() {
         if let Some(open) = quote {
-            if ch == open {
+            if std::mem::take(&mut escaped) {
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == open {
                 quote = None;
             }
             continue;
@@ -4538,6 +4578,16 @@ jobs:
             "SESSION_SECRET=cache(randomHex(32), ttl=forever)".to_string(),
             "TOTP_TOKEN=generateOtp($TOTP_SEED, digits=8, period=60, algorithm=SHA256)"
                 .to_string(),
+            // Numbers and switches that a function of Varlock's hands on,
+            // as short as a plain value that is not reported.
+            "PASSWORD_MIN_LENGTH=if(forEnv(production), 12, 8)".to_string(),
+            "SECRET_ROTATION_ENABLED=if(eq($APP_ENV, \"production\"), true, false)".to_string(),
+            "TOKEN_EXPIRY_SECONDS=fallback($TTL, 3600)".to_string(),
+            "USE_SECRET_MANAGER=fallback($CI, false)".to_string(),
+            "DB_PASSWORD=fallback(awsSecret(\"prod/db\"), \"1234\")".to_string(),
+            "API_TOKEN=remap($APP_ENV, production=\"prod\", dev=\"dev\")".to_string(),
+            // An escaped quote and an apostrophe inside a string.
+            "GREETING_TOKEN=exec(\"echo \\\"don't\\\"\")".to_string(),
             // A placeholder behind the item it belongs to.
             format!(
                 "STRIPE_SECRET_KEY=op(\"op://dev/stripe/key\") # @placeholder={}",
@@ -4694,8 +4744,14 @@ jobs:
             // value a function passes on.
             "DB_PASSWORD=Summer(2024)\n".to_string(),
             "DB_PASSWORD=hunter(true)\n".to_string(),
-            "DB_PASSWORD=fallback(awsSecret(\"prod/db\"), \"1234\")\n".to_string(),
-            "DB_PASSWORD=cache(\"1234\", ttl=\"1h\")\n".to_string(),
+            "DB_PASSWORD=x(12345678)\n".to_string(),
+            // A long word in the place of an instance id, and a literal
+            // behind a `#` that starts no comment.
+            format!("DB_PASSWORD=op({passphrase}, op://a/b/c)\n"),
+            format!("DB_PASSWORD=fallback($A,\u{a0}#{passphrase})\nX=)\n"),
+            // Items on the lines a call that is no call runs over.
+            format!("NOTE=exec(\nDB_PASSWORD={passphrase}\nOTHER=done)\n"),
+            format!("STRIPE_KEY=keychain(\n  service=\"stripe\",\n  DB_PASSWORD={passphrase}\n)\n"),
             // An instance id in front of something that is no item path.
             format!("DB_PASSWORD=op(dev, \"{passphrase}\")\n"),
             // A call that is never closed, and one closed too far down.
@@ -4795,6 +4851,17 @@ jobs:
         assert!(
             m.iter()
                 .any(|x| x.rule_id == "secret.dotenvx_private_key" && x.line == 2),
+            "{m:?}"
+        );
+        // Neither is one in a comment among the lines of a call.
+        let text = format!(
+            "API_TOKEN=fallback(\n  $A,\n  # {private_key}={}\n  $B\n)\n",
+            "0a1b2c3d".repeat(8)
+        );
+        let m = scan_content(&text, ".env.schema", &cfg);
+        assert!(
+            m.iter()
+                .any(|x| x.rule_id == "secret.dotenvx_private_key" && x.line == 3),
             "{m:?}"
         );
         // A key in the comment behind a reference is not part of the call.
