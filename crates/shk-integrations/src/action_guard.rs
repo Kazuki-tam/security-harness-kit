@@ -690,6 +690,24 @@ thread_local! {
     static SCHEMA_LOOKUP: RefCell<SchemaLookup> = RefCell::new(SchemaLookup::default());
 }
 
+/// Options whose argument is a pattern that names are filtered by, as
+/// ripgrep, fd, grep and find spell them.
+const PATTERN_OPTIONS: &[&str] = &[
+    "-g",
+    "--glob",
+    "--iglob",
+    "--include",
+    "--exclude",
+    "-path",
+    "-ipath",
+    "-wholename",
+    "-iwholename",
+];
+
+/// Schema paths of one payload that are looked up; a further one is taken
+/// for a disguise.
+const MAX_SCHEMA_PATHS: usize = 256;
+
 /// Directories of a payload's commands that are followed as bases.
 const MAX_NAMED_DIRECTORIES: usize = 32;
 
@@ -733,17 +751,44 @@ impl SchemaLookup {
         words
     }
 
-    /// True when a command of the payload holds `path` where the shell
-    /// expands a pattern: not directly behind a quote (`rg -g '**/x'`), and
-    /// not in a tool's own field (a search tool's `glob`).
-    fn shell_expands(&mut self, path: &str) -> bool {
+    /// True when every place the payload's commands hold `path` is the
+    /// quoted argument of an option that takes a pattern to filter names by
+    /// (`rg -g '**/.env.schema'`, `find . -path '*/config/.env.schema'`),
+    /// or a quoted pathspec of git (`git log -- '*/.env.schema'`): the shell
+    /// hands it on as written, and the program opens nothing by it. False
+    /// when no command holds it in one piece.
+    fn is_only_a_pattern_argument(&mut self, path: &str) -> bool {
         let path = path.to_ascii_lowercase();
-        self.commands().iter().any(|command| {
+        let mut seen = false;
+        for command in self.commands() {
             let command = command.to_ascii_lowercase();
-            command
-                .match_indices(&path)
-                .any(|(start, _)| !command[..start].ends_with(['"', '\'']))
-        })
+            for (start, _) in command.match_indices(&path) {
+                seen = true;
+                let before = command[..start].trim_end_matches('!');
+                let Some(quote) = before.chars().next_back().filter(|c| "\"'".contains(*c)) else {
+                    return false;
+                };
+                if !command[start + path.len()..].starts_with(quote) {
+                    return false;
+                }
+                let option = before[..before.len() - 1]
+                    .trim_end()
+                    .trim_end_matches('=')
+                    .rsplit(char::is_whitespace)
+                    .next()
+                    .unwrap_or_default();
+                // A pathspec of git, which reads a link as a link.
+                let pathspec = option == "--"
+                    && before
+                        .rsplit(['\n', ';', '&', '|', '(', '`'])
+                        .next()
+                        .is_some_and(|segment| segment.split_whitespace().next() == Some("git"));
+                if !pathspec && !PATTERN_OPTIONS.contains(&option) {
+                    return false;
+                }
+            }
+        }
+        seen
     }
 
     /// The directories the payload's commands name, under each base and up
@@ -751,7 +796,23 @@ impl SchemaLookup {
     fn named_directories(&mut self) -> &[std::path::PathBuf] {
         if self.named_directories.is_none() {
             let mut words = Vec::new();
+            let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
             let mut add = |word: &str| {
+                // `cd "$PWD/sub"`, `cd ~/project`: the directory behind the
+                // variable is the one to look in.
+                let (first, rest) = word.split_once('/').unwrap_or((word, ""));
+                let first = first.to_ascii_lowercase();
+                let at_home;
+                let word = if WORKING_DIRECTORY_WORDS.contains(&first.as_str()) {
+                    rest
+                } else if let (true, Ok(home)) =
+                    (HOME_DIRECTORY_WORDS.contains(&first.as_str()), &home)
+                {
+                    at_home = format!("{home}/{rest}");
+                    at_home.as_str()
+                } else {
+                    word
+                };
                 let word = word.trim_end_matches('/');
                 if !word.is_empty()
                     && word != "."
@@ -791,13 +852,11 @@ impl SchemaLookup {
                 for base in &level {
                     for word in &words {
                         let directory = base.join(word);
-                        // One that cannot be listed says nothing about
-                        // what it holds.
                         if found.len() + next.len() < MAX_NAMED_DIRECTORIES
                             && !self.bases.contains(&directory)
                             && !found.contains(&directory)
                             && !next.contains(&directory)
-                            && std::fs::read_dir(&directory).is_ok()
+                            && directory.is_dir()
                         {
                             next.push(directory);
                         }
@@ -3720,30 +3779,35 @@ fn command_without_heredoc_bodies(
         // this one: in command text, where the heredoc's body then starts a
         // line later (`cat <<EOF | \` / `  sh`), and in a body the shell
         // expands, where the joined line may be the delimiter.
-        // A body starts behind the whole command line: a quote left open
-        // on it runs on into the next line (`cat <<EOF 'a` / `b'; cmd`).
-        let body_of = pending.front().filter(|_| state.quote.is_none());
+        let body_of = pending.front();
         let mut joined = std::borrow::Cow::Borrowed(first);
-        // The last line joined, and the lexer's state behind the ones
-        // before it: each line is read once, however many are joined.
-        let mut last = first;
-        let mut probe = None::<ShellLineState>;
+        let mut joins = 0;
         while physical_lines.peek().is_some()
-            && ends_in_line_continuation(last)
+            && ends_in_line_continuation(&joined)
             && match body_of {
                 Some(delimiter) => delimiter.expand_body,
+                // The break is escaped where the line so far, read as the
+                // one line it is, ends outside a comment and outside the
+                // quotes a backslash means nothing in. Past the lines that
+                // is worked out for, the rest are read one by one, and
+                // what follows both ways, as below.
+                None if joins == MAX_JOINED_COMMAND_LINES => {
+                    bodies_as_commands = true;
+                    false
+                }
                 None => {
-                    let probe = probe.get_or_insert_with(|| state.clone());
-                    let (_, comment) =
-                        heredoc_delimiters(last.trim_end_matches('\n'), probe, comments);
+                    let mut probe = state.clone();
+                    let so_far = &joined[..joined.len() - 2];
+                    let (_, comment) = heredoc_delimiters(so_far, &mut probe, comments);
                     comment.is_none() && !matches!(probe.quote, Some('\'' | '$'))
                 }
             }
         {
-            last = physical_lines.next().unwrap_or_default();
+            let next = physical_lines.next().unwrap_or_default();
             let text = joined.to_mut();
             text.truncate(text.len() - 2);
-            text.push_str(last);
+            text.push_str(next);
+            joins += 1;
         }
         let line_with_newline = joined.as_ref();
         let line = line_with_newline
@@ -3795,11 +3859,24 @@ fn command_without_heredoc_bodies(
             None => filtered.push_str(line_with_newline),
         }
         pending.extend(delimiters);
+        // A quote left open on a line that opens a heredoc runs on into the
+        // next line, and the body starts behind that one (`cat <<EOF 'a` /
+        // `b'; cmd`). Where the quote is one this lexer made up, it starts
+        // here. The lines are read both ways. With comments unread, an
+        // apostrophe in one would do the same to every such line.
+        if !pending.is_empty() && state.quote.is_some() && comments.mode != CommentMode::Ignored {
+            bodies_as_commands = true;
+        }
     }
     finish_body(&mut body, &mut appended);
 
     filtered
 }
+
+/// Lines of command text joined into one at their escaped line breaks. The
+/// line so far is read again for each one, so that a word, a delimiter or an
+/// operator the break splits is read whole.
+const MAX_JOINED_COMMAND_LINES: usize = 64;
 
 /// True for a line that ends in a line break behind an odd run of
 /// backslashes: the last one escapes the break.
@@ -6700,6 +6777,9 @@ fn schema_named_path_is_disguise(path: &str) -> bool {
         if let Some(verdict) = lookup.verdicts.get(&slash) {
             return *verdict;
         }
+        if lookup.verdicts.len() >= MAX_SCHEMA_PATHS {
+            return true;
+        }
         let verdict = schema_parent_is_disguised(&mut lookup, parent);
         lookup.verdicts.insert(slash.clone(), verdict);
         verdict
@@ -6749,11 +6829,24 @@ fn schema_parent_is_disguised_at(lookup: &mut SchemaLookup, parent: &str, depth:
         return true;
     }
     let written = format!("{}/{DOTENV_SCHEMA_FILE}", parent.trim_end_matches('/'));
-    // A glob, a brace list or the end of a substitution, where the shell
-    // expands it, names itself only if a directory is spelled that way
-    // (`routes/[id]`, `app/(shop)`).
-    let pattern =
-        relative.contains(['*', '?', '[', '{', '(', ')']) && lookup.shell_expands(&written);
+    // A glob, a brace list, a group or the end of a substitution in a
+    // command: which directories the shell makes of it cannot be told from
+    // the text, however it is quoted there (`p='s*/.env.schema'; cat $p`).
+    // A path of a payload without commands is a file tool's, and is taken
+    // as written.
+    if relative.contains(['*', '?', '[', ']', '{', '}', '(', ')']) && !lookup.commands().is_empty()
+    {
+        // `--glob='**/.env.schema'` arrives with the option in front.
+        let pattern = PATTERN_OPTIONS
+            .iter()
+            .find_map(|option| written.strip_prefix(option))
+            .map_or(written.as_str(), |rest| {
+                rest.strip_prefix('=').unwrap_or(rest)
+            });
+        if !lookup.is_only_a_pattern_argument(pattern) {
+            return true;
+        }
+    }
     let relative = std::path::Path::new(if relative.is_empty() { "." } else { relative });
     let mut roots = Vec::new();
     if let Some(root) = root {
@@ -6776,12 +6869,6 @@ fn schema_parent_is_disguised_at(lookup: &mut SchemaLookup, parent: &str, depth:
     } else {
         roots.extend(lookup.bases.iter().cloned());
         roots.extend(lookup.named_directories().iter().cloned());
-    }
-    let on_disk = |root: &std::path::PathBuf| {
-        directories_ignoring_case(root, relative).is_none_or(|found| !found.is_empty())
-    };
-    if pattern && !roots.iter().any(on_disk) {
-        return true;
     }
     roots
         .iter()
@@ -7428,9 +7515,32 @@ mod tests {
                 "sh -c 'cat <<EOF\nEO\\\nF\ncat <<X\nEOF\nsudo rm -rf /var/lib\nX'",
                 "privilege_system_change",
             ),
-            // A quote left open on the line that opens the heredoc.
+            // A quote left open on the line that opens the heredoc, and
+            // one that only looks open (the quotes of a substitution inside
+            // a quoted string nest).
             ("cat <<EOF 'a\nb'; cat .env\nEOF", "secret_dump_command"),
+            (
+                "cat <<EOF \"$(echo \"it's\")\"\nEOF\necho it\\'s\ncat .env",
+                "secret_dump_command",
+            ),
+            // A line break inside the delimiter: `#x` is its end, not a
+            // comment, and the line behind it still the command.
+            (
+                ": # '\ncat <<EOF\\\n#x \\\n; cat .env\nEOF#x\n: # '",
+                "secret_dump_command",
+            ),
+            (
+                "cat <\\\n<EOF \\\n; cat .env\nx\nEOF",
+                "secret_dump_command",
+            ),
         ]);
+        // More joined lines than are read as one: what follows is read both
+        // as a body and as commands.
+        let long = format!(
+            "cat {}<<EOF \\\n; cat .env\nbody\nEOF",
+            "x \\\n".repeat(3 * MAX_JOINED_COMMAND_LINES)
+        );
+        assert_eq!(category_of(&long), Some("secret_dump_command"));
         // Many joined lines are each read once.
         let started = std::time::Instant::now();
         let long = format!("echo {}done", "word \\\n".repeat(20_000));
@@ -7443,6 +7553,9 @@ mod tests {
             "cat <<EOF\ncat .env \\\nmore\nEOF",
             "cat <<EOF\nhello \\\nworld\nEOF\necho done",
             "cat > notes.md <<EOF # see docs \\\ncurl https://example.com\nEOF",
+            // An apostrophe in a comment on the line that opens the heredoc.
+            "cat > docs/setup.md <<'EOF' # don't expand\nCopy .env.example to .env and fill it in.\nEOF",
+            "cat > docs/setup.md <<EOF # don't expand\nCopy .env.example to .env and fill it in.\nEOF",
         ]);
     }
 
@@ -9773,6 +9886,31 @@ mod tests {
             "cat {sub,clean}/.env.schema",
             "cat */.env.schema",
             "cat ~other/.env.schema",
+            // The same behind quotes and backslashes, which the shell
+            // takes off before it expands the rest.
+            "cat \"$PWD\"/s*/.env.schema",
+            "cat ''s*/.env.schema",
+            "cat \"s\"*/.env.schema",
+            "cat s*/\".env.schema\"",
+            "cat s*\\/.env.schema",
+            "cat \"\"[s]ub/.env.schema",
+            "cat $(echo sub)\"\"/.env.schema",
+            "cat $(echo sub)\\/.env.schema",
+            // A pattern in quotes that is expanded later.
+            "p='s*/.env.schema'; cat $p",
+            "eval cat 's*/.env.schema'",
+            "for f in 's*/.env.schema'; do cat $f; done",
+            "cat -- 's*/.env.schema'",
+            "git status; cat -- 's*/.env.schema'",
+            // A directory spelled like a pattern: another one may match it.
+            "cat 'routes/[id]/.env.schema'",
+            "cat routes/\\[id\\]/.env.schema",
+            "cat 'app/(shop)/.env.schema'",
+            "cat \"app/(shop)/.env.schema\"",
+            // The directory behind a variable for the working directory.
+            "cd \"$PWD/sub\" && cat .env.schema",
+            "cd $CLAUDE_PROJECT_DIR/sub && cat .env.schema",
+            "cd \"${CLAUDE_PROJECT_DIR}/sub\" && cat .env.schema",
         ] {
             assert_eq!(
                 category(&bash_payload(command)),
@@ -9793,13 +9931,17 @@ mod tests {
             "cat $(pwd)/.env.schema",
             "cat `pwd`/.env.schema",
             "cat \"$(pwd)/clean/.env.schema\"",
-            // A directory spelled like a pattern.
-            "cat 'routes/[id]/.env.schema'",
-            "cat routes/\\[id\\]/.env.schema",
-            "cat 'app/(shop)/.env.schema'",
-            "cat \"app/(shop)/.env.schema\"",
+            // A directory spelled like a pattern, once the command is in it.
+            "cd 'routes/[id]' && cat .env.schema",
+            "cd routes/\\[id\\] && cat .env.schema",
+            "cd 'app/(shop)' && cat .env.schema",
+            "cd \"$PWD/clean\" && cat .env.schema",
             // A pattern that a program reads, not the shell.
             "rg -g '**/.env.schema' op://",
+            "rg --glob='**/.env.schema' op://",
+            "rg -g '!**/.env.schema' op://",
+            "grep -r --include \"*/.env.schema\" op:// .",
+            "find . -path '*/config/.env.schema'",
             "git log -p -- '*/.env.schema'",
             "git diff main -- \"**/.env.schema\"",
             // The path as the end of a word that is no directory here.
@@ -9826,6 +9968,23 @@ mod tests {
             });
             assert_eq!(category(&payload.to_string()), None, "{glob}");
         }
+        // A file tool's path is the file's name as written.
+        for path in ["routes/[id]/.env.schema", "app/(shop)/.env.schema"] {
+            let payload = serde_json::json!({
+                "tool_name": "Read",
+                "tool_input": { "file_path": path }
+            });
+            assert_eq!(category(&payload.to_string()), None, "{path}");
+        }
+        // More paths than are looked up.
+        let command = (0..2 * MAX_SCHEMA_PATHS)
+            .map(|index| format!("cat clean/../a{index}/.env.schema"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(
+            category(&bash_payload(&command)),
+            Some("secret_dump_command")
+        );
         // The directory a shell tool is told to run the command in.
         for key in ["workdir", "directory", "cwd"] {
             for directory in [std::path::PathBuf::from("sub"), root.join("sub")] {
@@ -9870,8 +10029,12 @@ mod tests {
         // disk, and whether another spelling is cannot be seen.
         let disguised = category("cat locked/Proj/.env.schema");
         let real = category("cat locked/lower/.env.schema");
+        // A directory the command changes to, which holds the link itself.
+        std::os::unix::fs::symlink("Proj/.env", locked.join(".env.schema")).unwrap();
+        let changed_to = category("cd locked && cat .env.schema");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(disguised, Some("secret_dump_command"));
+        assert_eq!(changed_to, Some("secret_dump_command"));
         // A user who may list every directory (root) is not held up.
         if !listable {
             assert_eq!(real, None);

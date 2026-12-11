@@ -2422,7 +2422,33 @@ fn resolver_arg_is_reference(arg: &str, depth: usize, key: &str, passes_on: bool
         || resolver_literal_is_reference(literal)
         // What the item would not be reported for as its own value
         // (`PASSWORD_MIN_LENGTH=if(forEnv(production), 12, 8)`).
-        || (passes_on && !env_assignment_valid(&format!("{key}={literal}")))
+        || (passes_on && is_one_literal(arg) && !name_keyed_rule_reports(key, arg, literal))
+}
+
+/// One word, or one quoted string: not two arguments with the comma between
+/// them left out (`fallback($A "…")`).
+fn is_one_literal(arg: &str) -> bool {
+    let inner = unquote_resolver_arg(arg);
+    if inner.len() < arg.len() {
+        return !inner.contains(&arg[..1]);
+    }
+    !arg.contains(|c: char| c.is_whitespace() || RESOLVER_QUOTES.contains(&c))
+}
+
+/// True when a rule that goes by an item's name reports `literal` as the
+/// value of the item `key`, written with its quotes (`arg`) or without.
+fn name_keyed_rule_reports(key: &str, arg: &str, literal: &str) -> bool {
+    [arg, literal].iter().any(|value| {
+        let line = format!("{key}={value}");
+        RULES
+            .iter()
+            .filter(|rule| is_name_keyed(rule.kind, rule.id))
+            .any(|rule| {
+                rule.re
+                    .find_iter(&line)
+                    .any(|found| built_in_rule_match_is_valid(rule, &line, found))
+            })
+    })
 }
 
 /// `8`, `30`, `1h`, `15m`, `500ms`: a count or a duration. Longer digit runs
@@ -4768,6 +4794,23 @@ jobs:
                 m.iter().any(|x| x.rule_id == "env.sensitive_assignment"),
                 "{text}: {m:?}"
             );
+        }
+        // A literal a function passes on, which only a rule other than the
+        // one for assignments reports as the item's own value, and one
+        // behind a comma that is left out.
+        let filler = ["aB3dxx", "xxE5gH7jK9mN2pQ4sT6vW8"].concat();
+        let prefixed = ["your_", "aB3dE5gH7jK9mN2pQ4sT6vW8"].concat();
+        for text in [
+            // As the items' own values, to show what reports them.
+            format!("API_KEY=\"{filler}\"\n"),
+            format!("DOTENV_PRIVATE_KEY=\"{prefixed}\"\n"),
+            format!("API_KEY=fallback($A, \"{filler}\")\n"),
+            format!("DOTENV_PRIVATE_KEY=fallback($A, \"{prefixed}\")\n"),
+            format!("API_KEY=fallback($A \"{passphrase}\")\n"),
+            format!("API_KEY=fallback($A, \"a\" \"{passphrase}\")\n"),
+        ] {
+            let m = scan_content(&text, ".env.schema", &cfg);
+            assert!(!m.is_empty(), "{text}: {m:?}");
         }
         // One finding for the item, on the line it starts at.
         let text = format!("# schema\n\nDB_PASSWORD=fallback(\n  \"{passphrase}\"\n)\n");
