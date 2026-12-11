@@ -6826,6 +6826,153 @@ fn doctor_json_always_warns_for_dotenvx_private_key_file() {
     assert_eq!(keys["state"], "plaintext");
 }
 
+#[test]
+fn doctor_json_reports_env_schema_apart_from_env_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("shk.toml"), "").unwrap();
+    let report = || {
+        let out = shk_cmd()
+            .args(["doctor", "--json"])
+            .current_dir(dir.path())
+            .output()
+            .expect("doctor --json");
+        assert!(
+            out.status.success() || out.status.code() == Some(1),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+
+    let absent = report();
+    assert!(absent["envSchema"].is_null(), "{absent}");
+    assert!(
+        absent["envFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|file| file["name"] != ".env.schema")
+    );
+
+    std::fs::write(
+        dir.path().join(".env.schema"),
+        "API_TOKEN=op(\"op://vault/item/token\")\n",
+    )
+    .unwrap();
+    let clean = report();
+    assert_eq!(clean["envSchema"]["name"], ".env.schema");
+    assert_eq!(clean["envSchema"]["findingCount"], 0);
+    assert!(
+        clean["envFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|file| file["name"] != ".env.schema")
+    );
+
+    std::fs::write(
+        dir.path().join(".env.schema"),
+        "DB_PASSWORD=correct-horse-battery-staple\n",
+    )
+    .unwrap();
+    let dirty = report();
+    assert_eq!(dirty["envSchema"]["findingCount"], 1);
+    assert_eq!(
+        dirty["warningCount"].as_u64().unwrap(),
+        clean["warningCount"].as_u64().unwrap() + 1,
+        "clean={clean} dirty={dirty}"
+    );
+    assert_eq!(dirty["ok"], false);
+}
+
+#[test]
+fn hook_read_of_env_schema_blocks_real_secrets_at_every_threshold() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("shk.toml"), "").unwrap();
+    let run = |fail_on: Option<&str>| {
+        let mut cmd = shk_cmd();
+        cmd.args(["scan", "--hook-mode", "claude-code"]);
+        if let Some(level) = fail_on {
+            cmd.args(["--fail-on", level]);
+        }
+        let payload = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "tool_input": { "file_path": ".env.schema" }
+        })
+        .to_string();
+        let mut child = cmd
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let blocked = |out: std::process::Output, what: &str| {
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{what}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let allowed = |out: std::process::Output, what: &str| {
+        assert!(
+            out.status.success(),
+            "{what}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    std::fs::write(
+        dir.path().join(".env.schema"),
+        "API_TOKEN=op(\"op://vault/item/token\")\nAPP_ENV=development\n",
+    )
+    .unwrap();
+    for level in [
+        None,
+        Some("low"),
+        Some("medium"),
+        Some("high"),
+        Some("critical"),
+    ] {
+        allowed(run(level), "clean schema");
+    }
+
+    let key = synthetic_openai_key('z');
+    for body in [
+        format!("OPENAI_API_KEY={key}\n"),
+        format!("OPENAI_API_KEY=x(\"{key}\")\n"),
+        "DB_PASSWORD=correct-horse-battery-staple\n".to_string(),
+        "DB_PASSWORD=x(\"correct-horse-battery-staple\")\n".to_string(),
+        "DB_PASSWORD=op(\"correct-horse-battery-staple\")\n".to_string(),
+    ] {
+        std::fs::write(dir.path().join(".env.schema"), &body).unwrap();
+        for level in [
+            None,
+            Some("low"),
+            Some("medium"),
+            Some("high"),
+            Some("critical"),
+        ] {
+            blocked(run(level), &format!("{body} at {level:?}"));
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn doctor_json_does_not_run_onepassword_live_checks() {
