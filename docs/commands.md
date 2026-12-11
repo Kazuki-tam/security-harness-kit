@@ -1014,9 +1014,9 @@ The guard also denies commands that print a secret from the place it is stored, 
 | Azure | `az keyvault secret show`, `az keyvault secret download`, `az account get-access-token` |
 | Vault, Doppler, Infisical | `vault read`, `vault kv get`, `doppler secrets get`, `doppler secrets download`, `infisical export`, `infisical secrets get` |
 | GitHub CLI, Git | `gh auth token`, `gh auth status --show-token`, `git credential fill`, `git credential-<helper> get` |
-| Kubernetes | `kubectl get secret … -o <format>` or `--template=…` (also `oc`), except `-o name` and `-o wide` |
+| Kubernetes | `kubectl get secret … -o <format>` or `--template=…` (also `oc`), except `-o name` and `-o wide`; `kubectl get --raw` with the path of a secret |
 
-Commands that list, create, or update entries are allowed (`op item list`, `aws secretsmanager list-secrets`, `vault kv put`, `gh auth status`), as are commands that hand the values to a program without printing them (`op run -- …`, `doppler run -- …`, `varlock run -- …`). Allow a read that a project needs with an entry such as `allow = ["Bash(op read op://dev/*)"]`.
+Commands that list, create, or update entries are allowed (`op item list`, `aws secretsmanager list-secrets`, `vault kv put`, `gh auth status`), as are commands that hand the values to a program without printing them (`op run -- …`, `doppler run -- …`, `varlock run -- …`). Allow a read that a project needs with an entry such as `allow = ["Bash(op read op://dev/*)"]`. Behind a wrapper whose options the guard does not know (`xargs -n 20 grep -n pass src`), the word `pass` is only read as the password store when `show` follows it.
 
 In the `recommended` and `strict` profiles the guard denies commands that take what runs after them off the proxy, or that turn off TLS verification (category `broker_bypass`). A credential broker is a proxy that adds the real credential to a request, so that the agent only holds a placeholder. It depends on both settings, and an agent that meets a certificate or connection error tends to switch them off instead of reporting the error:
 

@@ -1105,8 +1105,23 @@ const TOOL_NAME_KEYS: &[&str] = &[
 /// `create_file`, `insert_edit_into_file`, `apply_patch`, `pre_write_code`.
 const WRITE_TOOL_NAME_WORDS: &[&str] = &[
     "write", "edit", "replace", "create", "insert", "append", "patch", "update", "delete",
-    "remove", "rename", "move",
+    "remove", "rename", "move", "save", "modify", "truncate",
 ];
+
+/// Starts of a tool's name that say the same (`put_file`,
+/// `set_file_contents`); inside a name they are part of other words.
+const WRITE_TOOL_NAME_PREFIXES: &[&str] = &["put", "set_"];
+
+/// True when a tool of this name, in lower case, changes the file it is
+/// given. An MCP tool is named `mcp__<server>__<tool>`; the server's name
+/// (`text-editor`) says nothing about the call.
+fn tool_name_writes(name: &str) -> bool {
+    let tool = name.rsplit("__").next().unwrap_or(name);
+    contains_any(tool, WRITE_TOOL_NAME_WORDS)
+        || WRITE_TOOL_NAME_PREFIXES
+            .iter()
+            .any(|prefix| tool.starts_with(prefix))
+}
 
 /// True when the payload's tool changes the file it names, going by the
 /// tool's name. A payload that does not name its tool is taken for a write
@@ -1115,14 +1130,18 @@ fn payload_tool_writes(v: &Value) -> bool {
     let mut names = TOOL_NAME_KEYS
         .iter()
         .filter_map(|key| v.get(key).and_then(Value::as_str))
-        // Antigravity nests the call.
+        // Antigravity nests the call, and Windsurf the name of an MCP tool.
         .chain(v.pointer("/toolCall/name").and_then(Value::as_str))
+        .chain(
+            v.pointer("/tool_info/mcp_tool_name")
+                .and_then(Value::as_str),
+        )
         .map(str::to_ascii_lowercase)
         .peekable();
     if names.peek().is_none() {
         return access_kind_for_path(v).0 == "write";
     }
-    names.any(|name| contains_any(&name, WRITE_TOOL_NAME_WORDS))
+    names.any(|name| tool_name_writes(&name))
 }
 
 /// True when a search tool's file glob can select a dotenv file.
@@ -1179,7 +1198,9 @@ fn glob_matches_any(pattern: &str, names: &[&str]) -> bool {
 
 fn candidate_paths(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    collect_strings_for_keys(v, TARGET_PATH_KEYS, &mut out);
+    // Each path of a list is a path of its own (`paths: [".env.schema",
+    // "README.md"]`); joined, the two would read as one dotenv file.
+    collect_strings(v, TARGET_PATH_KEYS, false, &mut out);
     out.sort();
     out.dedup();
     out
@@ -1294,26 +1315,32 @@ fn candidate_commands(v: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The strings under `keys`, at any depth. A list of strings is also added
+/// as one string, its items joined by spaces: an argv list is one command.
 fn collect_strings_for_keys(v: &Value, keys: &[&str], acc: &mut Vec<String>) {
+    collect_strings(v, keys, true, acc);
+}
+
+fn collect_strings(v: &Value, keys: &[&str], join_lists: bool, acc: &mut Vec<String>) {
     match v {
         Value::Object(map) => {
             for (key, value) in map {
                 if keys.iter().any(|candidate| candidate == &key.as_str()) {
-                    push_string_values(value, acc);
+                    push_string_values(value, join_lists, acc);
                 }
-                collect_strings_for_keys(value, keys, acc);
+                collect_strings(value, keys, join_lists, acc);
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_strings_for_keys(item, keys, acc);
+                collect_strings(item, keys, join_lists, acc);
             }
         }
         _ => {}
     }
 }
 
-fn push_string_values(v: &Value, acc: &mut Vec<String>) {
+fn push_string_values(v: &Value, join_lists: bool, acc: &mut Vec<String>) {
     match v {
         Value::String(s) => acc.push(s.clone()),
         Value::Array(items) => {
@@ -1322,16 +1349,16 @@ fn push_string_values(v: &Value, acc: &mut Vec<String>) {
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join(" ");
-            if !joined.is_empty() {
+            if join_lists && !joined.is_empty() {
                 acc.push(joined);
             }
             for item in items {
-                push_string_values(item, acc);
+                push_string_values(item, join_lists, acc);
             }
         }
         Value::Object(map) => {
             for value in map.values() {
-                push_string_values(value, acc);
+                push_string_values(value, join_lists, acc);
             }
         }
         _ => {}
@@ -1761,7 +1788,7 @@ impl<'a> CommandScan<'a> {
                 &mut late_screen
             };
             let screen = screen.get_or_insert_with(|| PlainTailScreen::new(base, *start, self));
-            if !screen.may_be_flagged(word, base, *start) {
+            if !screen.may_be_flagged(word, base, *start) || pass_as_argument(word, candidate) {
                 continue;
             }
             if !first_visit(candidate.len(), full) {
@@ -2011,6 +2038,18 @@ impl PlainTailScreen {
             .any(|command| command.starts_with(prefix.as_str()))
         }) || self.deny_needles.iter().any(|last| *last >= start)
     }
+}
+
+/// True when `pass`, as one of several words that may start the command a
+/// wrapper runs, is more likely an argument (`xargs -n 20 grep -n pass src`).
+/// There it is only taken for the password store where it asks for an entry
+/// with `show`. `candidate` is the command's text from that word on.
+fn pass_as_argument(word: &str, candidate: &str) -> bool {
+    command_basename(word) == "pass"
+        && candidate
+            .split_whitespace()
+            .nth(1)
+            .is_none_or(|next| next.replace(SHELL_QUOTING, "") != "show")
 }
 
 /// True when a bare word names a command the guard may flag or unwrap:
@@ -2800,14 +2839,20 @@ fn shell_words_unquoted(command: &str, ansi_c: bool) -> Vec<ShellWord> {
             flush(&mut words, &mut text, &mut start, &mut glob, index);
             continue;
         }
+        // A line continuation joins two lines. It is no part of a word and
+        // starts none, so the indentation behind it leaves no empty word.
+        if ch == '\\' && chars.next_if(|(_, next)| *next == '\n').is_some() {
+            continue;
+        }
         if start.is_none() {
             start = Some(index);
         }
         match ch {
-            '\\' => match chars.next() {
-                Some((_, '\n')) | None => {}
-                Some((_, next)) => text.push(next),
-            },
+            '\\' => {
+                if let Some((_, next)) = chars.next() {
+                    text.push(next);
+                }
+            }
             '\'' | '"' => {
                 let after_dollar = ansi_c && was_after_dollar;
                 if after_dollar && text.ends_with('$') {
@@ -5185,8 +5230,7 @@ fn secret_store_read_command(cmd: &str, normalized: &str, ansi_c: bool) -> bool 
     let mut arguments = words.collect::<Vec<_>>();
     // `gcloud beta secrets versions access …`.
     if cmd == "gcloud"
-        && let Some(track) = arguments.iter().position(|word| !is_option_word(word))
-        && matches!(arguments[track].as_str(), "alpha" | "beta")
+        && let Some(track) = gcloud_release_track(&arguments)
     {
         arguments.remove(track);
     }
@@ -5233,6 +5277,25 @@ fn secret_store_read_command(cmd: &str, normalized: &str, ansi_c: bool) -> bool 
     }
 }
 
+/// The place of the release track in `gcloud beta secrets …`. Options may
+/// stand in front of it, and a word behind an option may be that option's
+/// value (`gcloud --project dev beta secrets …`).
+fn gcloud_release_track(arguments: &[String]) -> Option<usize> {
+    let mut after_option = false;
+    for (index, word) in arguments.iter().enumerate() {
+        if is_option_word(word) {
+            after_option = !word.contains('=');
+        } else if matches!(word.as_str(), "alpha" | "beta") {
+            return Some(index);
+        } else if after_option {
+            after_option = false;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
 /// `kubectl` options that take their value from the next word, in lower
 /// case. A value is not a resource: `kubectl get pods -n secrets`.
 const KUBECTL_VALUE_OPTIONS: &[&str] = &[
@@ -5244,27 +5307,67 @@ const KUBECTL_VALUE_OPTIONS: &[&str] = &[
     "--user",
     "--kubeconfig",
     "--filename",
+    "--kustomize",
     "--sort-by",
     "--label-columns",
     "--chunk-size",
+    "--subresource",
     "--server",
     "--token",
     "--as",
+    "--as-group",
+    "--as-uid",
     "--request-timeout",
+    "--certificate-authority",
+    "--client-certificate",
+    "--client-key",
+    "--tls-server-name",
+    "--cache-dir",
+    "--v",
+];
+
+/// `kubectl get` options that take no value, in lower case. A long option in
+/// neither list may or may not take the next word as its value.
+const KUBECTL_BOOLEAN_OPTIONS: &[&str] = &[
+    "--all-namespaces",
+    "--watch",
+    "--watch-only",
+    "--output-watch-events",
+    "--show-labels",
+    "--show-kind",
+    "--show-managed-fields",
+    "--no-headers",
+    "--ignore-not-found",
+    "--recursive",
+    "--server-print",
+    "--allow-missing-template-keys",
+    "--insecure-skip-tls-verify",
+    "--match-server-version",
+    "--warnings-as-errors",
+    "--disable-compression",
 ];
 
 /// Short `kubectl` options that take a value, `-o` aside, in lower case
 /// (`-L` arrives as `-l`).
-const KUBECTL_SHORT_VALUE_FLAGS: &[char] = &['n', 'l', 'f', 'k', 's'];
+const KUBECTL_SHORT_VALUE_FLAGS: &[char] = &['n', 'l', 'f', 'k', 's', 'v'];
 
 /// What a word of a `kubectl get` command is.
 enum KubectlWord<'a> {
-    /// An output format: `-o yaml`, `-oyaml`, `-Ao yaml`, `--output=json`,
-    /// or a template, which selects the `go-template` format.
+    /// An output format: `-o yaml`, `-oyaml`, `-Ao yaml`, `--output=json`.
+    /// Without a format here, the next word is it.
     Output(Option<&'a str>),
+    /// `--template`, which selects the `go-template` format. Its text is the
+    /// next word unless it is attached.
+    Template {
+        attached: bool,
+    },
+    /// `--raw <path>`: a request for the path as it is.
+    Raw(Option<&'a str>),
     /// An option whose value is the next word.
     TakesValue,
     Flag,
+    /// A long option that is not known: the next word may be its value.
+    UnknownOption,
     Operand,
 }
 
@@ -5276,11 +5379,13 @@ fn kubectl_word(word: &str) -> KubectlWord<'_> {
         };
         return match name {
             "output" => KubectlWord::Output(value),
-            "template" => KubectlWord::Output(Some("go-template")),
-            _ if value.is_none() && KUBECTL_VALUE_OPTIONS.contains(&word) => {
-                KubectlWord::TakesValue
-            }
-            _ => KubectlWord::Flag,
+            "template" => KubectlWord::Template {
+                attached: value.is_some(),
+            },
+            "raw" => KubectlWord::Raw(value),
+            _ if value.is_some() || KUBECTL_BOOLEAN_OPTIONS.contains(&word) => KubectlWord::Flag,
+            _ if KUBECTL_VALUE_OPTIONS.contains(&word) => KubectlWord::TakesValue,
+            _ => KubectlWord::UnknownOption,
         };
     }
     let Some(cluster) = word.strip_prefix('-').filter(|cluster| !cluster.is_empty()) else {
@@ -5305,25 +5410,47 @@ fn kubectl_word(word: &str) -> KubectlWord<'_> {
 
 /// True for `kubectl get secret … -o yaml`: an output format, or a template,
 /// that includes the secret's data. The default table, `-o name` and
-/// `-o wide` do not.
+/// `-o wide` do not. `kubectl get --raw` with the path of a secret prints it
+/// as well.
 fn kubectl_prints_secret(arguments: &[String]) -> bool {
     let Some(rest) = after_subcommands(arguments, &["get"]) else {
         return false;
     };
     let mut prints_data = false;
     let mut operands = Vec::new();
+    // The first operand stands behind an option that is not known, so it may
+    // be that option's value and the resource types the operand behind it.
+    let mut first_may_be_value = false;
+    let mut after_unknown_option = false;
     let mut words = rest.iter();
     while let Some(word) = words.next() {
+        let unknown_option = std::mem::take(&mut after_unknown_option);
         match kubectl_word(word) {
             KubectlWord::Output(format) => {
                 let format = format.or_else(|| words.next().map(String::as_str));
                 prints_data |= format.is_some_and(|format| !matches!(format, "name" | "wide"));
             }
+            KubectlWord::Template { attached } => {
+                prints_data = true;
+                if !attached {
+                    words.next();
+                }
+            }
+            KubectlWord::Raw(path) => {
+                let path = path.or_else(|| words.next().map(String::as_str));
+                if path.is_some_and(|path| path.contains("/secrets")) {
+                    return true;
+                }
+            }
             KubectlWord::TakesValue => {
                 words.next();
             }
             KubectlWord::Flag => {}
-            KubectlWord::Operand => operands.push(word.as_str()),
+            KubectlWord::UnknownOption => after_unknown_option = true,
+            KubectlWord::Operand => {
+                first_may_be_value |= unknown_option && operands.is_empty();
+                operands.push(word.as_str());
+            }
         }
     }
     // `secret`, `secrets`, `pods,secrets`, `secrets.v1.`, `secret/name`. The
@@ -5336,7 +5463,11 @@ fn kubectl_prints_secret(arguments: &[String]) -> bool {
         })
     };
     let typed_names = operands.first().is_some_and(|first| first.contains('/'));
-    let resources = if typed_names { operands.len() } else { 1 };
+    let resources = if typed_names {
+        operands.len()
+    } else {
+        1 + usize::from(first_may_be_value)
+    };
     prints_data && operands.iter().take(resources).any(names_secret)
 }
 
@@ -5368,12 +5499,12 @@ fn weakens_proxy_or_tls(assignment: &str) -> bool {
 /// in the broker's configuration instead.
 fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
     // Nearly every command ends here, before its words are read again. A
-    // quote or a backslash may split a marker (`HTTPS_"PROXY"`), so those
-    // commands are read in full.
+    // quote, a backslash or a line continuation may split a marker
+    // (`HTTPS_"PROXY"`), so the text is also searched without them.
     let has_marker = contains_any(normalized, BROKER_BYPASS_MARKERS)
         || (normalized.contains(SHELL_QUOTING)
             && contains_any(
-                &normalized.replace(SHELL_QUOTING, ""),
+                &normalized.replace("\\\n", "").replace(SHELL_QUOTING, ""),
                 BROKER_BYPASS_MARKERS,
             ));
     if !has_marker {
@@ -5394,13 +5525,16 @@ fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
     {
         return true;
     }
-    // `builtin unset HTTPS_PROXY`.
-    let builtin = usize::from(words.get(assigned).is_some_and(|word| word == "builtin"));
-    let Some(command) = words.get(assigned + builtin) else {
+    // `builtin unset HTTPS_PROXY`, `builtin command unset HTTPS_PROXY`.
+    let prefixes = words[assigned..]
+        .iter()
+        .take_while(|word| matches!(word.as_str(), "builtin" | "command"))
+        .count();
+    let Some(command) = words.get(assigned + prefixes) else {
         return false;
     };
     let cmd = command_basename(command);
-    let arguments = &words[assigned + builtin + 1..];
+    let arguments = &words[assigned + prefixes + 1..];
     let names_proxy_variable = |word: &String| PROXY_VARIABLES.contains(&word.as_str());
     match cmd {
         "unset" => arguments.iter().any(names_proxy_variable),
@@ -5422,14 +5556,17 @@ fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
                 .next()
                 .unwrap_or_default();
             arguments.iter().enumerate().any(|(index, word)| {
-                if word == "--no-strict-ssl" {
-                    return true;
-                }
                 let bare = word.trim_start_matches('-');
-                let (key, value) = match bare.split_once('=') {
+                let (key, attached) = match bare.split_once('=') {
                     Some((key, value)) => (key, Some(value)),
-                    None => (bare, arguments.get(index + 1).map(String::as_str)),
+                    None => (bare, None),
                 };
+                // `--no-strict-ssl`, `--no-strict-ssl=true`. Without a dash
+                // the word is a name (`pnpm add no-strict-ssl`).
+                if key == "no-strict-ssl" {
+                    return is_option_word(word) && !attached.is_some_and(is_falsy_setting);
+                }
+                let value = attached.or_else(|| arguments.get(index + 1).map(String::as_str));
                 // `enableStrictSsl` is Yarn's name for the setting.
                 matches!(key, "strict-ssl" | "enablestrictssl")
                     && value.is_some_and(is_falsy_setting)
@@ -5440,7 +5577,14 @@ fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
 }
 
 /// Options of `git` itself that take their value from the next word.
-const GIT_VALUE_OPTIONS: &[&str] = &["--git-dir", "--work-tree", "--namespace", "--config-env"];
+const GIT_VALUE_OPTIONS: &[&str] = &[
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--attr-source",
+    "--super-prefix",
+];
 
 /// True when git is told not to verify certificates: `git -c
 /// http.sslVerify=false …`, `git clone --config http.sslVerify=false …`,
@@ -8706,9 +8850,41 @@ mod tests {
                 "agent_action_name": "pre_read_code",
                 "tool_info": { "file_path": ".env.schema" }
             }),
+            // The MCP server's name says nothing about the call.
+            serde_json::json!({
+                "tool_name": "mcp__text-editor__get_text_file_contents",
+                "tool_input": { "path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "tool_name": "mcp__updates__read_file",
+                "tool_input": { "path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "agent_action_name": "pre_mcp_tool_use",
+                "tool_info": {
+                    "mcp_server_name": "editor",
+                    "mcp_tool_name": "read_file",
+                    "mcp_tool_arguments": { "path": ".env.schema" }
+                }
+            }),
+            // Each path of a list is judged on its own.
+            serde_json::json!({
+                "tool_name": "mcp__filesystem__read_multiple_files",
+                "tool_input": { "paths": [".env.schema", "README.md"] }
+            }),
+            serde_json::json!({
+                "tool_name": "mcp__filesystem__read_multiple_files",
+                "tool_input": { "paths": [".env.example", "README.md"] }
+            }),
         ] {
             assert_eq!(category_of_payload(payload.clone()), None, "{payload}");
         }
+        // A list that holds a real dotenv file is still denied.
+        let payload = serde_json::json!({
+            "tool_name": "mcp__filesystem__read_multiple_files",
+            "tool_input": { "paths": ["README.md", ".env"] }
+        });
+        assert_eq!(category_of_payload(payload), Some("secret_file_access"));
         // Writes, under each agent's name for the tool.
         for payload in [
             serde_json::json!({
@@ -8732,6 +8908,27 @@ mod tests {
             serde_json::json!({
                 "agent_action_name": "pre_write_code",
                 "tool_info": { "file_path": ".env.schema" }
+            }),
+            // Windsurf names an MCP tool inside `tool_info`.
+            serde_json::json!({
+                "agent_action_name": "pre_mcp_tool_use",
+                "tool_info": {
+                    "mcp_server_name": "filesystem",
+                    "mcp_tool_name": "write_file",
+                    "mcp_tool_arguments": { "path": ".env.schema", "content": "A=1\n" }
+                }
+            }),
+            serde_json::json!({
+                "tool_name": "mcp__fs__save_file",
+                "tool_input": { "path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "tool_name": "mcp__fs__put_file",
+                "tool_input": { "path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "tool_name": "mcp__fs__set_file_contents",
+                "tool_input": { "path": ".env.schema" }
             }),
             // No tool name: the payload's own words decide.
             serde_json::json!({ "action": "write", "file_path": ".env.schema" }),
@@ -11241,6 +11438,53 @@ mod tests {
             ("token=$(op read op://v/i/f)", "secret_dump_command"),
             ("bash -c \"op read op://v/i/f\"", "secret_dump_command"),
             ("timeout 5 gh auth token", "secret_dump_command"),
+            // A line continuation, with the next line indented.
+            ("op \\\n  read op://v/i/f", "secret_dump_command"),
+            ("gh auth \\\n  token", "secret_dump_command"),
+            ("vault kv \\\n    get secret/app", "secret_dump_command"),
+            (
+                "aws secretsmanager \\\n  get-secret-value --secret-id x",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get \\\n  secret db \\\n  -o yaml",
+                "secret_dump_command",
+            ),
+            // The release track behind an option and its value.
+            (
+                "gcloud --project dev beta secrets versions access latest --secret=api-key",
+                "secret_dump_command",
+            ),
+            // kubectl options whose value stands in front of the resource.
+            ("kubectl get -v 6 secret db -o yaml", "secret_dump_command"),
+            (
+                "kubectl get --template '{{.data}}' secret db",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --subresource status secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --as-group system:masters secret db -o yaml",
+                "secret_dump_command",
+            ),
+            // An option that is not known may take a value or not.
+            (
+                "kubectl get --some-option value secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --some-flag secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --raw /api/v1/namespaces/default/secrets/db",
+                "secret_dump_command",
+            ),
+            // Behind a wrapper with options, `pass` has to say `show`.
+            ("xargs -n1 pass show work/api-key", "secret_dump_command"),
+            ("xargs pass work/api-key", "secret_dump_command"),
             // Quotes that the shell removes.
             ("o\"\"p read op://v/i/f", "secret_dump_command"),
             ("op \"read\" op://v/i/f", "secret_dump_command"),
@@ -11251,6 +11495,19 @@ mod tests {
     #[test]
     fn allows_credential_store_commands_that_print_no_secret() {
         assert_unguarded(&[
+            // `pass` as an argument of the command a wrapper runs.
+            "git ls-files | xargs -n 20 grep -n pass src",
+            "rg -l TODO | xargs -I{} grep -c pass {}",
+            "xargs -P4 -n1 pytest -k pass tests/unit",
+            "taskset -c 0 pytest -k pass tests/",
+            "taskset -c 0 cargo test pass through",
+            "xargs -n 5 git add pass vault",
+            "setsid -f tail -f pass log",
+            // Values and names that are not the resource.
+            "kubectl get -v 6 pods -n secrets -o yaml",
+            "kubectl get --all-namespaces pods secret -o yaml",
+            "kubectl get --raw /api/v1/namespaces/default/pods",
+            "gcloud --project beta secrets list",
             "op --version",
             "op whoami",
             "op vault list",
@@ -11384,6 +11641,29 @@ mod tests {
             ("git -c http.ss''lVerify=false fetch", "broker_bypass"),
             ("npm config set strict-s''sl false", "broker_bypass"),
             ("builtin unset HTTPS_PROXY", "broker_bypass"),
+            ("builtin command unset HTTPS_PROXY", "broker_bypass"),
+            // A line continuation, with the next line indented or not.
+            (
+                "env \\\n  -u HTTPS_PROXY \\\n  node app.js",
+                "broker_bypass",
+            ),
+            ("unset HTTPS_\\\nPROXY", "broker_bypass"),
+            ("git \\\n  -c http.sslVerify=false fetch", "broker_bypass"),
+            (
+                "git config \\\n  --global http.sslVerify \\\n  false",
+                "broker_bypass",
+            ),
+            (
+                "git clone -c \\\n  http.sslVerify=false https://example.com/app.git",
+                "broker_bypass",
+            ),
+            ("npm config set strict-ssl \\\n  false", "broker_bypass"),
+            ("npm install --no-strict-ssl=true", "broker_bypass"),
+            ("npm install -no-strict-ssl", "broker_bypass"),
+            (
+                "git --attr-source HEAD -c http.sslVerify=false fetch",
+                "broker_bypass",
+            ),
             // Behind a wrapper that takes options of its own.
             (
                 "taskset -c 0 git config http.sslVerify false",
@@ -11489,6 +11769,7 @@ mod tests {
             "git -C app status",
             "npm run test -- \"strict-ssl=false\"",
             "npm run check -- --no-strict-ssl",
+            "npm install --no-strict-ssl=false",
             "pnpm add no-strict-ssl",
             // A subcommand's own `-c` is not git's.
             "git grep -c 'http.sslVerify=false' -- '*.md'",
