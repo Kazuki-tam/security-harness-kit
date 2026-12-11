@@ -10888,9 +10888,9 @@ mod tests {
     fn allows_proxy_and_tls_settings_that_keep_the_broker_in_place() {
         assert_unguarded(&[
             // Pointing at a proxy, or exempting named hosts, is ordinary set-up.
-            "export HTTPS_PROXY=http://127.0.0.1:8080",
-            "HTTPS_PROXY=http://127.0.0.1:8080 node app.js",
-            "export NO_PROXY=localhost,127.0.0.1",
+            "export HTTPS_PROXY=http://proxy.internal:8080",
+            "HTTPS_PROXY=http://proxy.internal:8080 node app.js",
+            "export NO_PROXY=localhost,example.internal",
             "NO_PROXY=localhost,.internal node app.js",
             "unset FOO BAR",
             "unset NODE_OPTIONS",

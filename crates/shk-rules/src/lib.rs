@@ -1911,7 +1911,103 @@ pub fn scan_content(content: &str, rel_path: &str, cfg: &RuleEngineConfig) -> Ve
         cfg,
         &mut line_index,
     ));
+    if is_dotenv_schema(rel_path) {
+        drop_schema_declarations(content, &mut out);
+    }
     out
+}
+
+/// A dotenv schema: a committed file that declares a project's variables and
+/// where each value comes from (Varlock's `.env.schema`). The exact file
+/// name, so `.env.schema.local` is an ordinary dotenv file.
+fn is_dotenv_schema(rel_path: &str) -> bool {
+    let file_name = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    file_name.eq_ignore_ascii_case(".env.schema")
+}
+
+/// A filler placeholder ends in at least this many of one character.
+const MIN_FILLER_RUN: usize = 16;
+
+/// The longest key prefix in front of a filler run (`sk-ant-api03-`).
+const MAX_FILLER_PREFIX: usize = 16;
+
+/// Removes the matches that a schema's own syntax causes, not a secret:
+///
+/// - A secret rule on the value of a `@placeholder=` decorator, when that
+///   value is filler: a key prefix padded with one repeated character
+///   (`sk_test_0000…`). The placeholder is what an agent is given instead of
+///   the secret, and it is shaped like a key so that an SDK's format check
+///   accepts it. A placeholder that is not filler is still reported, since a
+///   real key may have been pasted there.
+/// - An env rule on a value that is a resolver call (`op("op://…")`,
+///   `varlock("local:…")`): it names where the value comes from.
+fn drop_schema_declarations(content: &str, matches: &mut Vec<RuleMatch>) {
+    if matches.is_empty() {
+        return;
+    }
+    let lines = content.lines().collect::<Vec<_>>();
+    matches.retain(|found| {
+        let Some(line) = found.line.checked_sub(1).and_then(|index| lines.get(index)) else {
+            return true;
+        };
+        match found.kind {
+            Kind::Secret => !schema_placeholder(line).is_some_and(|value| {
+                is_filler_placeholder(value)
+                    && (value.contains(found.matched_text.as_str())
+                        || found.matched_text.contains(value))
+            }),
+            Kind::Env => !schema_value_is_resolver_call(line),
+            _ => true,
+        }
+    });
+}
+
+/// The value of a `@placeholder=` decorator on a comment line.
+fn schema_placeholder(line: &str) -> Option<&str> {
+    if !line.trim_start().starts_with('#') {
+        return None;
+    }
+    let (_, rest) = line.split_once("@placeholder=")?;
+    let value = rest.split_whitespace().next()?;
+    Some(value.trim_matches(|c| c == '"' || c == '\''))
+}
+
+/// True for a key prefix followed only by one repeated letter or digit.
+fn is_filler_placeholder(value: &str) -> bool {
+    let Some(last) = value.chars().next_back() else {
+        return false;
+    };
+    if !last.is_ascii_alphanumeric() {
+        return false;
+    }
+    let run = value.chars().rev().take_while(|c| *c == last).count();
+    run >= MIN_FILLER_RUN && value.chars().count() - run <= MAX_FILLER_PREFIX
+}
+
+/// True when the value assigned on `line` is a call, such as `op("op://…")`
+/// or `fallback(a(), b())`, with nothing behind it but a comment.
+fn schema_value_is_resolver_call(line: &str) -> bool {
+    let Some((_, value)) = line.split_once('=') else {
+        return false;
+    };
+    let value = value.trim();
+    let Some(end) = value.rfind(')') else {
+        return false;
+    };
+    let tail = value[end + 1..].trim_start();
+    if !(tail.is_empty() || tail.starts_with('#')) {
+        return false;
+    }
+    let call = &value[..=end];
+    let Some((name, _)) = call.split_once('(') else {
+        return false;
+    };
+    let mut name_chars = name.chars();
+    name_chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name_chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && call.matches('(').count() == call.matches(')').count()
 }
 
 #[cfg(test)]
@@ -3886,5 +3982,139 @@ jobs:
         assert_eq!(ranges.len(), 2);
         assert_eq!(&content[ranges[0].clone()], format!("{header} *.pem"));
         assert_eq!(&content[ranges[1].clone()], block);
+    }
+
+    /// `@placeholder=` lines padded the way Varlock's documentation pads
+    /// them, and values that are resolver calls.
+    fn varlock_schema() -> String {
+        // not real credentials: key prefixes padded with zeros
+        let zeros = |prefix: &str, count: usize| format!("{prefix}{}", "0".repeat(count));
+        [
+            format!("# @placeholder={}", zeros("sk_test_", 26)),
+            "STRIPE_SECRET_KEY=op(\"op://dev/stripe/secret-key\")".to_string(),
+            format!(
+                "# @sensitive @placeholder=\"{}\"",
+                zeros("sk-ant-api03-", 24)
+            ),
+            "ANTHROPIC_API_KEY=fallback(op(\"op://dev/a/key\"), env(\"A_KEY\")) # either"
+                .to_string(),
+            format!("# @placeholder={}", zeros("ghp_", 36)),
+            "GITHUB_TOKEN=varlock(\"local:Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZg==\")".to_string(),
+            "DB_PASSWORD=yourPreferredPlugin()".to_string(),
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn dotenv_schema_placeholders_and_resolver_calls_are_not_findings() {
+        let cfg = RuleEngineConfig::default();
+        let schema = varlock_schema();
+        for path in [
+            ".env.schema",
+            "apps/web/.env.schema",
+            "C:\\repo\\.ENV.SCHEMA",
+        ] {
+            let m = scan_content(&schema, path, &cfg);
+            assert!(m.is_empty(), "{path}: {m:?}");
+        }
+        let m = scan_content(&schema.replace('\n', "\r\n"), ".env.schema", &cfg);
+        assert!(m.is_empty(), "{m:?}");
+    }
+
+    #[test]
+    fn dotenv_schema_exemptions_apply_to_the_exact_file_name_only() {
+        let cfg = RuleEngineConfig::default();
+        let schema = varlock_schema();
+        for path in [".env", ".env.schema.local", "notes/schema.md"] {
+            let m = scan_content(&schema, path, &cfg);
+            assert!(
+                m.iter().any(|x| x.rule_id == "secret.stripe_api_key"),
+                "{path}: {m:?}"
+            );
+        }
+        // Resolver calls are only known in a schema.
+        let m = scan_content(&schema, ".env", &cfg);
+        assert!(
+            m.iter().any(|x| x.rule_id == "env.sensitive_assignment"),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn dotenv_schema_still_reports_values_that_may_be_real() {
+        let cfg = RuleEngineConfig::default();
+        // not real credentials: synthetic detector fixture values only
+        let key = ["sk_test_", "aB3dE5gH7jK9mN2pQ4sT6vW8"].concat();
+        let filler = format!("sk_test_{}", "0".repeat(26));
+
+        // A placeholder that is not filler may be a pasted key.
+        let m = scan_content(&format!("# @placeholder={key}\n"), ".env.schema", &cfg);
+        assert!(
+            m.iter().any(|x| x.rule_id == "secret.stripe_api_key"),
+            "{m:?}"
+        );
+        // A key next to a filler placeholder, and one padded with zeros.
+        let m = scan_content(
+            &format!("# @placeholder={filler} was {key}\n"),
+            ".env.schema",
+            &cfg,
+        );
+        assert_eq!(
+            m.iter()
+                .filter(|x| x.rule_id == "secret.stripe_api_key")
+                .count(),
+            1,
+            "{m:?}"
+        );
+        let padded = format!("{key}{}", "0".repeat(16));
+        let m = scan_content(&format!("# @placeholder={padded}\n"), ".env.schema", &cfg);
+        assert!(
+            m.iter().any(|x| x.rule_id == "secret.stripe_api_key"),
+            "{m:?}"
+        );
+        // Filler outside a `@placeholder=` decorator, and on a value line.
+        for text in [
+            format!("# example: {filler}\n"),
+            format!("STRIPE_SECRET_KEY={filler} # @placeholder={filler}\n"),
+        ] {
+            let m = scan_content(&text, ".env.schema", &cfg);
+            assert!(
+                m.iter().any(|x| x.rule_id == "secret.stripe_api_key"),
+                "{text}: {m:?}"
+            );
+        }
+        // A plaintext value is not a resolver call.
+        for text in [
+            "DB_PASSWORD=correct-horse-battery\n",
+            "DB_PASSWORD=Passw(rd)123456\n",
+            "DB_PASSWORD=op(\"op://dev/db/password\") plaintext-tail\n",
+        ] {
+            let m = scan_content(text, ".env.schema", &cfg);
+            assert!(
+                m.iter().any(|x| x.rule_id == "env.sensitive_assignment"),
+                "{text}: {m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn filler_placeholders_are_a_short_prefix_and_one_repeated_character() {
+        for value in [
+            format!("sk_test_{}", "0".repeat(26)),
+            format!("sk-ant-api03-{}", "0".repeat(24)),
+            format!("ghp_{}", "x".repeat(36)),
+            "0".repeat(16),
+        ] {
+            assert!(is_filler_placeholder(&value), "{value}");
+        }
+        for value in [
+            String::new(),
+            format!("sk_test_{}", "0".repeat(15)),
+            format!("sk_test_{}", "01".repeat(13)),
+            format!("{}{}", "a1b2c3d4e5f6g7h8i", "0".repeat(16)),
+            format!("sk_test_{}", "-".repeat(26)),
+        ] {
+            assert!(!is_filler_placeholder(&value), "{value}");
+        }
     }
 }

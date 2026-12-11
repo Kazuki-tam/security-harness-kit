@@ -37,7 +37,7 @@ The rule engine supports these kinds:
 |------|-------|
 | `secret` | API keys, tokens, database URLs, private keys, and similar sensitive credentials. |
 | `pii` | Personal information patterns. |
-| `env` | Env-related rules and hints. The built-in `env.sensitive_assignment` rule flags dotenv-style assignments of sensitive variable names (`*PASSWORD*`, `*PASSWD*`, `*SECRET*`, `*TOKEN*`, `*API_KEY*`, `*APIKEY*`, `*PRIVATE_KEY*`, `*ACCESS_KEY*`, `*CREDENTIAL*`) with non-placeholder values. Env rules only apply to dotenv-style files (file name starting with `.env` or ending in `.env`), so source code reading the environment (e.g. `DB_PASSWORD = os.environ[...]`) is not flagged. `.env.example` and `.env.sample` files are skipped, and `[rules] env = false` disables the kind. Names that are public or non-secret by construction are excluded: browser build prefixes (`NEXT_PUBLIC_`, `VITE_`, `REACT_APP_`, `EXPO_PUBLIC_`, `GATSBY_`, `NUXT_PUBLIC_`, `VUE_APP_`, `PUBLIC_`) are inlined into client bundles — unless the name also contains `SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE`, which is reported as a misconfiguration — and `*_PATH`/`*_FILE`/`*_DIR` names hold a location, not the secret itself. Vendor-format `secret.*` rules keep matching values independently of the name; the same public-name exclusions also apply to `secret.generic_api_key`, in any file type. |
+| `env` | Env-related rules and hints. The built-in `env.sensitive_assignment` rule flags dotenv-style assignments of sensitive variable names (`*PASSWORD*`, `*PASSWD*`, `*SECRET*`, `*TOKEN*`, `*API_KEY*`, `*APIKEY*`, `*PRIVATE_KEY*`, `*ACCESS_KEY*`, `*CREDENTIAL*`) with non-placeholder values. Env rules only apply to dotenv-style files (file name starting with `.env` or ending in `.env`), so source code reading the environment (e.g. `DB_PASSWORD = os.environ[...]`) is not flagged. `.env.example` and `.env.sample` files are skipped, a resolver call in `.env.schema` is not a value (see [Dotenv schemas](#dotenv-schemas)), and `[rules] env = false` disables the kind. Names that are public or non-secret by construction are excluded: browser build prefixes (`NEXT_PUBLIC_`, `VITE_`, `REACT_APP_`, `EXPO_PUBLIC_`, `GATSBY_`, `NUXT_PUBLIC_`, `VUE_APP_`, `PUBLIC_`) are inlined into client bundles — unless the name also contains `SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE`, which is reported as a misconfiguration — and `*_PATH`/`*_FILE`/`*_DIR` names hold a location, not the secret itself. Vendor-format `secret.*` rules keep matching values independently of the name; the same public-name exclusions also apply to `secret.generic_api_key`, in any file type. |
 | `ai-context` | AI-context-oriented rules. |
 | `ignore` | Scanner skip notices and policy warnings. |
 | `internal` | Default kind for `[[custom_rules]]` entries, gated by `[rules] internal_terms`. Custom rules may declare any other kind string. |
@@ -50,6 +50,15 @@ Pure-digit values are ignored only for metadata names such as expiry, TTL, port,
 timestamp, or version. All-digit credentials remain reportable.
 
 Not every kind is used by every command or built-in rule set.
+
+### Dotenv schemas
+
+A dotenv schema is a committed file that declares a project's variables and where each value comes from, such as Varlock's `.env.schema`. In a file with exactly that name, two things that its syntax requires are not reported:
+
+- **Filler placeholders.** The value of a `@placeholder=` decorator on a comment line is not a secret finding when it is a key prefix of at most 16 characters followed by 16 or more of one repeated letter or digit (`@placeholder=sk_test_0000…`). A placeholder is what an agent is given in place of the secret, and it is shaped like a key so that an SDK's format check accepts it. Any other placeholder value is still reported, because a real key may have been pasted there; mark a harmless one with `# shk-ignore-next-line <rule id>`.
+- **Resolver calls.** `env.sensitive_assignment` does not fire on a value that is a call with nothing behind it but a comment, such as `STRIPE_SECRET_KEY=op("op://dev/stripe/key")` or `DB_PASSWORD=varlock("local:…")`: the call names where the value comes from.
+
+Everything else in a schema is scanned as in any dotenv file: a plaintext value under a sensitive name, a key outside a `@placeholder=` decorator, and a key-shaped value on an assignment line are reported. `.env.schema.local` and other derived names are ordinary dotenv files.
 
 ## Built-In Secret Coverage
 
