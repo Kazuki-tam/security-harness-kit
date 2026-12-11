@@ -1996,15 +1996,72 @@ fn is_filler_placeholder(value: &str) -> bool {
 /// stack, and it is reported instead.
 const MAX_RESOLVER_CALL_DEPTH: usize = 8;
 
+/// Varlock functions whose arguments say what to look up or how to make a
+/// value, and are not the value: the resolvers of its plugins
+/// (`awsSecret("prod/db-password")`), and built-in functions that take a
+/// command, a setting or another variable (`exec`, `jsonKey`, `randomHex`).
+/// A function that is not listed keeps the stricter rule below, as do `op`,
+/// `varlock`, `env` and `ref`, whose references have a shape of their own,
+/// and the functions that pass an argument on as the value (`fallback`,
+/// `concat`, `if`, `remap`). Names are case-sensitive, as in Varlock.
+const SCHEMA_LOOKUP_RESOLVERS: &[&str] = &[
+    // Plugins.
+    "akeyless",
+    "awsParam",
+    "awsSecret",
+    "azureAppConfig",
+    "azureAppConfigBulk",
+    "azureSecret",
+    "bitwarden",
+    "bwp",
+    "dashlane",
+    "doppler",
+    "dopplerBulk",
+    "gsm",
+    "infisical",
+    "infisicalBulk",
+    "k8sConfigMap",
+    "k8sConfigMapBulk",
+    "k8sSecret",
+    "k8sSecretBulk",
+    "keeper",
+    "keychain",
+    "kp",
+    "kpBulk",
+    "opLoadEnvironment",
+    "pass",
+    "passBulk",
+    "passbolt",
+    "passboltBulk",
+    "passboltCustomFieldsObj",
+    "protonPass",
+    "vaultSecret",
+    "vaultToken",
+    // Built in.
+    "domainFromUrl",
+    "exec",
+    "forEnv",
+    "inferFromPrefix",
+    "isEmpty",
+    "jsonKey",
+    "randomHex",
+    "randomNum",
+    "randomString",
+    "randomUuid",
+    "regex",
+];
+
 /// True when the value assigned on `line` is one resolver call and every
 /// argument is a reference rather than a literal value. Nothing may follow
 /// the call except a comment.
 ///
 /// A reference is an `op://` item path, a `local:` handle that looks encoded
 /// (mixed case, and a digit or base64 symbol), a variable name passed to
-/// `env`, or a nested call of the same kind. A call with no arguments
-/// (`plugin()`) carries no value. A quoted literal is a value even when a
-/// known resolver wraps it (`op("correct-horse-battery-staple")`).
+/// `env` or `ref`, another variable (`$NAME`), or a nested call of the same
+/// kind. A call with no arguments (`plugin()`) carries no value, and neither
+/// do the arguments of a function in `SCHEMA_LOOKUP_RESOLVERS`. A quoted
+/// literal is a value when `op` or a function that is not listed wraps it
+/// (`op("correct-horse-battery-staple")`, `x("…")`).
 fn schema_value_is_resolver_call(line: &str) -> bool {
     let Some((_, value)) = line.split_once('=') else {
         return false;
@@ -2038,8 +2095,17 @@ fn resolver_call_is_reference(call: &str, depth: usize) -> bool {
     let Some(args) = split_resolver_args(inner) else {
         return false;
     };
-    if name == "env" {
+    if matches!(name, "env" | "ref") {
         return args.len() == 1 && is_env_var_name(unquote_resolver_arg(args[0].trim()));
+    }
+    if SCHEMA_LOOKUP_RESOLVERS.contains(&name) {
+        // A name, a path, a setting or a command is taken as written. A call
+        // among the arguments still has to be a reference itself.
+        return args.iter().map(|arg| arg.trim()).all(|arg| {
+            arg.starts_with(['"', '\'', '`'])
+                || !arg.contains('(')
+                || resolver_call_is_reference(arg, depth + 1)
+        });
     }
     args.iter()
         .all(|arg| resolver_arg_is_reference(arg.trim(), depth))
@@ -2048,6 +2114,10 @@ fn resolver_call_is_reference(call: &str, depth: usize) -> bool {
 fn resolver_arg_is_reference(arg: &str, depth: usize) -> bool {
     if arg.contains('(') {
         return resolver_call_is_reference(arg, depth + 1);
+    }
+    // `$NAME`: another variable of the schema.
+    if arg.strip_prefix('$').is_some_and(is_env_var_name) {
+        return true;
     }
     resolver_literal_is_reference(unquote_resolver_arg(arg))
 }
@@ -4128,6 +4198,18 @@ jobs:
             format!("# @placeholder={}", zeros("ghp_", 36)),
             "GITHUB_TOKEN=varlock(\"local:Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZg==\")".to_string(),
             "DB_PASSWORD=yourPreferredPlugin()".to_string(),
+            // Resolvers of other plugins, and built-in functions.
+            "DB_PASSWORD=awsSecret(\"prod/db-password\")".to_string(),
+            "API_TOKEN=infisical(\"API_TOKEN\")".to_string(),
+            "VAULT_API_KEY=vaultSecret(\"secret/data/app#api_key\")".to_string(),
+            "SMTP_PASSWORD=pass(\"work/smtp\")".to_string(),
+            "GCP_API_KEY=gsm(api-key, projectId=demo)".to_string(),
+            "SESSION_SECRET=ref(\"OTHER_SECRET\")".to_string(),
+            "SIGNING_SECRET=ref(OTHER_SECRET)".to_string(),
+            "AWS_SESSION_TOKEN=jsonKey($CREDENTIALS, \"SessionToken\")".to_string(),
+            "CLI_API_KEY=exec(`my-secrets-cli get api-key --format=json`)".to_string(),
+            "CSRF_SECRET=cache(randomHex(32))".to_string(),
+            "BACKUP_TOKEN=fallback(awsSecret(\"prod/token\"), $LEGACY_TOKEN)".to_string(),
         ]
         .join("\n")
     }
@@ -4240,6 +4322,15 @@ jobs:
             format!("DB_PASSWORD=varlock(\"local:{passphrase}\")\n"),
             format!("DB_PASSWORD=op(\"op://dev/db/password\", \"{passphrase}\")\n"),
             "DB_PASSWORD=random(12345678)\n".to_string(),
+            // A function that is not listed, and a literal that a listed one
+            // does not cover.
+            format!("DB_PASSWORD=someOtherPlugin(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=awssecret(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=fallback(awsSecret(\"prod/db\"), \"{passphrase}\")\n"),
+            format!("DB_PASSWORD=concat(\"{passphrase}\", $SUFFIX)\n"),
+            format!("DB_PASSWORD=awsSecret(x(\"{passphrase}\"))\n"),
+            format!("DB_PASSWORD=ref(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=awsSecret(\"prod/db\") {passphrase}\n"),
             format!("STRIPE_SECRET_KEY=op(\"{key}\")\n"),
         ] {
             let m = scan_content(&text, ".env.schema", &cfg);
