@@ -5176,9 +5176,9 @@ fn secret_store_read_command(cmd: &str, normalized: &str, ansi_c: bool) -> bool 
         .map(|word| word.text);
     // `cmd` is cut at `=`, so `PASS=1 make test` arrives here as `pass`.
     // The command behind an assignment is scanned on its own.
-    if !words
+    if words
         .next()
-        .is_some_and(|word| command_basename(&word) == cmd)
+        .is_none_or(|word| command_basename(&word) != cmd)
     {
         return false;
     }
