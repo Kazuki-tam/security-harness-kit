@@ -1,0 +1,14 @@
+## Read before upgrading
+
+### The action guard denies more commands
+
+Blocking pre hooks now deny two more groups of shell commands. If a project's agent workflow runs one of them on purpose, add an `[action_guard].allow` entry before upgrading, for example `allow = ["Bash(op read op://dev/*)"]`.
+
+- **Reads from credential stores**, in every profile, as `secret_dump_command`: `op read`, `op item get`, `security find-generic-password -w`, `secret-tool lookup`, `pass NAME`, `varlock reveal`, `aws secretsmanager get-secret-value`, `gcloud secrets versions access`, `az keyvault secret show`, `vault kv get`, `doppler secrets get`, `gh auth token`, `git credential fill`, `kubectl get secret … -o yaml`, and the other forms listed under [`shk hooks install-ai`](../commands.md#shk-hooks-install-ai).
+- **Proxy and TLS verification changes**, in the `recommended` and `strict` profiles, as the new category `broker_bypass`: `unset HTTPS_PROXY`, `env -u HTTPS_PROXY …`, `HTTPS_PROXY= …`, `NO_PROXY=*`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `GIT_SSL_NO_VERIFY=1`, `git -c http.sslVerify=false …`, `npm config set strict-ssl false`.
+
+`--audit` hooks and post hooks are unchanged.
+
+## Added
+
+- Action guard category `broker_bypass`. A credential broker is a proxy that adds the real credential to a request, so that the agent only holds a placeholder (Varlock's `varlock proxy`, the network secrets of a cloud agent environment). The guard now denies the commands that route around one: reading the secret from the store the broker reads from, taking a program off the proxy, and turning off TLS verification. The limits are in [Hook Action Guard](../detection-model.md#hook-action-guard). The desktop app shows the category as "Proxy or TLS bypass".

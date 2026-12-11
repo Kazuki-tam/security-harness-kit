@@ -96,7 +96,7 @@ These are pattern-based detections. Review findings before treating them as conf
 
 In pre-hook mode, `shk scan --hook-mode <tool>` checks the AI tool payload for dangerous actions before scanning text content. This guard is separate from secret and PII detection: it looks at operation intent such as file paths and shell commands.
 
-The initial guard blocks sensitive file reads/writes, `.env` dump commands, environment dump commands such as `printenv`, `env`, `export -p`, `set | ...`, shell `-c` environment dumps, and common interpreter environment reads such as Python `os.environ`, Node `process.env`, Ruby `ENV`, and Perl `%ENV`, destructive recursive removal, direct database mutation commands, privilege or system changes, external transfer commands (including `fetch` in OpenCode 2.x Code Mode code), and package manager operations. Dotenv templates named exactly `.env.example`, `.env.sample`, `.env.template`, or `.env.dist` are not treated as sensitive files, so reading them is allowed; any other `.env.*` name, a glob, or a real dotenv file in the same command is still blocked. Projects can tune it with `[action_guard]` in `shk.toml`, including `profile`, `allow`, and `deny` patterns. In `strict` profile, opaque execution forms such as `bash -c`, `python -c`, and `node -e` are blocked rather than deeply interpreted; see [Action Guard Settings](configuration.md#action-guard-settings) for the full list. Audit mode still records findings without blocking.
+The initial guard blocks sensitive file reads/writes, `.env` dump commands, environment dump commands such as `printenv`, `env`, `export -p`, `set | ...`, shell `-c` environment dumps, and common interpreter environment reads such as Python `os.environ`, Node `process.env`, Ruby `ENV`, and Perl `%ENV`, destructive recursive removal, direct database mutation commands, privilege or system changes, external transfer commands (including `fetch` in OpenCode 2.x Code Mode code), and package manager operations. It also blocks commands that print a secret from a credential store or a secret manager (`op read`, `security find-generic-password -w`, `aws secretsmanager get-secret-value`, `gh auth token`, …), and, in the `recommended` and `strict` profiles, commands that take a program off the proxy or turn off TLS verification (`unset HTTPS_PROXY`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, …); both lists are under [`shk hooks install-ai`](commands.md#shk-hooks-install-ai). Dotenv templates named exactly `.env.example`, `.env.sample`, `.env.template`, or `.env.dist` are not treated as sensitive files, so reading them is allowed; any other `.env.*` name, a glob, or a real dotenv file in the same command is still blocked. Projects can tune it with `[action_guard]` in `shk.toml`, including `profile`, `allow`, and `deny` patterns. In `strict` profile, opaque execution forms such as `bash -c`, `python -c`, and `node -e` are blocked rather than deeply interpreted; see [Action Guard Settings](configuration.md#action-guard-settings) for the full list. Audit mode still records findings without blocking.
 
 Common zsh, bash, sh, fish, and PowerShell PSReadLine history files are treated as sensitive
 paths. Supported nested shell payloads are inspected recursively; the strict profile additionally
@@ -121,6 +121,20 @@ Shell-history protection is path- and command-based rather than a complete shell
 Custom history locations and indirect loading through an unrecognized command remain intentional
 limitations. Add project-specific `[action_guard].deny` patterns when those paths or workflows
 need to be covered.
+
+Credential store reads and proxy or TLS changes are matched by command and argument, like the rest
+of the guard. A read through a tool that is not listed, through a store's SDK or API from a script,
+or with a subcommand assembled at run time is not seen. For proxy and TLS settings the guard reads
+assignments with a literal value in POSIX shell syntax: a value taken from a variable
+(`HTTPS_PROXY=$EMPTY`), `env -i`, a proxy variable pointed at another address, fish and PowerShell
+syntax (`set -e HTTPS_PROXY`, `$env:HTTPS_PROXY = ''`), a program's own option (`--insecure` on a
+tool other than `curl` and `wget`), and a setting written to a file (`.npmrc`, `.gitconfig`,
+`.curlrc`) are not matched.
+
+These checks close the routes an agent takes by habit or under prompt injection. They do not make a
+secret unreachable for an agent that runs as the same user as the credential broker or the
+credential store: a debugger attached to the broker's process still reads it. Run the agent in a
+sandbox whose only way out is the broker when that boundary is needed.
 
 ## MCP Configuration Audit
 

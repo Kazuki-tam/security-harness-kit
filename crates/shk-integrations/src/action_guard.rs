@@ -163,6 +163,91 @@ const DOTENVX_SAFE_SUBCOMMANDS: &[&str] = &["run", "encrypt", "set", "ls", "rota
 /// dotenvx subcommands that print decrypted values or private keys.
 const DOTENVX_REVEALING_SUBCOMMANDS: &[&str] = &["get", "decrypt", "keypair"];
 
+/// Commands that print a secret held in a credential store or a secret
+/// manager, by the subcommands they start with: `op read`,
+/// `aws secretsmanager get-secret-value`. Forms that depend on an option
+/// (`security find-generic-password -w`) are in `secret_store_read_command`.
+const SECRET_STORE_READ_SUBCOMMANDS: &[(&str, &[&[&str]])] = &[
+    (
+        "op",
+        &[
+            &["read"],
+            &["inject"],
+            &["item", "get"],
+            &["document", "get"],
+        ],
+    ),
+    ("secret-tool", &[&["lookup"], &["search"]]),
+    ("keyring", &[&["get"]]),
+    ("varlock", &[&["reveal"], &["printenv"]]),
+    (
+        "aws",
+        &[
+            &["secretsmanager", "get-secret-value"],
+            &["secretsmanager", "batch-get-secret-value"],
+        ],
+    ),
+    (
+        "gcloud",
+        &[
+            &["secrets", "versions", "access"],
+            &["auth", "print-access-token"],
+            &["auth", "print-identity-token"],
+            &["auth", "print-refresh-token"],
+            &["auth", "application-default", "print-access-token"],
+        ],
+    ),
+    (
+        "az",
+        &[
+            &["keyvault", "secret", "show"],
+            &["keyvault", "secret", "download"],
+            &["account", "get-access-token"],
+        ],
+    ),
+    ("vault", &[&["read"], &["kv", "get"]]),
+    ("doppler", &[&["secrets", "get"], &["secrets", "download"]]),
+    ("infisical", &[&["export"], &["secrets", "get"]]),
+    ("gh", &[&["auth", "token"]]),
+    ("git", &[&["credential", "fill"]]),
+];
+
+/// Commands with a form that prints a stored secret only under an option or
+/// an argument, handled one by one in `secret_store_read_command`.
+const SECRET_STORE_OPTION_COMMANDS: &[&str] = &[
+    "op", "security", "pass", "varlock", "aws", "gh", "git", "kubectl", "oc",
+];
+
+/// `pass` subcommands that do not print an entry. Any other first argument
+/// names an entry to show (`pass work/api-key`).
+const PASS_QUIET_SUBCOMMANDS: &[&str] = &[
+    "init", "ls", "list", "find", "search", "insert", "add", "edit", "generate", "rm", "remove",
+    "delete", "mv", "rename", "cp", "copy", "git", "help", "version",
+];
+
+/// `aws ssm` subcommands that print a parameter's value.
+const AWS_SSM_READ_SUBCOMMANDS: &[&str] = &[
+    "get-parameter",
+    "get-parameters",
+    "get-parameters-by-path",
+    "get-parameter-history",
+];
+
+/// Variables that route a program's requests through a proxy, in lower case.
+/// A credential broker is such a proxy.
+const PROXY_VARIABLES: &[&str] = &["http_proxy", "https_proxy", "all_proxy"];
+
+/// Text every command that `broker_bypass_command` denies contains, in lower
+/// case (checked by a test). Commands without any are ruled out before their
+/// words are read again.
+const BROKER_BYPASS_MARKERS: &[&str] = &["_proxy", "tls_reject", "httpsverify", "ssl"];
+
+/// Shell builtins whose arguments are variable assignments.
+const ASSIGNMENT_BUILTINS: &[&str] = &["export", "declare", "typeset", "readonly", "local"];
+
+/// Package managers that read a `strict-ssl` setting.
+const STRICT_SSL_COMMANDS: &[&str] = &["npm", "npx", "pnpm", "pnpx", "yarn"];
+
 /// Shells: `-c` runs an argument, and without a script they run what they
 /// read from standard input.
 const SHELL_COMMANDS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "ash", "fish"];
@@ -352,6 +437,7 @@ enum ActionCategory {
     ExternalTransfer,
     SystemInstall,
     OpaqueExecution,
+    BrokerBypass,
     CustomPolicy,
 }
 
@@ -367,6 +453,7 @@ impl ActionCategory {
             Self::ExternalTransfer => "external_transfer",
             Self::SystemInstall => "system_install",
             Self::OpaqueExecution => "opaque_execution",
+            Self::BrokerBypass => "broker_bypass",
             Self::CustomPolicy => "custom_policy",
         }
     }
@@ -3108,12 +3195,32 @@ fn detect_builtin_command(
         ));
     }
 
+    if profile.includes(ActionCategory::SecretDumpCommand)
+        && command_typed
+        && secret_store_read_command(cmd, &normalized, ansi_c)
+    {
+        return Some(guard_match(
+            ActionCategory::SecretDumpCommand,
+            "shk action guard: command reads a secret from a credential store",
+        ));
+    }
+
     if profile.includes(ActionCategory::EnvironmentDump)
         && environment_dump_command(&normalized, &words)
     {
         return Some(guard_match(
             ActionCategory::EnvironmentDump,
             "shk action guard: command can expose process environment variables",
+        ));
+    }
+
+    if profile.includes(ActionCategory::BrokerBypass)
+        && command_typed
+        && broker_bypass_command(&normalized, ansi_c)
+    {
+        return Some(guard_match(
+            ActionCategory::BrokerBypass,
+            "shk action guard: command turns off a proxy or TLS verification",
         ));
     }
 
@@ -4923,6 +5030,295 @@ fn env_run_without_redaction(normalized: &str) -> bool {
             && has_word(&arguments, "run")
             && has_word(&arguments, "--no-redact")
     })
+}
+
+/// The words of a command behind its name, with quotes and backslashes
+/// removed.
+fn argument_words(normalized: &str, ansi_c: bool) -> Vec<String> {
+    shell_words_unquoted(normalized, ansi_c)
+        .into_iter()
+        .skip(1)
+        .map(|word| word.text)
+        .collect()
+}
+
+fn is_option_word(word: &str) -> bool {
+    word.len() > 1 && word.starts_with('-')
+}
+
+/// The arguments behind `count` leading subcommands that `matches` accepts by
+/// position, options aside. A word behind an option may be that option's
+/// value (`aws --profile prod secretsmanager …`), so it is passed over unless
+/// it is the subcommand looked for.
+fn after_subcommands_matching(
+    arguments: &[String],
+    count: usize,
+    matches: impl Fn(usize, &str) -> bool,
+) -> Option<&[String]> {
+    let mut matched = 0;
+    let mut after_option = false;
+    for (index, word) in arguments.iter().enumerate() {
+        if matched == count {
+            return Some(&arguments[index..]);
+        }
+        if is_option_word(word) {
+            after_option = !word.contains('=');
+            continue;
+        }
+        if matches(matched, word) {
+            matched += 1;
+        } else if !after_option {
+            return None;
+        }
+        after_option = false;
+    }
+    (matched == count).then_some(&[])
+}
+
+/// The arguments behind the subcommands in `path`, when the command starts
+/// with them.
+fn after_subcommands<'a>(arguments: &'a [String], path: &[&str]) -> Option<&'a [String]> {
+    after_subcommands_matching(arguments, path.len(), |index, word| path[index] == word)
+}
+
+/// True when `arguments` hold the long option `name`, with or without a
+/// value attached (`--format`, `--format=json`).
+fn has_long_option(arguments: &[String], name: &str) -> bool {
+    arguments.iter().any(|word| {
+        word.strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    })
+}
+
+/// True when a short option word holds `flag` (`-w`, `-gs`).
+fn has_short_flag(arguments: &[String], flag: char) -> bool {
+    arguments
+        .iter()
+        .any(|word| is_option_word(word) && !word.starts_with("--") && word.contains(flag))
+}
+
+/// True for a command that prints a secret held in a credential store or a
+/// secret manager: the source a credential broker reads from. The agent is
+/// meant to use such a secret through the broker, not to read it.
+fn secret_store_read_command(cmd: &str, normalized: &str, ansi_c: bool) -> bool {
+    let listed = SECRET_STORE_READ_SUBCOMMANDS
+        .iter()
+        .find(|(name, _)| *name == cmd)
+        .map(|(_, paths)| *paths);
+    // `git-credential-osxkeychain get`, as git runs it.
+    let credential_helper = cmd.starts_with("git-credential-");
+    // Nearly every command ends here, before its words are read again.
+    if listed.is_none() && !credential_helper && !SECRET_STORE_OPTION_COMMANDS.contains(&cmd) {
+        return false;
+    }
+    let arguments = argument_words(normalized, ansi_c);
+    let starts_with = |path: &[&str]| after_subcommands(&arguments, path).is_some();
+    if listed.is_some_and(|paths| paths.iter().any(|path| starts_with(path))) {
+        return true;
+    }
+    match cmd {
+        "op" => starts_with(&["run"]) && has_long_option(&arguments, "--no-masking"),
+        // `-w` / `-g` print the password; without them only attributes show.
+        "security" => {
+            ((starts_with(&["find-generic-password"]) || starts_with(&["find-internet-password"]))
+                && (has_short_flag(&arguments, 'w') || has_short_flag(&arguments, 'g')))
+                || (starts_with(&["dump-keychain"]) && has_short_flag(&arguments, 'd'))
+        }
+        "pass" => arguments
+            .iter()
+            .find(|word| !is_option_word(word))
+            .is_some_and(|subcommand| !PASS_QUIET_SUBCOMMANDS.contains(&subcommand.as_str())),
+        // `--format` prints raw values unless `--agent` redacts them.
+        "varlock" => {
+            (starts_with(&["load"])
+                && has_long_option(&arguments, "--format")
+                && !has_long_option(&arguments, "--agent"))
+                || (starts_with(&["run"]) && has_long_option(&arguments, "--no-redact-stdout"))
+        }
+        "aws" => {
+            has_long_option(&arguments, "--with-decryption")
+                && AWS_SSM_READ_SUBCOMMANDS
+                    .iter()
+                    .any(|subcommand| starts_with(&["ssm", subcommand]))
+        }
+        "gh" => {
+            starts_with(&["auth", "status"])
+                && (has_long_option(&arguments, "--show-token") || has_short_flag(&arguments, 't'))
+        }
+        // `git credential-store get`: a helper asked for a stored password.
+        "git" => {
+            after_subcommands_matching(&arguments, 1, |_, word| word.starts_with("credential-"))
+                .is_some_and(|rest| rest.iter().any(|word| word == "get"))
+        }
+        "kubectl" | "oc" => kubectl_prints_secret(&arguments),
+        _ => credential_helper && arguments.iter().any(|word| word == "get"),
+    }
+}
+
+/// True for `kubectl get secret … -o yaml`: an output format that includes
+/// the secret's data. The default table, `-o name` and `-o wide` do not.
+fn kubectl_prints_secret(arguments: &[String]) -> bool {
+    let Some(rest) = after_subcommands(arguments, &["get"]) else {
+        return false;
+    };
+    // `secret`, `secrets`, `secret/name`, `pods,secrets`, `secrets.v1.`.
+    let names_secret = rest
+        .iter()
+        .filter(|word| !is_option_word(word))
+        .flat_map(|word| word.split(','))
+        .any(|resource| {
+            let kind = resource.split(['/', '.']).next().unwrap_or(resource);
+            matches!(kind, "secret" | "secrets")
+        });
+    if !names_secret {
+        return false;
+    }
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        let format = if matches!(word.as_str(), "-o" | "--output") {
+            words.next().map(String::as_str)
+        } else if let Some(format) = word.strip_prefix("--output=") {
+            Some(format)
+        } else if word.starts_with("--") {
+            None
+        } else {
+            // `-oyaml`, `-o=yaml`.
+            word.strip_prefix("-o")
+                .map(|format| format.trim_start_matches('='))
+        };
+        if format.is_some_and(|format| !matches!(format, "name" | "wide")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_falsy_setting(value: &str) -> bool {
+    matches!(value, "false" | "0" | "no" | "off")
+}
+
+/// True for a variable assignment that takes a program off the proxy or
+/// turns off its TLS verification: an emptied proxy variable, `NO_PROXY=*`,
+/// `NODE_TLS_REJECT_UNAUTHORIZED=0`. The text is lowercased.
+fn weakens_proxy_or_tls(assignment: &str) -> bool {
+    let Some((name, value)) = assignment.split_once('=') else {
+        return false;
+    };
+    match name {
+        "no_proxy" => value.split(',').any(|host| host.trim() == "*"),
+        "node_tls_reject_unauthorized" | "pythonhttpsverify" => value == "0",
+        // git only looks at whether the variable is set.
+        "git_ssl_no_verify" => true,
+        "npm_config_strict_ssl" => is_falsy_setting(value),
+        _ => PROXY_VARIABLES.contains(&name) && value.is_empty(),
+    }
+}
+
+/// True for a command that takes what runs after it off the proxy, or turns
+/// off TLS verification. A credential broker works as that proxy and has its
+/// own certificate authority, so either step routes around it. The agent's
+/// usual reason is a certificate or connection error, which is to be fixed
+/// in the broker's configuration instead.
+fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
+    // Nearly every command ends here, before its words are read again.
+    if !contains_any(normalized, BROKER_BYPASS_MARKERS) {
+        return false;
+    }
+    let words = shell_words_unquoted(normalized, ansi_c)
+        .into_iter()
+        .map(|word| word.text)
+        .collect::<Vec<_>>();
+    // `HTTPS_PROXY= node app.js`.
+    let assigned = words
+        .iter()
+        .take_while(|word| is_env_assignment(word))
+        .count();
+    if words[..assigned]
+        .iter()
+        .any(|word| weakens_proxy_or_tls(word))
+    {
+        return true;
+    }
+    let Some(command) = words.get(assigned) else {
+        return false;
+    };
+    let cmd = command_basename(command);
+    let arguments = &words[assigned + 1..];
+    let names_proxy_variable = |word: &String| PROXY_VARIABLES.contains(&word.as_str());
+    match cmd {
+        "unset" => arguments.iter().any(names_proxy_variable),
+        "env" => env_drops_proxy_or_tls(arguments),
+        // `export -n NAME` keeps the variable from the commands that follow.
+        "export" if arguments.iter().any(|word| word == "-n") => {
+            arguments.iter().any(names_proxy_variable)
+        }
+        _ if ASSIGNMENT_BUILTINS.contains(&cmd) => {
+            arguments.iter().any(|word| weakens_proxy_or_tls(word))
+        }
+        // `git -c http.sslVerify=false …`, `git config http.sslVerify false`.
+        "git" => arguments
+            .iter()
+            .enumerate()
+            .any(|(index, word)| match word.split_once('=') {
+                Some((key, value)) => key.ends_with("sslverify") && is_falsy_setting(value),
+                None => {
+                    word.ends_with("sslverify")
+                        && arguments
+                            .get(index + 1)
+                            .is_some_and(|value| is_falsy_setting(value))
+                }
+            }),
+        // `npm config set strict-ssl false`, `npm install --strict-ssl=false`.
+        _ if STRICT_SSL_COMMANDS.contains(&cmd) => {
+            arguments.iter().enumerate().any(|(index, word)| {
+                let bare = word.trim_start_matches('-');
+                if bare == "no-strict-ssl" {
+                    return true;
+                }
+                let (key, value) = match bare.split_once('=') {
+                    Some((key, value)) => (key, Some(value)),
+                    None => (bare, arguments.get(index + 1).map(String::as_str)),
+                };
+                // `enableStrictSsl` is Yarn's name for the setting.
+                matches!(key, "strict-ssl" | "enablestrictssl")
+                    && value.is_some_and(is_falsy_setting)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// True when `env` unsets a proxy variable (`env -u HTTPS_PROXY …`) or sets
+/// one in a way `weakens_proxy_or_tls` describes, for the command it runs.
+fn env_drops_proxy_or_tls(arguments: &[String]) -> bool {
+    let mut index = 0;
+    while let Some(word) = arguments.get(index) {
+        index += 1;
+        if matches!(word.as_str(), "-u" | "--unset") {
+            if arguments
+                .get(index)
+                .is_some_and(|name| PROXY_VARIABLES.contains(&name.as_str()))
+            {
+                return true;
+            }
+            index += 1;
+        } else if let Some(name) = word
+            .strip_prefix("--unset=")
+            .or_else(|| word.strip_prefix("-u"))
+        {
+            if PROXY_VARIABLES.contains(&name) {
+                return true;
+            }
+        } else if is_env_assignment(word) {
+            if weakens_proxy_or_tls(word) {
+                return true;
+            }
+        } else if !is_option_word(word) {
+            // The command `env` runs; it is scanned on its own.
+            return false;
+        }
+    }
+    false
 }
 
 /// `find` options followed by a command to run.
@@ -10147,6 +10543,344 @@ mod tests {
                 "tool_name": "apply_patch", "tool_input": { "command": "paste .env" }
             })),
             Some("secret_dump_command")
+        );
+    }
+
+    #[test]
+    fn blocks_reads_from_credential_stores() {
+        assert_categories(&[
+            // 1Password.
+            ("op read op://vault/item/password", "secret_dump_command"),
+            ("op inject -i template.env", "secret_dump_command"),
+            ("op item get GitHub --fields token", "secret_dump_command"),
+            ("op document get certificate", "secret_dump_command"),
+            ("op run --no-masking -- npm start", "secret_dump_command"),
+            // A global option and its value in front of the subcommand.
+            ("op --account my read op://v/i/f", "secret_dump_command"),
+            ("/usr/local/bin/op read op://v/i/f", "secret_dump_command"),
+            // OS credential stores.
+            (
+                "security find-generic-password -s svc -w",
+                "secret_dump_command",
+            ),
+            (
+                "security find-generic-password -a me -gs svc",
+                "secret_dump_command",
+            ),
+            (
+                "security find-internet-password -s example.com -g",
+                "secret_dump_command",
+            ),
+            (
+                "security dump-keychain -d login.keychain",
+                "secret_dump_command",
+            ),
+            ("secret-tool lookup service github", "secret_dump_command"),
+            (
+                "secret-tool search --all service github",
+                "secret_dump_command",
+            ),
+            ("keyring get github me", "secret_dump_command"),
+            ("pass show work/api", "secret_dump_command"),
+            ("pass work/api", "secret_dump_command"),
+            ("pass -c work/api", "secret_dump_command"),
+            // Varlock outside a proxied session prints real values.
+            ("varlock reveal API_KEY", "secret_dump_command"),
+            ("varlock printenv API_KEY", "secret_dump_command"),
+            ("varlock load --format env", "secret_dump_command"),
+            ("varlock load --format=json", "secret_dump_command"),
+            (
+                "varlock run --no-redact-stdout -- npm start",
+                "secret_dump_command",
+            ),
+            // Cloud secret managers and access tokens.
+            (
+                "aws secretsmanager get-secret-value --secret-id prod/db",
+                "secret_dump_command",
+            ),
+            (
+                "aws --profile prod secretsmanager get-secret-value --secret-id x",
+                "secret_dump_command",
+            ),
+            (
+                "aws --region=us-east-1 secretsmanager batch-get-secret-value --secret-id-list a",
+                "secret_dump_command",
+            ),
+            (
+                "aws ssm get-parameter --name /prod/key --with-decryption",
+                "secret_dump_command",
+            ),
+            (
+                "aws ssm get-parameters-by-path --path /prod --with-decryption",
+                "secret_dump_command",
+            ),
+            (
+                "gcloud secrets versions access latest --secret=api-key",
+                "secret_dump_command",
+            ),
+            (
+                "gcloud --project p secrets versions access 3 --secret api-key",
+                "secret_dump_command",
+            ),
+            ("gcloud auth print-access-token", "secret_dump_command"),
+            (
+                "gcloud auth application-default print-access-token",
+                "secret_dump_command",
+            ),
+            (
+                "az keyvault secret show --vault-name v --name n",
+                "secret_dump_command",
+            ),
+            ("az account get-access-token", "secret_dump_command"),
+            ("vault read secret/data/app", "secret_dump_command"),
+            ("vault kv get -mount=secret app", "secret_dump_command"),
+            ("doppler secrets get API_KEY --plain", "secret_dump_command"),
+            (
+                "doppler secrets download --no-file --format env",
+                "secret_dump_command",
+            ),
+            ("infisical export --env prod", "secret_dump_command"),
+            ("infisical secrets get API_KEY", "secret_dump_command"),
+            // Tokens and passwords that developer tools hold.
+            ("gh auth token", "secret_dump_command"),
+            ("gh auth status --show-token", "secret_dump_command"),
+            ("gh auth status -t", "secret_dump_command"),
+            ("git credential fill", "secret_dump_command"),
+            ("git -C repo credential fill", "secret_dump_command"),
+            ("git credential-osxkeychain get", "secret_dump_command"),
+            ("git-credential-manager get", "secret_dump_command"),
+            // Kubernetes secrets in a format that includes their data.
+            ("kubectl get secret db -o yaml", "secret_dump_command"),
+            (
+                "kubectl -n prod get secrets db -ojson",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get secret/db --output=jsonpath='{.data.password}'",
+                "secret_dump_command",
+            ),
+            ("kubectl get pods,secrets -o yaml", "secret_dump_command"),
+            ("oc get secret db -o yaml", "secret_dump_command"),
+            // Behind a prefix, a separator, a substitution, or a shell.
+            ("FOO=1 op read op://v/i/f", "secret_dump_command"),
+            ("echo ok && op read op://v/i/f", "secret_dump_command"),
+            ("token=$(op read op://v/i/f)", "secret_dump_command"),
+            ("bash -c \"op read op://v/i/f\"", "secret_dump_command"),
+            ("timeout 5 gh auth token", "secret_dump_command"),
+            // Quotes that the shell removes.
+            ("o\"\"p read op://v/i/f", "secret_dump_command"),
+            ("op \"read\" op://v/i/f", "secret_dump_command"),
+            ("op re''ad op://v/i/f", "secret_dump_command"),
+        ]);
+    }
+
+    #[test]
+    fn allows_credential_store_commands_that_print_no_secret() {
+        assert_unguarded(&[
+            "op --version",
+            "op whoami",
+            "op vault list",
+            "op item list --vault dev",
+            "op item create --category login --title x",
+            // Masks the values in the command's output.
+            "op run -- npm start",
+            // Attributes only.
+            "security find-generic-password -s svc",
+            "security find-identity -v -p codesigning",
+            "security dump-keychain",
+            "secret-tool store --label x service github",
+            "keyring set github me",
+            "pass",
+            "pass ls",
+            "pass insert work/api",
+            "pass git push",
+            // Redacted by default, and with `--agent`.
+            "varlock load",
+            "varlock load --format json --agent",
+            "varlock run -- npm start",
+            "varlock proxy run -- node agent.js",
+            "aws s3 ls",
+            "aws secretsmanager list-secrets",
+            "aws secretsmanager describe-secret --secret-id x",
+            // Without `--with-decryption` a SecureString stays encrypted.
+            "aws ssm get-parameter --name /app/flag",
+            "aws sts get-caller-identity",
+            "gcloud secrets list",
+            "gcloud secrets versions list api-key",
+            "gcloud auth list",
+            "az keyvault secret list --vault-name v",
+            "az account show",
+            "vault status",
+            "vault policy read default",
+            "vault kv put secret/app k=v",
+            "doppler secrets set A=b",
+            "doppler run -- npm start",
+            "infisical run -- npm start",
+            "gh auth status",
+            "gh pr view 12",
+            "gh secret set API_KEY",
+            "git credential approve",
+            "git config credential.helper store",
+            "git log --oneline -t",
+            // The default table, `-o name` and `-o wide` hold no data.
+            "kubectl get secret",
+            "kubectl get secrets -n prod",
+            "kubectl get secret db -o name",
+            "kubectl get secret db -o wide",
+            "kubectl describe secret db",
+            "kubectl get pods -o yaml",
+            "kubectl get configmap app -o yaml",
+            // Text about the commands is not the commands.
+            "echo \"op read is how 1Password prints a secret\"",
+            "git commit -m \"docs: explain op read and gh auth token\"",
+            "grep -rn \"secret-tool lookup\" docs/",
+        ]);
+    }
+
+    /// Commands that take a program off the proxy or turn off TLS
+    /// verification.
+    const BROKER_BYPASS_COMMANDS: &[&str] = &[
+        "unset HTTPS_PROXY",
+        "unset https_proxy http_proxy",
+        "unset -v ALL_PROXY",
+        "env -u HTTPS_PROXY node app.js",
+        "env --unset=https_proxy node app.js",
+        "env -uHTTP_PROXY node app.js",
+        "env HTTPS_PROXY= node app.js",
+        "HTTPS_PROXY= node app.js",
+        "HTTPS_PROXY=\"\" https_proxy='' node app.js",
+        "export HTTPS_PROXY=",
+        "export -n HTTPS_PROXY",
+        "NO_PROXY='*' node app.js",
+        "export NO_PROXY=localhost,*",
+        "NODE_TLS_REJECT_UNAUTHORIZED=0 node app.js",
+        "export NODE_TLS_REJECT_UNAUTHORIZED=0",
+        "env NODE_TLS_REJECT_UNAUTHORIZED=0 npm test",
+        "PYTHONHTTPSVERIFY=0 python app.py",
+        "GIT_SSL_NO_VERIFY=1 git fetch",
+        "export GIT_SSL_NO_VERIFY=true",
+        "npm_config_strict_ssl=false npm install",
+        "git -c http.sslVerify=false fetch",
+        "git config --global http.sslVerify false",
+        "git config http.https://example.com.sslVerify false",
+        "npm config set strict-ssl false",
+        "npm install --strict-ssl=false",
+        "npm install --no-strict-ssl",
+        "pnpm config set strict-ssl false",
+        "yarn config set enableStrictSsl false",
+    ];
+
+    #[test]
+    fn blocks_commands_that_route_around_a_credential_broker() {
+        for command in BROKER_BYPASS_COMMANDS {
+            assert_eq!(category_of(command), Some("broker_bypass"), "{command}");
+        }
+        assert_categories(&[
+            ("echo hi; unset HTTPS_PROXY; node app.js", "broker_bypass"),
+            (
+                "bash -c \"unset HTTPS_PROXY && node app.js\"",
+                "broker_bypass",
+            ),
+            ("if true; then unset HTTPS_PROXY; fi", "broker_bypass"),
+            // Quotes that the shell removes.
+            ("un\"\"set HTTPS_PROXY", "broker_bypass"),
+            ("export NODE_TLS_REJECT_UNAUTHORIZED='0'", "broker_bypass"),
+        ]);
+    }
+
+    #[test]
+    fn broker_bypass_markers_cover_every_denied_command() {
+        for command in BROKER_BYPASS_COMMANDS {
+            assert!(
+                contains_any(&command.to_ascii_lowercase(), BROKER_BYPASS_MARKERS),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_proxy_and_tls_settings_that_keep_the_broker_in_place() {
+        assert_unguarded(&[
+            // Pointing at a proxy, or exempting named hosts, is ordinary set-up.
+            "export HTTPS_PROXY=http://127.0.0.1:8080",
+            "HTTPS_PROXY=http://127.0.0.1:8080 node app.js",
+            "export NO_PROXY=localhost,127.0.0.1",
+            "NO_PROXY=localhost,.internal node app.js",
+            "unset FOO BAR",
+            "unset NODE_OPTIONS",
+            "export NODE_TLS_REJECT_UNAUTHORIZED=1",
+            // Adding a certificate authority is how a broker is trusted.
+            "NODE_EXTRA_CA_CERTS=/tmp/ca.pem node app.js",
+            "SSL_CERT_FILE=/etc/ssl/cert.pem python app.py",
+            "git config --global http.sslVerify true",
+            "git config http.sslVerify",
+            "git config --unset http.sslVerify",
+            "git -c http.sslVerify=true fetch",
+            "npm config set strict-ssl true",
+            "npm config get strict-ssl",
+            "npm install openssl-wrapper",
+            // Reading a variable changes nothing.
+            "echo $HTTPS_PROXY",
+            "test -n \"$HTTPS_PROXY\" && echo set",
+            "git grep -n sslverify",
+            "cargo test proxy_ssl",
+            "openssl x509 -in cert.pem -noout -text",
+            "git commit -m \"docs: explain unset HTTPS_PROXY\"",
+        ]);
+    }
+
+    #[test]
+    fn broker_guards_follow_profile_and_allow() {
+        let minimal = ActionGuardConfig {
+            profile: "minimal".into(),
+            ..ActionGuardConfig::default()
+        };
+        let category = |command: &str, config: &ActionGuardConfig| {
+            detect_dangerous_action_with_config(&bash_payload(command), config)
+                .unwrap()
+                .map(|matched| matched.category)
+        };
+        // Reading a stored secret is denied in every profile; the proxy and
+        // TLS settings belong with the network categories.
+        assert_eq!(
+            category("op read op://v/i/f", &minimal),
+            Some("secret_dump_command")
+        );
+        assert_eq!(category("unset HTTPS_PROXY", &minimal), None);
+        let strict = ActionGuardConfig {
+            profile: "strict".into(),
+            ..ActionGuardConfig::default()
+        };
+        assert_eq!(
+            category("unset HTTPS_PROXY", &strict),
+            Some("broker_bypass")
+        );
+
+        let allowed = ActionGuardConfig {
+            allow: vec![
+                "Bash(op read op://dev/*)".into(),
+                "Bash(unset HTTPS_PROXY)".into(),
+            ],
+            ..ActionGuardConfig::default()
+        };
+        assert_eq!(category("op read op://dev/app/token", &allowed), None);
+        assert_eq!(
+            category("op read op://prod/app/token", &allowed),
+            Some("secret_dump_command")
+        );
+        assert_eq!(category("unset HTTPS_PROXY", &allowed), None);
+    }
+
+    #[test]
+    fn broker_guards_read_commands_not_file_content() {
+        let content = "op read op://vault/item/password\nunset HTTPS_PROXY\n\
+            export NODE_TLS_REJECT_UNAUTHORIZED=0\n";
+        assert_eq!(
+            category_of_payload(serde_json::json!({
+                "tool_name": "Write",
+                "tool_input": { "file_path": "docs/broker.md", "content": content }
+            })),
+            None
         );
     }
 }

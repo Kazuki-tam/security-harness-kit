@@ -428,6 +428,7 @@ export const en: Messages = {
       external_transfer: "External transfer",
       system_install: "System install",
       opaque_execution: "Opaque shell execution",
+      broker_bypass: "Proxy or TLS bypass",
       custom_policy: "Custom policy",
     },
     severityLabels: {

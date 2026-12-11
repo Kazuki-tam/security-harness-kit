@@ -424,6 +424,7 @@ export const ja: Messages = {
       external_transfer: "外部への送信",
       system_install: "システムのインストール",
       opaque_execution: "不透明なシェル実行",
+      broker_bypass: "プロキシ・TLS 検証の回避",
       custom_policy: "カスタムポリシー",
     },
     severityLabels: {
