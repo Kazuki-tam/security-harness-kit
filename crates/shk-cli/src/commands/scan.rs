@@ -698,9 +698,10 @@ fn deny_dangerous_hook_action(
         if !action_guard_config.enabled {
             continue;
         }
-        let guard_match = match shk_integrations::detect_dangerous_action_with_config(
+        let guard_match = match shk_integrations::detect_dangerous_action_in(
             stdin_trim,
             &action_guard_config,
+            &resolve_hook_content_cwd(cwd, scan.repo_root),
         )? {
             None if scan.tool == AiTool::Opencode => {
                 shk_integrations::detect_opencode_code_mode_egress(
@@ -1065,15 +1066,9 @@ fn user_prompt_deny_reason(findings: &[shk_core::finding::Finding]) -> String {
 /// path exemption lets the file through the action guard; this is what keeps
 /// the value out of the model at every `--fail-on` level.
 fn schema_file_has_secret_finding(res: &ScanResult) -> bool {
-    res.findings.iter().any(|finding| {
-        let name = finding
-            .file
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(finding.file.as_str());
-        name.eq_ignore_ascii_case(".env.schema")
-            && matches!(finding.kind.as_str(), "secret" | "env")
-    })
+    res.findings
+        .iter()
+        .any(hook_audit_log::is_schema_secret_finding)
 }
 
 fn hook_scan_options(fail_on: Option<SeverityArg>, use_pre_commit_threshold: bool) -> ScanOptions {

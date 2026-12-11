@@ -204,19 +204,7 @@ fn collect_env_file_statuses_matching(
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             let path = e.path();
-            // A symlink that only wears the schema's name is the file it
-            // points at. An exact schema file is reported as `envSchema`.
-            if name.eq_ignore_ascii_case(DOTENV_SCHEMA_FILE) {
-                if is_exact_dotenv_schema_file(&path) {
-                    continue;
-                }
-                if fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
-                    let content = fs::read_to_string(&path).unwrap_or_default();
-                    files.push(env_file_status(name, &content));
-                }
-                continue;
-            }
-            if candidate(&name) && path.is_file() {
+            if is_env_file_entry(&name, &path, candidate) {
                 let content = fs::read_to_string(&path).unwrap_or_default();
                 files.push(env_file_status(name, &content));
             }
@@ -224,6 +212,17 @@ fn collect_env_file_statuses_matching(
     }
     files.sort_by(|a, b| a.name.cmp(&b.name));
     files
+}
+
+/// True for a directory entry that is reported as an env file: a file with
+/// a candidate name, or a symlink that only wears the schema's name and is
+/// the file it points at. An exact schema file is reported as `envSchema`.
+fn is_env_file_entry(name: &str, path: &Path, candidate: fn(&str) -> bool) -> bool {
+    if name.eq_ignore_ascii_case(DOTENV_SCHEMA_FILE) {
+        return !is_exact_dotenv_schema_file(path)
+            && fs::metadata(path).is_ok_and(|meta| meta.is_file());
+    }
+    candidate(name) && path.is_file()
 }
 
 fn is_doctor_env_candidate_name(name: &str) -> bool {
@@ -263,39 +262,36 @@ fn is_exact_dotenv_schema_file(path: &Path) -> bool {
     meta.is_file()
 }
 
-fn find_exact_dotenv_schema(root: &Path) -> Option<PathBuf> {
-    let mut found = None;
-    for entry in fs::read_dir(root).ok()?.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.eq_ignore_ascii_case(DOTENV_SCHEMA_FILE)
-            || !is_exact_dotenv_schema_file(&entry.path())
-        {
-            continue;
-        }
-        if name == DOTENV_SCHEMA_FILE {
-            return Some(entry.path());
-        }
-        found = Some(entry.path());
-    }
-    found
+/// The names of the schema files at `root`, the one spelled in lower case
+/// first. A file system that tells case apart can hold more than one
+/// (`.env.schema` and `.ENV.SCHEMA`).
+fn exact_dotenv_schema_names(root: &Path) -> Vec<String> {
+    let mut names = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| is_exact_dotenv_schema_file(&entry.path()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.eq_ignore_ascii_case(DOTENV_SCHEMA_FILE))
+        .collect::<Vec<_>>();
+    names.sort_by_key(|name| (name != DOTENV_SCHEMA_FILE, name.clone()));
+    names
 }
 
+/// The schema at `root`, with the findings of every spelling of its name
+/// counted together.
 fn collect_env_schema_status(root: &Path) -> Result<Option<EnvSchemaStatus>> {
-    let Some(path) = find_exact_dotenv_schema(root) else {
-        return Ok(None);
-    };
-    let name = path
-        .file_name()
-        .map(|file_name| file_name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| DOTENV_SCHEMA_FILE.to_string());
-    let content = fs::read_to_string(&path).unwrap_or_default();
-    let finding_count = scan_string(root, &name, &content, ScanOptions::default())?
-        .findings
-        .iter()
-        .filter(|finding| matches!(finding.kind.as_str(), "secret" | "env"))
-        .count();
-    Ok(Some(EnvSchemaStatus {
+    let names = exact_dotenv_schema_names(root);
+    let mut finding_count = 0;
+    for name in &names {
+        let content = fs::read_to_string(root.join(name)).unwrap_or_default();
+        finding_count += scan_string(root, name, &content, ScanOptions::default())?
+            .findings
+            .iter()
+            .filter(|finding| matches!(finding.kind.as_str(), "secret" | "env"))
+            .count();
+    }
+    Ok(names.into_iter().next().map(|name| EnvSchemaStatus {
         name,
         finding_count,
     }))
@@ -921,7 +917,7 @@ fn run_env_with_warning_count(root: &Path, dotenvx: bool) -> Result<usize> {
     for e in fs::read_dir(root)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().to_string();
-        if is_doctor_env_candidate_name(&name) && e.path().is_file() {
+        if is_env_file_entry(&name, &e.path(), is_doctor_env_candidate_name) {
             let content = fs::read_to_string(e.path()).unwrap_or_default();
             match dotenv_encryption_state(&content) {
                 EnvFileEncryptionState::FullyEncrypted => {}
@@ -2332,6 +2328,40 @@ mod tests {
                 .iter()
                 .all(|file| file.state == EnvFileState::Plaintext)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_env_counts_a_schema_symlink_to_another_file_as_an_env_file() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("values.txt"),
+            "DB_PASSWORD=correct-horse-battery-staple\n",
+        )
+        .unwrap();
+        let before = run_env_with_warning_count(dir.path(), false).unwrap();
+        std::os::unix::fs::symlink("values.txt", dir.path().join(".env.schema")).unwrap();
+
+        assert_eq!(
+            run_env_with_warning_count(dir.path(), false).unwrap(),
+            before + 1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dotenv_schema_findings_are_counted_for_every_spelling_of_the_name() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(".env.schema"), "APP_ENV=development\n").unwrap();
+        fs::write(
+            dir.path().join(".ENV.SCHEMA"),
+            "DB_PASSWORD=correct-horse-battery-staple\n",
+        )
+        .unwrap();
+
+        let status = collect_env_schema_status(dir.path()).unwrap().unwrap();
+        assert_eq!(status.name, ".env.schema");
+        assert_eq!(status.finding_count, 1);
     }
 
     #[test]

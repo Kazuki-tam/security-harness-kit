@@ -1917,7 +1917,7 @@ pub fn scan_content(content: &str, rel_path: &str, cfg: &RuleEngineConfig) -> Ve
         &mut line_index,
     ));
     if is_dotenv_schema(rel_path) {
-        drop_schema_declarations(content, &mut out);
+        apply_schema_declarations(content, cfg, &mut out);
     }
     out
 }
@@ -1936,47 +1936,167 @@ const MIN_FILLER_RUN: usize = 16;
 /// The longest key prefix in front of a filler run (`sk-ant-api03-`).
 const MAX_FILLER_PREFIX: usize = 16;
 
-/// Removes the matches that a schema's own syntax causes, not a secret:
+/// Rules that go by the variable's name and take what follows `=` as the
+/// secret, whatever it is: in a schema that is often a resolver call.
+const NAME_KEYED_SECRET_RULES: &[&str] = &["secret.generic_api_key", "secret.dotenvx_private_key"];
+
+const ENV_ASSIGNMENT_RULE: &str = "env.sensitive_assignment";
+
+/// How many lines a resolver call may run over
+/// (`fallback(` / `  awsSecret("prod/db"),` / `  $LEGACY` / `)`).
+const MAX_SCHEMA_CALL_LINES: usize = 40;
+
+/// Reads a schema's items the way Varlock does, where the rules that go by
+/// one line or one word get them wrong:
 ///
-/// - A secret rule on the value of a `@placeholder=` decorator, when that
-///   value is filler: a key prefix padded with one repeated character
-///   (`sk_test_0000…`). The placeholder is what an agent is given instead of
-///   the secret, and it is shaped like a key so that an SDK's format check
-///   accepts it. A placeholder that is not filler is still reported, since a
-///   real key may have been pasted there.
-/// - An env rule on a resolver call whose arguments are references
-///   (`op("op://…")`, `env("VAR")`, `varlock("local:…")`, `plugin()`), not
-///   on a literal wrapped in a call (`x("a-real-password")`,
-///   `op("a-real-password")`).
-fn drop_schema_declarations(content: &str, matches: &mut Vec<RuleMatch>) {
-    if matches.is_empty() {
-        return;
-    }
+/// - A secret rule on the value of a `@placeholder=` decorator is dropped
+///   when that value is filler: a key prefix padded with one repeated
+///   character (`sk_test_0000…`). The placeholder is what an agent is given
+///   instead of the secret, and it is shaped like a key so that an SDK's
+///   format check accepts it. A placeholder that is not filler is still
+///   reported, since a real key may have been pasted there.
+/// - An item whose value is a resolver call is judged as the whole call,
+///   over as many lines as it takes: dropped when its arguments are
+///   references (`op("op://…")`, `env("VAR")`, `awsSecret("prod/db")`),
+///   reported when a literal is among them (`x("a-real-password")`,
+///   `fallback( awsSecret("prod/db"), "a-real-password")`), also where the
+///   env rule's own first word of the value was too short to report.
+/// - An item without a value (`API_KEY=`) is dropped: the env pattern would
+///   take the next line's first word for its value.
+fn apply_schema_declarations(content: &str, cfg: &RuleEngineConfig, matches: &mut Vec<RuleMatch>) {
     let lines = content.lines().collect::<Vec<_>>();
+    let calls = (0..lines.len())
+        .map(|index| schema_item_call(&lines, index))
+        .collect::<Vec<_>>();
+    // The line of the item a match belongs to. The env pattern may start on
+    // the blank lines above it.
+    let item_line = |found: &RuleMatch| {
+        let lead = found.matched_text.len() - found.matched_text.trim_start().len();
+        found.line - 1 + found.matched_text[..lead].matches('\n').count()
+    };
     matches.retain(|found| {
+        let name_keyed = found.kind == Kind::Env
+            || (found.kind == Kind::Secret && NAME_KEYED_SECRET_RULES.contains(&found.rule_id));
+        if name_keyed
+            && (value_is_on_a_later_line(&found.matched_text)
+                || matches!(calls.get(item_line(found)), Some(Some((_, true)))))
+        {
+            return false;
+        }
+        if found.kind != Kind::Secret {
+            return true;
+        }
         let Some(line) = found.line.checked_sub(1).and_then(|index| lines.get(index)) else {
             return true;
         };
-        match found.kind {
-            Kind::Secret => !schema_placeholder(line).is_some_and(|value| {
-                is_filler_placeholder(value)
-                    && (value.contains(found.matched_text.as_str())
-                        || found.matched_text.contains(value))
-            }),
-            Kind::Env => !schema_value_is_resolver_call(line),
-            _ => true,
-        }
+        !schema_placeholder(line).is_some_and(|(column, value)| {
+            // The match has to lie on the placeholder's value: the same
+            // text elsewhere on the line may be a real key.
+            let matched = found.matched_text.as_str();
+            let match_end = found.column + matched.chars().count();
+            let value_end = column + value.chars().count();
+            is_filler_placeholder(value)
+                && (value.contains(matched) || matched.contains(value))
+                && found.column < value_end
+                && column < match_end
+        })
     });
+
+    // A literal in a call that the env rule did not report.
+    let Some(rule) = RULES
+        .iter()
+        .find(|rule| rule.id == ENV_ASSIGNMENT_RULE && rule_applies(rule, cfg))
+    else {
+        return;
+    };
+    let reported = matches
+        .iter()
+        .filter(|found| found.kind == Kind::Env)
+        .map(item_line)
+        .collect::<std::collections::HashSet<_>>();
+    for (index, call) in calls.iter().enumerate() {
+        let Some((key, false)) = call else {
+            continue;
+        };
+        // The rule's own test of the name, with a value that passes.
+        let sensitive = rule.re.is_match(&format!("{key}=0000000000000000"))
+            && !env_key_is_public_by_construction(key);
+        if !sensitive || reported.contains(&index) {
+            continue;
+        }
+        let line = lines[index];
+        let item = line.trim_start();
+        matches.push(RuleMatch {
+            rule_id: rule.id,
+            severity: rule.severity,
+            kind: rule.kind,
+            line: index + 1,
+            column: line[..line.len() - item.len()].chars().count() + 1,
+            message: rule.message,
+            confidence: rule.confidence,
+            matched_text: item.trim_end().to_string(),
+        });
+    }
 }
 
-/// The value of a `@placeholder=` decorator on a comment line.
-fn schema_placeholder(line: &str) -> Option<&str> {
+/// True when a match of `NAME = value` found its value on a later line than
+/// the `=`: the item itself is empty.
+fn value_is_on_a_later_line(matched: &str) -> bool {
+    matched
+        .trim_start()
+        .split_once(['=', ':'])
+        .is_some_and(|(_, value)| value[..value.len() - value.trim_start().len()].contains('\n'))
+}
+
+/// The item on line `index` (from 0), when its value opens a resolver call:
+/// its name, and whether the call is a reference. The call may run over the
+/// lines that follow. `None` for a comment, for a value that is not a call,
+/// and for a call that is never closed.
+fn schema_item_call<'a>(lines: &[&'a str], index: usize) -> Option<(&'a str, bool)> {
+    let item = lines[index].trim_start();
+    if item.starts_with('#') {
+        return None;
+    }
+    let item = item.strip_prefix("export ").map_or(item, str::trim_start);
+    let (key, value) = item.split_once('=')?;
+    let key = key.trim_end();
+    let value = value.trim_start();
+    if !is_env_var_name(key) || !is_resolver_name(&value[..value.find('(')?]) {
+        return None;
+    }
+    let mut call = value.to_string();
+    let mut next = index + 1;
+    let end = loop {
+        if let Some(end) = resolver_call_end(&call) {
+            break end;
+        }
+        if next - index >= MAX_SCHEMA_CALL_LINES {
+            return None;
+        }
+        call.push('\n');
+        call.push_str(lines.get(next)?);
+        next += 1;
+    };
+    // Nothing may follow the call except a comment.
+    let tail = call[end + 1..].trim_start();
+    let reference = (tail.is_empty() || tail.starts_with('#'))
+        && resolver_call_is_reference(call[..=end].trim(), 0);
+    Some((key, reference))
+}
+
+/// The value of a `@placeholder=` decorator on a comment line, and the
+/// column it starts at, counted in characters from 1 as a match's is.
+fn schema_placeholder(line: &str) -> Option<(usize, &str)> {
     if !line.trim_start().starts_with('#') {
         return None;
     }
-    let (_, rest) = line.split_once("@placeholder=")?;
-    let value = rest.split_whitespace().next()?;
-    Some(value.trim_matches(|c| c == '"' || c == '\''))
+    let (head, rest) = line.split_once("@placeholder=")?;
+    let word = rest.split_whitespace().next()?;
+    let quotes = |c| c == '"' || c == '\'';
+    let value = word.trim_matches(quotes);
+    let before =
+        head.len() + "@placeholder=".len() + (word.len() - word.trim_start_matches(quotes).len());
+    Some((line[..before].chars().count() + 1, value))
 }
 
 /// True for a key prefix followed only by one repeated letter or digit.
@@ -2037,13 +2157,17 @@ const SCHEMA_LOOKUP_RESOLVERS: &[&str] = &[
     "protonPass",
     "vaultSecret",
     "vaultToken",
-    // Built in.
+    // Built in. `eq`, `not`, `and` and `or` give a condition, not a value.
+    "and",
     "domainFromUrl",
+    "eq",
     "exec",
     "forEnv",
     "inferFromPrefix",
     "isEmpty",
     "jsonKey",
+    "not",
+    "or",
     "randomHex",
     "randomNum",
     "randomString",
@@ -2051,31 +2175,43 @@ const SCHEMA_LOOKUP_RESOLVERS: &[&str] = &[
     "regex",
 ];
 
-/// True when the value assigned on `line` is one resolver call and every
-/// argument is a reference rather than a literal value. Nothing may follow
-/// the call except a comment.
+/// What makes a resolver call a reference rather than a carrier of a value:
+/// every argument is an `op://` item path, a `local:` handle that looks
+/// encoded (mixed case, and a digit or base64 symbol), a variable name
+/// passed to `env` or `ref`, another variable (`$NAME`), a setting
+/// (`allowMissing=true`), nothing (`undefined`, `""`), or a nested call of
+/// the same kind. A call with no arguments (`plugin()`) carries no value,
+/// and neither do the arguments of a function in `SCHEMA_LOOKUP_RESOLVERS`.
+/// A quoted literal is a value when `op` or a function that is not listed
+/// wraps it (`op("correct-horse-battery-staple")`, `x("…")`).
 ///
-/// A reference is an `op://` item path, a `local:` handle that looks encoded
-/// (mixed case, and a digit or base64 symbol), a variable name passed to
-/// `env` or `ref`, another variable (`$NAME`), or a nested call of the same
-/// kind. A call with no arguments (`plugin()`) carries no value, and neither
-/// do the arguments of a function in `SCHEMA_LOOKUP_RESOLVERS`. A quoted
-/// literal is a value when `op` or a function that is not listed wraps it
-/// (`op("correct-horse-battery-staple")`, `x("…")`).
-fn schema_value_is_resolver_call(line: &str) -> bool {
-    let Some((_, value)) = line.split_once('=') else {
-        return false;
-    };
-    let value = value.trim();
-    let Some(end) = value.rfind(')') else {
-        return false;
-    };
-    let tail = value[end + 1..].trim_start();
-    if !(tail.is_empty() || tail.starts_with('#')) {
-        return false;
+/// Where the call that `value` starts with ends: the `)` that closes its
+/// first `(`, quotes and nested calls aside. A `)` in a comment behind the
+/// call is not it (`op("op://…") # rotated monthly (see wiki)`).
+fn resolver_call_end(value: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for (index, ch) in value.char_indices() {
+        if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            _ if RESOLVER_QUOTES.contains(&ch) => quote = Some(ch),
+            '(' => depth += 1,
+            ')' if depth <= 1 => return (depth == 1).then_some(index),
+            ')' => depth -= 1,
+            _ => {}
+        }
     }
-    resolver_call_is_reference(value[..=end].trim(), 0)
+    None
 }
+
+/// The quotes of a resolver argument. A backtick string holds a command
+/// (``exec(`op read "op://…"`)``).
+const RESOLVER_QUOTES: [char; 3] = ['"', '\'', '`'];
 
 fn resolver_call_is_reference(call: &str, depth: usize) -> bool {
     if depth > MAX_RESOLVER_CALL_DEPTH {
@@ -2095,31 +2231,68 @@ fn resolver_call_is_reference(call: &str, depth: usize) -> bool {
     let Some(args) = split_resolver_args(inner) else {
         return false;
     };
-    if matches!(name, "env" | "ref") {
-        return args.len() == 1 && is_env_var_name(unquote_resolver_arg(args[0].trim()));
+    let mut args = args.into_iter().map(str::trim);
+    match name {
+        "env" | "ref" => {
+            args.len() == 1 && args.all(|arg| is_env_var_name(unquote_resolver_arg(arg)))
+        }
+        // `varlock(prompt)` asks for the value when it is needed.
+        "varlock" if inner == "prompt" => true,
+        _ if SCHEMA_LOOKUP_RESOLVERS.contains(&name) => {
+            args.all(|arg| lookup_arg_is_reference(arg, depth))
+        }
+        _ => args.all(|arg| resolver_arg_is_reference(arg, depth)),
     }
-    if SCHEMA_LOOKUP_RESOLVERS.contains(&name) {
-        // A name, a path, a setting or a command is taken as written. A call
-        // among the arguments still has to be a reference itself.
-        return args.iter().map(|arg| arg.trim()).all(|arg| {
-            arg.starts_with(['"', '\'', '`'])
-                || !arg.contains('(')
-                || resolver_call_is_reference(arg, depth + 1)
-        });
+}
+
+/// An argument of a function in `SCHEMA_LOOKUP_RESOLVERS`: a name, a path, a
+/// setting or a command, taken as written. A call among the arguments still
+/// has to be a reference itself, except `concat`, which builds the name
+/// (`awsSecret(concat("app/", $APP_ENV, "/api-key"))`).
+fn lookup_arg_is_reference(arg: &str, depth: usize) -> bool {
+    if arg.starts_with(RESOLVER_QUOTES) || !arg.contains('(') {
+        return true;
     }
-    args.iter()
-        .all(|arg| resolver_arg_is_reference(arg.trim(), depth))
+    let concat_parts = arg
+        .strip_prefix("concat(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(split_resolver_args);
+    match concat_parts {
+        Some(parts) if depth < MAX_RESOLVER_CALL_DEPTH => parts
+            .into_iter()
+            .all(|part| lookup_arg_is_reference(part.trim(), depth + 1)),
+        _ => resolver_call_is_reference(arg, depth + 1),
+    }
 }
 
 fn resolver_arg_is_reference(arg: &str, depth: usize) -> bool {
-    if arg.contains('(') {
+    // A setting (`allowMissing=true`, `production=awsSecret("prod/key")`):
+    // what counts is its value.
+    let arg = match arg.split_once('=') {
+        Some((name, value)) if is_resolver_name(name.trim_end()) => value.trim_start(),
+        _ => arg,
+    };
+    if arg.contains('(') && !arg.starts_with(RESOLVER_QUOTES) {
         return resolver_call_is_reference(arg, depth + 1);
     }
     // `$NAME`: another variable of the schema.
     if arg.strip_prefix('$').is_some_and(is_env_var_name) {
         return true;
     }
-    resolver_literal_is_reference(unquote_resolver_arg(arg))
+    let literal = unquote_resolver_arg(arg);
+    // No value, a switch, or a number with a unit (`ttl="1h"`, `digits=8`).
+    literal.is_empty()
+        || matches!(literal, "undefined" | "true" | "false")
+        || is_number_with_unit(literal)
+        || resolver_literal_is_reference(literal)
+}
+
+/// `8`, `30`, `1h`, `15m`, `500ms`: a count or a duration. Longer digit runs
+/// may be a numeric secret.
+fn is_number_with_unit(literal: &str) -> bool {
+    let digits = literal.chars().take_while(char::is_ascii_digit).count();
+    let unit = &literal[digits..];
+    (1..=4).contains(&digits) && unit.len() <= 2 && unit.chars().all(|c| c.is_ascii_lowercase())
 }
 
 fn is_resolver_name(name: &str) -> bool {
@@ -2154,10 +2327,12 @@ fn unquote_resolver_arg(arg: &str) -> &str {
 /// and contains a digit or a base64 symbol.
 fn resolver_literal_is_reference(literal: &str) -> bool {
     if let Some(rest) = literal.strip_prefix("op://") {
+        // Vault and item names may hold spaces (`op://Private/My Database/…`).
         return !rest.is_empty()
+            && rest.contains('/')
             && rest
                 .chars()
-                .all(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '(' | ')'));
+                .all(|c| !c.is_control() && !matches!(c, '"' | '\'' | '(' | ')'));
     }
     let Some(rest) = literal.strip_prefix("local:") else {
         return false;
@@ -2189,7 +2364,7 @@ fn split_resolver_args(inner: &str) -> Option<Vec<&str>> {
             continue;
         }
         match ch {
-            '"' | '\'' => quote = Some(ch),
+            _ if RESOLVER_QUOTES.contains(&ch) => quote = Some(ch),
             '(' => depth += 1,
             ')' if depth == 0 => return None,
             ')' => depth -= 1,
@@ -4210,6 +4385,39 @@ jobs:
             "CLI_API_KEY=exec(`my-secrets-cli get api-key --format=json`)".to_string(),
             "CSRF_SECRET=cache(randomHex(32))".to_string(),
             "BACKUP_TOKEN=fallback(awsSecret(\"prod/token\"), $LEGACY_TOKEN)".to_string(),
+            // A parenthesis in the comment behind a call, and a command in
+            // backticks that holds a comma and parentheses.
+            "API_KEY=op(\"op://dev/stripe/key\") # rotated monthly (see wiki)".to_string(),
+            "DEPLOY_TOKEN=exec(`vault-cli get deploy,token (prod)`)".to_string(),
+            "WEBHOOK_SECRET=awsSecret(\"prod/hook\") # @type=string(startsWith=whsec_)".to_string(),
+            // A blank line above an item, and items without a value.
+            String::new(),
+            "SESSION_SECRET=op(\"op://vault/item/field\")".to_string(),
+            "OPENAI_API_KEY=".to_string(),
+            "APP_ENV=development".to_string(),
+            "STRIPE_SECRET_KEY=".to_string(),
+            "STRIPE_WEBHOOK_SECRET=".to_string(),
+            // Names with spaces, settings, conditions and empty defaults.
+            "DB_PASSWORD=op(\"op://Private/My Database/password\")".to_string(),
+            "DB_PASSWORD=op(\"op://dev/db/password\", allowMissing=true)".to_string(),
+            "SESSION_SECRET=cache(randomHex(32), ttl=\"1h\")".to_string(),
+            "TOTP_TOKEN=generateOtp($TOTP_SEED, digits=8)".to_string(),
+            "API_KEY=varlock(prompt)".to_string(),
+            "API_KEY=if(eq($APP_ENV, \"production\"), awsSecret(\"prod/key\"), awsSecret(\"dev/key\"))"
+                .to_string(),
+            "API_KEY=fallback(awsSecret(\"prod/key\"), undefined)".to_string(),
+            "API_KEY=fallback(infisical(allowMissing=true), \"\")".to_string(),
+            "API_KEY=awsSecret(concat(\"app/\", $APP_ENV, \"/api-key\"))".to_string(),
+            "API_KEY=remap($APP_ENV, production=awsSecret(\"prod/key\"), dev=awsSecret(\"dev/key\"))"
+                .to_string(),
+            // A call over several lines.
+            "API_KEY=awsSecret(".to_string(),
+            "  \"prod/api-key\",".to_string(),
+            "  region=\"us-east-1\"".to_string(),
+            ")".to_string(),
+            // Rules that take what follows the name for the key.
+            "API_KEY=yourPreferredPlugin()".to_string(),
+            "DOTENV_PRIVATE_KEY=awsSecret(\"prod/dotenv-key\")".to_string(),
         ]
         .join("\n")
     }
@@ -4275,6 +4483,19 @@ jobs:
             1,
             "{m:?}"
         );
+        // A key elsewhere on the line that holds the placeholder's text.
+        let m = scan_content(
+            &format!("# @placeholder={filler} was {filler}aB3dE5gH7jK9mN2pQ4sT6vW8\n"),
+            ".env.schema",
+            &cfg,
+        );
+        assert_eq!(
+            m.iter()
+                .filter(|x| x.rule_id == "secret.stripe_api_key")
+                .count(),
+            1,
+            "{m:?}"
+        );
         let padded = format!("{key}{}", "0".repeat(16));
         let m = scan_content(&format!("# @placeholder={padded}\n"), ".env.schema", &cfg);
         assert!(
@@ -4297,6 +4518,8 @@ jobs:
             "DB_PASSWORD=correct-horse-battery\n",
             "DB_PASSWORD=Passw(rd)123456\n",
             "DB_PASSWORD=op(\"op://dev/db/password\") plaintext-tail\n",
+            "DB_PASSWORD=op(\"op://dev/db/password\") plaintext(tail)\n",
+            "DB_PASSWORD=correct-horse # see op(\"op://dev/db/password\")\n",
         ] {
             let m = scan_content(text, ".env.schema", &cfg);
             assert!(
@@ -4332,6 +4555,16 @@ jobs:
             format!("DB_PASSWORD=ref(\"{passphrase}\")\n"),
             format!("DB_PASSWORD=awsSecret(\"prod/db\") {passphrase}\n"),
             format!("STRIPE_SECRET_KEY=op(\"{key}\")\n"),
+            // A space or a line break behind the parenthesis.
+            format!("DB_PASSWORD=fallback( \"{passphrase}\")\n"),
+            format!("DB_PASSWORD=fallback(  awsSecret(\"prod/db\"), \"{passphrase}\")\n"),
+            format!("DB_PASSWORD=concat( \"{passphrase}\", $SUFFIX)\n"),
+            format!("DB_PASSWORD=fallback(\n  awsSecret(\"prod/db\"),\n  \"{passphrase}\"\n)\n"),
+            // A setting whose value is the literal, and an item path that
+            // is none.
+            format!("DB_PASSWORD=op(\"op://dev/db/password\", default=\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=fallback(awsSecret(\"prod/db\"), default={passphrase})\n"),
+            "DB_PASSWORD=op(\"op://correct horse battery staple\")\n".to_string(),
         ] {
             let m = scan_content(&text, ".env.schema", &cfg);
             assert!(
@@ -4339,6 +4572,18 @@ jobs:
                 "{text}: {m:?}"
             );
         }
+        // One finding for the item, on the line it starts at.
+        let text = format!("# schema\n\nDB_PASSWORD=fallback(\n  \"{passphrase}\"\n)\n");
+        let m = scan_content(&text, ".env.schema", &cfg);
+        let env = m
+            .iter()
+            .filter(|x| x.rule_id == "env.sensitive_assignment")
+            .collect::<Vec<_>>();
+        assert_eq!(env.len(), 1, "{m:?}");
+        assert_eq!((env[0].line, env[0].column), (3, 1), "{m:?}");
+        // A name that is not sensitive is no finding, whatever it calls.
+        let m = scan_content("APP_NAME=concat( \"my\", \"app\")\n", ".env.schema", &cfg);
+        assert!(m.is_empty(), "{m:?}");
         let wrapped_key = format!("STRIPE_SECRET_KEY=x(\"{key}\")\n");
         let m = scan_content(&wrapped_key, ".env.schema", &cfg);
         assert!(

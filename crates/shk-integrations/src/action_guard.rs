@@ -51,7 +51,8 @@ const DOTENV_TEMPLATE_NAMES: &[&str] =
 /// Reading one is allowed like a template. Writing one through a file tool
 /// is not: a schema also says which values a credential broker keeps from
 /// the agent. Exact file names, in lower case.
-const DOTENV_SCHEMA_NAMES: &[&str] = &[".env.schema"];
+const DOTENV_SCHEMA_FILE: &str = ".env.schema";
+const DOTENV_SCHEMA_NAMES: &[&str] = &[DOTENV_SCHEMA_FILE];
 
 /// Text a secret path always holds, in lower case: every pattern above and
 /// every direct check in `is_secret_path` contains one of these (checked by
@@ -662,6 +663,41 @@ pub fn payload_command_hints(stdin: &str) -> Vec<String> {
     candidate_commands(&v)
 }
 
+thread_local! {
+    /// The directories a relative path of the payload being read may be
+    /// relative to. Empty outside `detect_dangerous_action_in`: the process's
+    /// own working directory is used then.
+    static RELATIVE_PATH_BASES: RefCell<Vec<std::path::PathBuf>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// `detect_dangerous_action_with_config` for a hook that reads files from
+/// `project_dir`, which need not be the process's working directory (a
+/// global hook started elsewhere). A relative `.env.schema` is looked up
+/// there, in the working directory the payload names, and in the process's.
+pub fn detect_dangerous_action_in(
+    stdin: &str,
+    config: &ActionGuardConfig,
+    project_dir: &std::path::Path,
+) -> Result<Option<ActionGuardMatch>> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RELATIVE_PATH_BASES.with(|bases| bases.borrow_mut().clear());
+        }
+    }
+    let mut bases = vec![std::path::PathBuf::from("."), project_dir.to_path_buf()];
+    bases.extend(
+        payload_repository_context_hints(stdin)
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .filter(|directory| directory.is_absolute()),
+    );
+    RELATIVE_PATH_BASES.with(|current| *current.borrow_mut() = bases);
+    let _reset = Reset;
+    detect_dangerous_action_with_config(stdin, config)
+}
+
 pub fn detect_dangerous_action_with_config(
     stdin: &str,
     config: &ActionGuardConfig,
@@ -700,12 +736,18 @@ pub fn detect_dangerous_action_with_config(
         }
     };
     // A dotenv schema may be read, not rewritten. What `access` says cannot
-    // decide that: it goes by words anywhere in the payload, so it would deny
-    // a read in a session whose permission mode is `acceptEdits`.
+    // decide that: it goes by words anywhere in the payload, so it would
+    // take a read for a write in a session whose permission mode is
+    // `acceptEdits`, and `deny = ["Read(*.env.schema)"]` would not match it.
     let tool_writes = payload_tool_writes(&v);
     for path in candidate_paths(&v) {
-        let schema_write = tool_writes && is_dotenv_schema_path(&path);
-        let access = if schema_write { "write" } else { access };
+        let schema = is_dotenv_schema_path(&path);
+        let schema_write = schema && tool_writes;
+        let access = match (schema, tool_writes) {
+            (true, true) => "write",
+            (true, false) => "read",
+            (false, _) => access,
+        };
         let action = format!("{}({path})", action_access_name(access));
         if action_allowed(&action, &config.allow) {
             continue;
@@ -2128,6 +2170,7 @@ fn detect_command(
     let mut heredoc_substitutions = Vec::new();
     let filtered =
         command_without_heredoc_bodies(command, &scan.comments, &mut heredoc_substitutions);
+    let filtered = join_line_continuations(&filtered, scan.comments.ansi_c);
     // The last few clean segments of this pass, with what each charged, in
     // front of `clean_segments`: a run of one command needs no lookup there.
     let mut recent = [("", 0); 4];
@@ -2839,20 +2882,14 @@ fn shell_words_unquoted(command: &str, ansi_c: bool) -> Vec<ShellWord> {
             flush(&mut words, &mut text, &mut start, &mut glob, index);
             continue;
         }
-        // A line continuation joins two lines. It is no part of a word and
-        // starts none, so the indentation behind it leaves no empty word.
-        if ch == '\\' && chars.next_if(|(_, next)| *next == '\n').is_some() {
-            continue;
-        }
         if start.is_none() {
             start = Some(index);
         }
         match ch {
-            '\\' => {
-                if let Some((_, next)) = chars.next() {
-                    text.push(next);
-                }
-            }
+            '\\' => match chars.next() {
+                Some((_, '\n')) | None => {}
+                Some((_, next)) => text.push(next),
+            },
             '\'' | '"' => {
                 let after_dollar = ansi_c && was_after_dollar;
                 if after_dollar && text.ends_with('$') {
@@ -3030,6 +3067,44 @@ fn decode_ansi_c_quotes(segment: &str) -> String {
 /// quoting (`$'...'`) is tracked as `Some('$')`: unlike plain single quotes, a
 /// backslash escapes the next character inside it. Returns false when the
 /// character is literal text inside another kind of quote.
+/// The command as the shell reads it once its line continuations are gone:
+/// a backslash in front of a line break joins the two lines, except inside
+/// single quotes. Everything that splits the command into parts and words
+/// comes after this, so a command on the next line is found where it starts
+/// (`make build && \` / `  sudo make install`, `op \` / `  read …`).
+fn join_line_continuations(command: &str, ansi_c: bool) -> std::borrow::Cow<'_, str> {
+    if !command.contains("\\\n") {
+        return std::borrow::Cow::Borrowed(command);
+    }
+    let mut joined = String::with_capacity(command.len());
+    let mut quote = None;
+    let mut escaped = false;
+    let mut after_dollar = false;
+    for ch in command.chars() {
+        let was_after_dollar = std::mem::take(&mut after_dollar);
+        if escaped {
+            escaped = false;
+            // An ANSI-C string has escapes of its own.
+            if ch == '\n' && quote != Some('$') {
+                joined.pop();
+            } else {
+                joined.push(ch);
+            }
+            continue;
+        }
+        joined.push(ch);
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if matches!(ch, '\'' | '"') {
+            open_shell_quote(&mut quote, ch, ansi_c && was_after_dollar);
+        } else {
+            // `$$` is the PID parameter: a quote after it is a plain quote.
+            after_dollar = ch == '$' && quote.is_none() && !was_after_dollar;
+        }
+    }
+    std::borrow::Cow::Owned(joined)
+}
+
 fn open_shell_quote(quote: &mut Option<char>, ch: char, after_dollar: bool) -> bool {
     match (*quote, ch) {
         (None, '\'') => *quote = Some(if after_dollar { '$' } else { '\'' }),
@@ -5195,11 +5270,29 @@ fn has_long_option(arguments: &[String], name: &str) -> bool {
     })
 }
 
-/// True when a short option word holds `flag` (`-w`, `-gs`).
-fn has_short_flag(arguments: &[String], flag: char) -> bool {
+/// True when `word` is a short option word that holds `flag` (`-n`, `-fn`).
+fn has_short_option(word: &str, flag: char) -> bool {
+    is_option_word(word) && !word.starts_with("--") && word.contains(flag)
+}
+
+/// True when the long option `name` is given and not turned off (`--agent`,
+/// `--agent=true`; not `--agent=false`). Words behind `--` are not options.
+fn long_option_is_on(arguments: &[String], name: &str) -> bool {
     arguments
         .iter()
-        .any(|word| is_option_word(word) && !word.starts_with("--") && word.contains(flag))
+        .take_while(|word| *word != "--")
+        .filter_map(|word| word.strip_prefix(name))
+        .any(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('=')
+                    .is_some_and(|value| !is_falsy_setting(value))
+        })
+}
+
+/// True when a short option word holds `flag` (`-w`, `-gs`).
+fn has_short_flag(arguments: &[String], flag: char) -> bool {
+    arguments.iter().any(|word| has_short_option(word, flag))
 }
 
 /// True for a command that prints a secret held in a credential store or a
@@ -5254,7 +5347,7 @@ fn secret_store_read_command(cmd: &str, normalized: &str, ansi_c: bool) -> bool 
         "varlock" => {
             (starts_with(&["load"])
                 && has_long_option(&arguments, "--format")
-                && !has_long_option(&arguments, "--agent"))
+                && !long_option_is_on(&arguments, "--agent"))
                 || (starts_with(&["run"]) && has_long_option(&arguments, "--no-redact-stdout"))
         }
         "aws" => {
@@ -5408,23 +5501,33 @@ fn kubectl_word(word: &str) -> KubectlWord<'_> {
     KubectlWord::Flag
 }
 
+/// True for an API path to secrets (`/api/v1/namespaces/dev/secrets/db`,
+/// `/api/v1/secrets?limit=5`), not one that only holds the word: a namespace
+/// called `secrets`, or a config map called `secrets-config`.
+fn api_path_names_secrets(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let mut previous = "";
+    path.split('/').any(|segment| {
+        let names = segment == "secrets" && previous != "namespaces";
+        previous = segment;
+        names
+    })
+}
+
 /// True for `kubectl get secret … -o yaml`: an output format, or a template,
 /// that includes the secret's data. The default table, `-o name` and
 /// `-o wide` do not. `kubectl get --raw` with the path of a secret prints it
 /// as well.
 fn kubectl_prints_secret(arguments: &[String]) -> bool {
-    let Some(rest) = after_subcommands(arguments, &["get"]) else {
-        return false;
-    };
     let mut prints_data = false;
+    let mut raw_secret = false;
+    // Each operand, and whether it stands behind an option that is not
+    // known: it may then be that option's value.
     let mut operands = Vec::new();
-    // The first operand stands behind an option that is not known, so it may
-    // be that option's value and the resource types the operand behind it.
-    let mut first_may_be_value = false;
     let mut after_unknown_option = false;
-    let mut words = rest.iter();
+    let mut words = arguments.iter();
     while let Some(word) = words.next() {
-        let unknown_option = std::mem::take(&mut after_unknown_option);
+        let may_be_value = std::mem::take(&mut after_unknown_option);
         match kubectl_word(word) {
             KubectlWord::Output(format) => {
                 let format = format.or_else(|| words.next().map(String::as_str));
@@ -5438,37 +5541,52 @@ fn kubectl_prints_secret(arguments: &[String]) -> bool {
             }
             KubectlWord::Raw(path) => {
                 let path = path.or_else(|| words.next().map(String::as_str));
-                if path.is_some_and(|path| path.contains("/secrets")) {
-                    return true;
-                }
+                raw_secret |= path.is_some_and(api_path_names_secrets);
             }
             KubectlWord::TakesValue => {
                 words.next();
             }
             KubectlWord::Flag => {}
             KubectlWord::UnknownOption => after_unknown_option = true,
-            KubectlWord::Operand => {
-                first_may_be_value |= unknown_option && operands.is_empty();
-                operands.push(word.as_str());
-            }
+            KubectlWord::Operand => operands.push((word.as_str(), may_be_value)),
         }
     }
+    // The subcommand is the first operand that is no option's value.
+    let mut operands = operands.into_iter().peekable();
+    while operands
+        .next_if(|(word, may_be_value)| *may_be_value && *word != "get")
+        .is_some()
+    {}
+    let Some(("get", mut uncertain)) = operands.next() else {
+        return false;
+    };
+    if raw_secret {
+        return true;
+    }
     // `secret`, `secrets`, `pods,secrets`, `secrets.v1.`, `secret/name`. The
-    // first operand names the resource types; the ones behind it are object
-    // names, unless each is written as `type/name`.
-    let names_secret = |operand: &&str| {
+    // first operand behind `get` names the resource types; the ones behind
+    // it are object names, unless each is written as `type/name`. Where an
+    // operand may be an option's value, the next one is read the same way.
+    let names_secret = |operand: &str| {
         operand.split(',').any(|resource| {
             let kind = resource.split(['/', '.']).next().unwrap_or(resource);
             matches!(kind, "secret" | "secrets")
         })
     };
-    let typed_names = operands.first().is_some_and(|first| first.contains('/'));
-    let resources = if typed_names {
-        operands.len()
-    } else {
-        1 + usize::from(first_may_be_value)
-    };
-    prints_data && operands.iter().take(resources).any(names_secret)
+    let mut typed_names = false;
+    for (operand, may_be_value) in operands {
+        if names_secret(operand) {
+            return prints_data;
+        }
+        // A `get` that may have been a value is followed by the real one.
+        let skipped = may_be_value || (uncertain && operand == "get");
+        uncertain = false;
+        typed_names |= !skipped && operand.contains('/');
+        if !skipped && !typed_names {
+            break;
+        }
+    }
+    false
 }
 
 fn is_falsy_setting(value: &str) -> bool {
@@ -5499,12 +5617,12 @@ fn weakens_proxy_or_tls(assignment: &str) -> bool {
 /// in the broker's configuration instead.
 fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
     // Nearly every command ends here, before its words are read again. A
-    // quote, a backslash or a line continuation may split a marker
-    // (`HTTPS_"PROXY"`), so the text is also searched without them.
+    // quote or a backslash may split a marker (`HTTPS_"PROXY"`), so the
+    // text is also searched without them.
     let has_marker = contains_any(normalized, BROKER_BYPASS_MARKERS)
         || (normalized.contains(SHELL_QUOTING)
             && contains_any(
-                &normalized.replace("\\\n", "").replace(SHELL_QUOTING, ""),
+                &normalized.replace(SHELL_QUOTING, ""),
                 BROKER_BYPASS_MARKERS,
             ));
     if !has_marker {
@@ -5525,10 +5643,11 @@ fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
     {
         return true;
     }
-    // `builtin unset HTTPS_PROXY`, `builtin command unset HTTPS_PROXY`.
+    // `builtin unset HTTPS_PROXY`, `builtin command unset HTTPS_PROXY`,
+    // `builtin -- unset HTTPS_PROXY`.
     let prefixes = words[assigned..]
         .iter()
-        .take_while(|word| matches!(word.as_str(), "builtin" | "command"))
+        .take_while(|word| matches!(word.as_str(), "builtin" | "command" | "--"))
         .count();
     let Some(command) = words.get(assigned + prefixes) else {
         return false;
@@ -5539,9 +5658,13 @@ fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
     match cmd {
         "unset" => arguments.iter().any(names_proxy_variable),
         "env" => env_drops_proxy_or_tls(arguments),
-        // `export -n NAME` keeps the variable from the commands that follow.
-        "export" if arguments.iter().any(|word| word == "-n") => {
-            arguments.iter().any(names_proxy_variable)
+        // `export -n NAME` keeps the variable from the commands that follow,
+        // also when it gives it a value (`export -n HTTPS_PROXY=http://…`).
+        "export" if arguments.iter().any(|word| has_short_option(word, 'n')) => {
+            arguments.iter().any(|word| {
+                let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+                PROXY_VARIABLES.contains(&name) || weakens_proxy_or_tls(word)
+            })
         }
         _ if ASSIGNMENT_BUILTINS.contains(&cmd) => {
             arguments.iter().any(|word| weakens_proxy_or_tls(word))
@@ -5635,37 +5758,53 @@ fn git_turns_off_ssl_verify(arguments: &[String]) -> bool {
     }
 }
 
-/// Options of `env` that take their value from the next word, in lower case.
-const ENV_VALUE_OPTIONS: &[&str] = &["-c", "--chdir", "-p", "-a", "--argv0"];
+/// Long options of `env` that take their value from the next word.
+const ENV_VALUE_OPTIONS: &[&str] = &["--chdir", "--argv0"];
+
+/// Short options of `env` that take a value, `-u` aside, in lower case
+/// (`-C dir`, `-P path`, `-a argv0`, `-S string`).
+const ENV_SHORT_VALUE_FLAGS: &[char] = &['c', 'p', 'a', 's'];
 
 /// True when `env` unsets a proxy variable (`env -u HTTPS_PROXY …`) or sets
 /// one in a way `weakens_proxy_or_tls` describes, for the command it runs.
 fn env_drops_proxy_or_tls(arguments: &[String]) -> bool {
-    let mut index = 0;
-    while let Some(word) = arguments.get(index) {
-        index += 1;
-        if matches!(word.as_str(), "-u" | "--unset") {
-            if arguments
-                .get(index)
-                .is_some_and(|name| PROXY_VARIABLES.contains(&name.as_str()))
-            {
+    let is_proxy_variable = |name: &str| PROXY_VARIABLES.contains(&name);
+    let mut words = arguments.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if let Some(name) = word.strip_prefix("--unset=") {
+            if is_proxy_variable(name) {
                 return true;
             }
-            index += 1;
-        } else if let Some(name) = word
-            .strip_prefix("--unset=")
-            .or_else(|| word.strip_prefix("-u"))
-        {
-            if PROXY_VARIABLES.contains(&name) {
+        } else if word == "--unset" {
+            if words.next().is_some_and(is_proxy_variable) {
                 return true;
             }
-        } else if ENV_VALUE_OPTIONS.contains(&word.as_str()) {
-            index += 1;
+        } else if ENV_VALUE_OPTIONS.contains(&word) {
+            words.next();
+        } else if word.starts_with("--") {
+            // Another long option: no word of its own follows.
+        } else if let Some(cluster) = word.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+            // `-u NAME`, `-uNAME`, `-iu NAME`: flags in one word, the last
+            // of which may take a value.
+            let value_flag = cluster
+                .char_indices()
+                .find(|(_, flag)| *flag == 'u' || ENV_SHORT_VALUE_FLAGS.contains(flag));
+            if let Some((index, flag)) = value_flag {
+                let attached = &cluster[index + flag.len_utf8()..];
+                let value = if attached.is_empty() {
+                    words.next()
+                } else {
+                    Some(attached)
+                };
+                if flag == 'u' && value.is_some_and(is_proxy_variable) {
+                    return true;
+                }
+            }
         } else if is_env_assignment(word) {
             if weakens_proxy_or_tls(word) {
                 return true;
             }
-        } else if !is_option_word(word) {
+        } else {
             // The command `env` runs; it is scanned on its own.
             return false;
         }
@@ -6247,68 +6386,109 @@ fn dotenv_schema_read_exempt(path: &str, name: &str) -> bool {
     named == path || named == slash.as_str() || !schema_named_path_is_disguise(named)
 }
 
-/// True when `path`'s file name is `.env.schema` and that entry is not a
-/// schema file: a directory, or a symlink to a different file. Shell text is
-/// lowercased before it arrives, so a parent directory whose case differs is
-/// resolved from the real entries. A path that is not on disk is not a
-/// disguise.
+/// True when `path`'s file name is `.env.schema` and an entry it may name
+/// is not a schema file: a directory, or a symlink to a different file. Shell
+/// text is lowercased before it arrives, so every entry whose name differs
+/// only in case counts, in each directory the path may stand for
+/// (`.ENV.SCHEMA -> .env` next to a real `.env.schema`). A path that is not
+/// on disk is not a disguise.
 fn schema_named_path_is_disguise(path: &str) -> bool {
-    let path = path.strip_prefix("./").unwrap_or(path);
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    if !name.eq_ignore_ascii_case(".env.schema") {
+    let slash = path.replace('\\', "/");
+    let (parent, name) = match slash.rsplit_once('/') {
+        Some(("", name)) => ("/", name),
+        Some(pair) => pair,
+        None => (".", slash.as_str()),
+    };
+    if !name.eq_ignore_ascii_case(DOTENV_SCHEMA_FILE) {
         return false;
     }
-    match resolve_existing_path(path) {
-        Some(found) => !entry_is_exact_schema(&found),
-        // The parent exists but could not be read: do not exempt it.
-        None if schema_parent_unreadable(path) => true,
-        None => false,
-    }
-}
-
-fn schema_parent_unreadable(path: &str) -> bool {
-    let slash = path.replace('\\', "/");
-    let parent = slash
-        .rsplit_once('/')
-        .map(|(parent, _)| parent)
-        .unwrap_or(".");
-    let parent = if parent.is_empty() { "." } else { parent };
-    match std::fs::read_dir(parent) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
-        Ok(_) => false,
-    }
-}
-
-/// The file at `path`, or the same path with directory-entry case restored.
-fn resolve_existing_path(path: &str) -> Option<std::path::PathBuf> {
-    let direct = std::path::Path::new(path);
-    if std::fs::symlink_metadata(direct).is_ok() {
-        return Some(direct.to_path_buf());
-    }
-    let slash = path.replace('\\', "/");
-    let absolute = slash.starts_with('/');
-    let mut parts = slash
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".");
-    let mut current = if absolute {
-        std::path::PathBuf::from("/")
-    } else {
-        find_child(std::path::Path::new("."), parts.next()?)?
-    };
-    for part in parts {
-        current = find_child(&current, part)?;
-    }
-    Some(current)
-}
-
-fn find_child(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
-        entry
-            .file_name()
-            .eq_ignore_ascii_case(name)
-            .then(|| entry.path())
+    let parent = std::path::Path::new(parent);
+    RELATIVE_PATH_BASES.with(|bases| {
+        let bases = bases.borrow();
+        if parent.has_root() || bases.is_empty() {
+            schema_disguised_under(std::path::Path::new("."), parent)
+        } else {
+            bases
+                .iter()
+                .any(|base| schema_disguised_under(base, parent))
+        }
     })
+}
+
+/// True when a directory `parent` may stand for under `base` holds an entry
+/// named `.env.schema`, in any case, that is not a schema file, or when such
+/// a directory cannot be listed.
+fn schema_disguised_under(base: &std::path::Path, parent: &std::path::Path) -> bool {
+    let Some(directories) = directories_ignoring_case(base, parent) else {
+        return true;
+    };
+    directories.iter().any(|directory| {
+        children_ignoring_case(directory, std::ffi::OsStr::new(DOTENV_SCHEMA_FILE))
+            .is_none_or(|entries| entries.iter().any(|entry| !entry_is_exact_schema(entry)))
+    })
+}
+
+/// Directories a lowercased path may stand for before the scan gives up and
+/// takes the path for a disguise.
+const MAX_CASE_VARIANT_DIRECTORIES: usize = 32;
+
+/// The directories `relative` may name under `base` when case is ignored.
+/// `None` when there are too many to follow.
+fn directories_ignoring_case(
+    base: &std::path::Path,
+    relative: &std::path::Path,
+) -> Option<Vec<std::path::PathBuf>> {
+    use std::path::Component;
+    let mut found = vec![base.to_path_buf()];
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            // A drive or the root replaces what stands before it.
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                for directory in &mut found {
+                    directory.push(component.as_os_str());
+                }
+            }
+            Component::Normal(name) => {
+                let mut next = Vec::new();
+                for directory in &found {
+                    match children_ignoring_case(directory, name) {
+                        Some(children) => next.extend(children),
+                        // A directory on the way that cannot be listed
+                        // (`/home` on a shared host) is followed as written.
+                        None => next.push(directory.join(name)),
+                    }
+                }
+                if next.len() > MAX_CASE_VARIANT_DIRECTORIES {
+                    return None;
+                }
+                found = next;
+            }
+        }
+    }
+    Some(found)
+}
+
+/// The entries of `directory` named `name`, case aside. `None` when the
+/// directory exists and cannot be listed; a missing one has no entries.
+fn children_ignoring_case(
+    directory: &std::path::Path,
+    name: &std::ffi::OsStr,
+) -> Option<Vec<std::path::PathBuf>> {
+    use std::io::ErrorKind;
+    match std::fs::read_dir(directory) {
+        Ok(entries) => Some(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_name().eq_ignore_ascii_case(name))
+                .map(|entry| entry.path())
+                .collect(),
+        ),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Some(Vec::new())
+        }
+        Err(_) => None,
+    }
 }
 
 /// A regular file, or a symlink whose target is a file named `.env.schema`.
@@ -9017,6 +9197,96 @@ mod tests {
         }
     }
 
+    /// A project with a real schema in `app/`, and in `App/sub/..` a
+    /// `.env.schema` that is a symlink to a dotenv file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dotenv_schema_disguise_is_found_whatever_the_case_or_the_base() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let read = |path: &str| {
+            serde_json::json!({ "tool_name": "Read", "tool_input": { "file_path": path } })
+                .to_string()
+        };
+        let category = |stdin: &str| {
+            detect_dangerous_action_in(stdin, &ActionGuardConfig::default(), root)
+                .unwrap()
+                .map(|matched| matched.category)
+        };
+        std::fs::write(
+            root.join(".env"),
+            "DB_PASSWORD=correct-horse-battery-staple\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".env.schema"), "APP_ENV=development\n").unwrap();
+        // A real schema, by a path relative to the project and not to the
+        // directory the test runs in.
+        assert_eq!(category(&read(".env.schema")), None);
+        assert_eq!(category(&bash_payload("cat .env.schema")), None);
+
+        // A case variant next to the real schema: the command's text is in
+        // lower case when it is read, so both entries count.
+        std::os::unix::fs::symlink(".env", root.join(".ENV.SCHEMA")).unwrap();
+        assert_eq!(
+            category(&bash_payload("cat .ENV.SCHEMA")),
+            Some("secret_dump_command")
+        );
+        assert_eq!(category(&read(".ENV.SCHEMA")), Some("secret_file_access"));
+        std::fs::remove_file(root.join(".ENV.SCHEMA")).unwrap();
+        assert_eq!(category(&bash_payload("cat .env.schema")), None);
+
+        // `..` and upper case in the directories on the way.
+        std::fs::create_dir_all(root.join("SubDir/child")).unwrap();
+        std::fs::write(root.join("SubDir/.env"), "DB_PASSWORD=correct-horse\n").unwrap();
+        std::os::unix::fs::symlink(".env", root.join("SubDir/.env.schema")).unwrap();
+        for command in [
+            "cat SubDir/.env.schema",
+            "cat SubDir/child/../.env.schema",
+            "cat ./SubDir/./child/../.env.schema",
+        ] {
+            assert_eq!(
+                category(&bash_payload(command)),
+                Some("secret_dump_command"),
+                "{command}"
+            );
+        }
+        // The working directory the payload names is looked at as well.
+        let payload = serde_json::json!({
+            "cwd": root.join("SubDir"),
+            "tool_name": "Read",
+            "tool_input": { "file_path": ".env.schema" }
+        });
+        std::fs::remove_file(root.join(".env.schema")).unwrap();
+        assert_eq!(category(&payload.to_string()), Some("secret_file_access"));
+        // Without a project directory the path is not on disk: no disguise.
+        assert_eq!(category_of("cat SubDir/.env.schema"), None);
+    }
+
+    #[test]
+    fn dotenv_schema_reads_match_read_rules_whatever_the_permission_mode() {
+        let deny_reads = ActionGuardConfig {
+            deny: vec!["Read(*.env.schema)".into()],
+            ..ActionGuardConfig::default()
+        };
+        let category = |payload: serde_json::Value, config: &ActionGuardConfig| {
+            detect_dangerous_action_with_config(&payload.to_string(), config)
+                .unwrap()
+                .map(|matched| matched.category)
+        };
+        let read = serde_json::json!({
+            "permission_mode": "acceptEdits",
+            "tool_name": "Read",
+            "tool_input": { "file_path": "config/.env.schema" }
+        });
+        assert_eq!(category(read.clone(), &deny_reads), Some("custom_policy"));
+        // An entry for writes does not cover the read.
+        let allow_writes = ActionGuardConfig {
+            deny: vec!["Write(*.env.schema)".into()],
+            ..ActionGuardConfig::default()
+        };
+        assert_eq!(category(read, &allow_writes), None);
+    }
+
     #[test]
     fn dotenv_templates_do_not_cover_real_dotenv_files() {
         for command in [
@@ -11482,6 +11752,36 @@ mod tests {
                 "kubectl get --raw /api/v1/namespaces/default/secrets/db",
                 "secret_dump_command",
             ),
+            (
+                "kubectl -n get get secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --aa x --bb y secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl --aa get get secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --raw '/api/v1/secrets?limit=5'",
+                "secret_dump_command",
+            ),
+            (
+                "varlock load --format env --agent=false",
+                "secret_dump_command",
+            ),
+            // A command on the line behind a continuation.
+            ("cd app && \\\n  gh auth token", "secret_dump_command"),
+            ("cd app && \\\ngh auth token", "secret_dump_command"),
+            ("FOO=1 \\\n  op read op://v/i/f", "secret_dump_command"),
+            ("command \\\n  gh auth token", "secret_dump_command"),
+            ("TOKEN=$(\\\n  gh auth token)", "secret_dump_command"),
+            (
+                "bash -c \\\n  \"op read op://v/i/f\"",
+                "secret_dump_command",
+            ),
             // Behind a wrapper with options, `pass` has to say `show`.
             ("xargs -n1 pass show work/api-key", "secret_dump_command"),
             ("xargs pass work/api-key", "secret_dump_command"),
@@ -11507,6 +11807,13 @@ mod tests {
             "kubectl get -v 6 pods -n secrets -o yaml",
             "kubectl get --all-namespaces pods secret -o yaml",
             "kubectl get --raw /api/v1/namespaces/default/pods",
+            "kubectl get --raw /api/v1/namespaces/secrets/pods",
+            "kubectl get --raw /api/v1/namespaces/default/configmaps/secrets-config",
+            "kubectl describe --raw /api/v1/namespaces/default/secrets/db",
+            "varlock load --format env --agent",
+            "varlock load --format env --agent=true",
+            // A line continuation inside single quotes is text.
+            "printf 'one \\\ngh auth token'",
             "gcloud --project beta secrets list",
             "op --version",
             "op whoami",
@@ -11642,6 +11949,22 @@ mod tests {
             ("npm config set strict-s''sl false", "broker_bypass"),
             ("builtin unset HTTPS_PROXY", "broker_bypass"),
             ("builtin command unset HTTPS_PROXY", "broker_bypass"),
+            ("builtin -- unset HTTPS_PROXY", "broker_bypass"),
+            // `export -n` takes the variable from the commands that follow,
+            // also when it gives it a value.
+            ("export -n HTTPS_PROXY=", "broker_bypass"),
+            (
+                "export -n HTTPS_PROXY=http://proxy.internal:8080",
+                "broker_bypass",
+            ),
+            (
+                "export -n FOO NODE_TLS_REJECT_UNAUTHORIZED=0",
+                "broker_bypass",
+            ),
+            ("export -n FOO NO_PROXY=*", "broker_bypass"),
+            ("env -vu HTTPS_PROXY node app.js", "broker_bypass"),
+            ("env -iu HTTPS_PROXY node app.js", "broker_bypass"),
+            ("env -iuHTTPS_PROXY node app.js", "broker_bypass"),
             // A line continuation, with the next line indented or not.
             (
                 "env \\\n  -u HTTPS_PROXY \\\n  node app.js",
@@ -11770,6 +12093,9 @@ mod tests {
             "npm run test -- \"strict-ssl=false\"",
             "npm run check -- --no-strict-ssl",
             "npm install --no-strict-ssl=false",
+            "export -n FOO",
+            "env -i -C app node app.js",
+            "env -S 'node app.js' HTTPS_PROXY=http://proxy.internal:8080",
             "pnpm add no-strict-ssl",
             // A subcommand's own `-c` is not git's.
             "git grep -c 'http.sslVerify=false' -- '*.md'",
