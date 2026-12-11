@@ -80,6 +80,15 @@ pub struct EnvFileStatus {
     pub encrypted_key_count: usize,
 }
 
+/// Report for a dotenv schema (`.env.schema`): the number of values in it that
+/// look like secrets. Values are never collected.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvSchemaStatus {
+    pub name: String,
+    pub finding_count: usize,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ClaudePermissionsStatus {
     pub settings_exists: bool,
@@ -212,8 +221,54 @@ fn is_native_env_candidate_name(name: &str) -> bool {
     (name == ".env" || name.starts_with(".env."))
         && !matches!(
             name,
-            ".env.example" | ".env.sample" | ".env.keys" | ".env.vault"
+            ".env.example" | ".env.sample" | ".env.keys" | ".env.vault" | DOTENV_SCHEMA_FILE
         )
+}
+
+/// A dotenv schema declares variables, placeholders and resolver calls. It is
+/// committed and read by tools as written, so it is neither an env file to
+/// encrypt nor unsafe for existing. Only values in it that look like secrets
+/// are reported.
+const DOTENV_SCHEMA_FILE: &str = ".env.schema";
+
+fn collect_env_schema_status(root: &Path) -> Result<Option<EnvSchemaStatus>> {
+    let path = root.join(DOTENV_SCHEMA_FILE);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(&path).unwrap_or_default();
+    let finding_count = scan_string(root, DOTENV_SCHEMA_FILE, &content, ScanOptions::default())?
+        .findings
+        .iter()
+        .filter(|finding| matches!(finding.kind.as_str(), "secret" | "env"))
+        .count();
+    Ok(Some(EnvSchemaStatus {
+        name: DOTENV_SCHEMA_FILE.to_string(),
+        finding_count,
+    }))
+}
+
+fn env_schema_warning_count(schema: Option<&EnvSchemaStatus>) -> usize {
+    usize::from(schema.is_some_and(|status| status.finding_count > 0))
+}
+
+fn print_env_schema_status(schema: Option<&EnvSchemaStatus>) {
+    let Some(status) = schema else {
+        return;
+    };
+    let name = &status.name;
+    if status.finding_count == 0 {
+        println!("env: {name} is a schema (not an encryption target; no secret-like values)");
+        return;
+    }
+    println!(
+        "env: {name} holds values that look like secrets ({} finding(s)):",
+        status.finding_count
+    );
+    println!(
+        "  recommendation: keep declarations, placeholders and resolver calls in the schema; move real values to a secret manager or an encrypted env file"
+    );
+    println!("  recommendation: run `shk scan {name}` to list them");
 }
 
 fn env_file_status(name: String, content: &str) -> EnvFileStatus {
@@ -828,7 +883,7 @@ fn run_env_with_warning_count(root: &Path, dotenvx: bool) -> Result<usize> {
     }
     if env_files.is_empty() && mixed_env_files.is_empty() {
         println!(
-            "env: no plaintext .env / .env.* files (templates and .env.vault excluded) at repo root"
+            "env: no plaintext .env / .env.* files (templates, .env.schema and .env.vault excluded) at repo root"
         );
     } else if !env_files.is_empty() {
         warning_count += 1;
@@ -868,6 +923,10 @@ fn run_env_with_warning_count(root: &Path, dotenvx: bool) -> Result<usize> {
             "  recommendation: run `shk env encrypt <file> --in-place` after editing encrypted env files"
         );
     }
+
+    let env_schema = collect_env_schema_status(root)?;
+    warning_count += env_schema_warning_count(env_schema.as_ref());
+    print_env_schema_status(env_schema.as_ref());
 
     if dotenvx {
         run_dotenvx(root);
@@ -981,7 +1040,7 @@ fn print_env_file_statuses(env_files: &[EnvFileStatus]) {
 
     if plaintext.is_empty() && mixed.is_empty() {
         println!(
-            "env: no plaintext .env / .env.* files (templates and .env.vault excluded) at repo root"
+            "env: no plaintext .env / .env.* files (templates, .env.schema and .env.vault excluded) at repo root"
         );
     }
     if !plaintext.is_empty() {
@@ -1275,6 +1334,7 @@ struct DoctorReport {
     claude: ClaudePermissionsStatus,
     codex: CodexConfigSnapshot,
     env_files: Vec<EnvFileStatus>,
+    env_schema: Option<EnvSchemaStatus>,
     secret_store: SecretStoreDoctorStatus,
     opencode_plugin_drift: Option<String>,
     grok_project_root_drift: Option<&'static str>,
@@ -1292,6 +1352,7 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
     let claude = collect_claude_permissions_status(root);
     let codex = snapshot_codex_config(root);
     let env_files = collect_doctor_env_file_statuses(root);
+    let env_schema = collect_env_schema_status(root)?;
     let secret_store = collect_secret_store_doctor_status(&policy);
     let opencode_plugin_drift = crate::hooks::opencode_plugin_drift(root);
     let grok_project_root_drift = crate::hooks::grok_project_root_drift(root);
@@ -1305,6 +1366,7 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
         workflows: &workflows,
         npm: &npm,
         env_files: &env_files,
+        env_schema: env_schema.as_ref(),
         secret_store: &secret_store,
         opencode_plugin_drift: opencode_plugin_drift.as_deref(),
         grok_project_root_drift,
@@ -1319,6 +1381,7 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
         claude,
         codex,
         env_files,
+        env_schema,
         secret_store,
         opencode_plugin_drift,
         grok_project_root_drift,
@@ -1359,6 +1422,7 @@ pub fn run_all(root: &Path, json: bool, strict: bool) -> Result<()> {
             "claudePermissions": report.claude,
             "codexConfig": report.codex.status,
             "envFiles": report.env_files,
+            "envSchema": report.env_schema,
             "envSecretStore": report.secret_store,
             "workflows": {
                 "files": report.workflows,
@@ -1444,6 +1508,7 @@ pub fn run_all(root: &Path, json: bool, strict: bool) -> Result<()> {
     println!();
     print_secret_store_doctor_summary(&report.secret_store);
     print_env_file_statuses(&report.env_files);
+    print_env_schema_status(report.env_schema.as_ref());
     println!();
     print_workflow_status(&report.workflows);
     println!();
@@ -1470,6 +1535,7 @@ struct DoctorWarningInputs<'a> {
     workflows: &'a [workflow_hardening::WorkflowFileStatus],
     npm: &'a npm_hardening::NpmHardeningStatus,
     env_files: &'a [EnvFileStatus],
+    env_schema: Option<&'a EnvSchemaStatus>,
     secret_store: &'a SecretStoreDoctorStatus,
     opencode_plugin_drift: Option<&'a str>,
     grok_project_root_drift: Option<&'static str>,
@@ -1496,6 +1562,7 @@ fn doctor_warning_count(inputs: DoctorWarningInputs<'_>) -> usize {
     warnings += usize::from(inputs.workflows.iter().any(|status| !status.ok()));
     warnings += usize::from(!inputs.npm.ok());
     warnings += env_file_warning_count(inputs.env_files);
+    warnings += env_schema_warning_count(inputs.env_schema);
     warnings += inputs.secret_store.warning_count;
     warnings += usize::from(inputs.opencode_plugin_drift.is_some());
     warnings += usize::from(inputs.grok_project_root_drift.is_some());
@@ -2130,12 +2197,13 @@ mod tests {
         fs::write(dir.path().join(".env.sample"), "DEMO=ok\n").unwrap();
         fs::write(dir.path().join(".env.keys"), "PLACEHOLDER=ok\n").unwrap();
         fs::write(dir.path().join(".env.vault"), "PLACEHOLDER=ok\n").unwrap();
+        fs::write(dir.path().join(".env.schema"), "APP_ENV=development\n").unwrap();
 
         let files = collect_env_file_statuses(dir.path());
         assert_eq!(
             files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
             vec![".env", ".env.ci", ".env.production"],
-            "sorted, templates and dotenvx metadata files excluded"
+            "sorted, templates, schemas and dotenvx metadata files excluded"
         );
 
         let plain = &files[0];
@@ -2152,6 +2220,38 @@ mod tests {
         assert_eq!(mixed.state, EnvFileState::Mixed);
         assert_eq!(mixed.plaintext_keys, vec!["PLAIN"]);
         assert_eq!(mixed.encrypted_key_count, 1);
+    }
+
+    #[test]
+    fn dotenv_schema_is_not_an_env_file_and_reports_only_secret_like_values() {
+        let dir = tempdir().unwrap();
+        let schema = dir.path().join(".env.schema");
+        let declarations = [
+            "# @defaultSensitive=false",
+            "# ---",
+            "APP_ENV=development",
+            "# @sensitive",
+            "API_TOKEN=op(\"op://vault/item/token\")",
+            "",
+        ]
+        .join("\n");
+        fs::write(&schema, &declarations).unwrap();
+
+        assert!(collect_doctor_env_file_statuses(dir.path()).is_empty());
+        let status = collect_env_schema_status(dir.path()).unwrap().unwrap();
+        assert_eq!(status.name, ".env.schema");
+        assert_eq!(status.finding_count, 0);
+        assert_eq!(env_schema_warning_count(Some(&status)), 0);
+
+        let plain_value = ["DB_PASSWORD", "correct-horse-battery"].join("=");
+        fs::write(&schema, format!("{declarations}{plain_value}\n")).unwrap();
+        let status = collect_env_schema_status(dir.path()).unwrap().unwrap();
+        assert_eq!(status.finding_count, 1);
+        assert_eq!(env_schema_warning_count(Some(&status)), 1);
+
+        fs::remove_file(&schema).unwrap();
+        assert!(collect_env_schema_status(dir.path()).unwrap().is_none());
+        assert_eq!(env_schema_warning_count(None), 0);
     }
 
     #[test]
