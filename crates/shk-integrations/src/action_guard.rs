@@ -225,6 +225,18 @@ const SECRET_STORE_OPTION_COMMANDS: &[&str] = &[
     "op", "security", "pass", "varlock", "aws", "gh", "git", "kubectl", "oc",
 ];
 
+/// Prefix of the credential helpers git runs (`git-credential-osxkeychain`).
+const GIT_CREDENTIAL_HELPER_PREFIX: &str = "git-credential-";
+
+/// True for a command name `secret_store_read_command` looks at.
+fn secret_store_command(name: &str) -> bool {
+    SECRET_STORE_OPTION_COMMANDS.contains(&name)
+        || SECRET_STORE_READ_SUBCOMMANDS
+            .iter()
+            .any(|(command, _)| *command == name)
+        || name.starts_with(GIT_CREDENTIAL_HELPER_PREFIX)
+}
+
 /// `pass` subcommands that do not print an entry. Any other first argument
 /// names an entry to show (`pass work/api-key`).
 const PASS_QUIET_SUBCOMMANDS: &[&str] = &[
@@ -248,6 +260,9 @@ const PROXY_VARIABLES: &[&str] = &["http_proxy", "https_proxy", "all_proxy"];
 /// case (checked by a test). Commands without any are ruled out before their
 /// words are read again.
 const BROKER_BYPASS_MARKERS: &[&str] = &["_proxy", "tls_reject", "httpsverify", "ssl"];
+
+/// Characters the shell removes from a word.
+const SHELL_QUOTING: [char; 3] = ['"', '\'', '\\'];
 
 /// Shell builtins whose arguments are variable assignments.
 const ASSIGNMENT_BUILTINS: &[&str] = &["export", "declare", "typeset", "readonly", "local"];
@@ -678,17 +693,19 @@ pub fn detect_dangerous_action_with_config(
     // patterns (`*key*`, `*token*`) would deny searches of ordinary source
     // directories.
     let is_guarded_path = |path: &str| {
-        // A dotenv schema may be read, not rewritten.
-        if access == "write" && is_dotenv_schema_path(path) {
-            return true;
-        }
         if stated {
             is_secret_path(path)
         } else {
             is_always_secret_path(path)
         }
     };
+    // A dotenv schema may be read, not rewritten. What `access` says cannot
+    // decide that: it goes by words anywhere in the payload, so it would deny
+    // a read in a session whose permission mode is `acceptEdits`.
+    let tool_writes = payload_tool_writes(&v);
     for path in candidate_paths(&v) {
+        let schema_write = tool_writes && is_dotenv_schema_path(&path);
+        let access = if schema_write { "write" } else { access };
         let action = format!("{}({path})", action_access_name(access));
         if action_allowed(&action, &config.allow) {
             continue;
@@ -699,7 +716,9 @@ pub fn detect_dangerous_action_with_config(
                 format!("shk action guard: `{action}` denied by project policy"),
             )));
         }
-        if !is_guarded_path(&path) || !profile.includes(ActionCategory::SecretFileAccess) {
+        if !(schema_write || is_guarded_path(&path))
+            || !profile.includes(ActionCategory::SecretFileAccess)
+        {
             continue;
         }
         return Ok(Some(guard_match(
@@ -1067,6 +1086,43 @@ fn access_kind_for_path(v: &Value) -> (&'static str, bool) {
         // "view" covers Antigravity's view_file tool.
         ("read", contains_any(&hay, &["read", "open", "view"]))
     }
+}
+
+/// Keys that hold the name of the tool, or of the hook event, a payload is
+/// for: `tool_name` (Claude Code, Codex, OpenCode), `toolName` (Copilot,
+/// Grok Build), `agent_action_name` (Windsurf), `hook_event_name` (Cursor's
+/// `beforeReadFile`).
+const TOOL_NAME_KEYS: &[&str] = &[
+    "tool_name",
+    "toolName",
+    "tool",
+    "agent_action_name",
+    "hook_event_name",
+];
+
+/// Words in a tool's name that say it changes the file it is given, in lower
+/// case: `Write`, `MultiEdit`, `search_replace`, `replace_file_content`,
+/// `create_file`, `insert_edit_into_file`, `apply_patch`, `pre_write_code`.
+const WRITE_TOOL_NAME_WORDS: &[&str] = &[
+    "write", "edit", "replace", "create", "insert", "append", "patch", "update", "delete",
+    "remove", "rename", "move",
+];
+
+/// True when the payload's tool changes the file it names, going by the
+/// tool's name. A payload that does not name its tool is taken for a write
+/// when it says so anywhere, as `access_kind_for_path` does.
+fn payload_tool_writes(v: &Value) -> bool {
+    let mut names = TOOL_NAME_KEYS
+        .iter()
+        .filter_map(|key| v.get(key).and_then(Value::as_str))
+        // Antigravity nests the call.
+        .chain(v.pointer("/toolCall/name").and_then(Value::as_str))
+        .map(str::to_ascii_lowercase)
+        .peekable();
+    if names.peek().is_none() {
+        return access_kind_for_path(v).0 == "write";
+    }
+    names.any(|name| contains_any(&name, WRITE_TOOL_NAME_WORDS))
 }
 
 /// True when a search tool's file glob can select a dotenv file.
@@ -1970,7 +2026,10 @@ fn guarded_command_word(word: &str, unwrap_prefixes: bool) -> bool {
         || listed(PACKAGE_MANAGER_COMMANDS)
         || listed(DB_CLIENT_COMMANDS)
         || listed(NESTED_COMMAND_WRAPPERS)
-        || listed(&["export", "set", "rm", "chmod"])
+        || listed(&["export", "set", "rm", "chmod", "unset"])
+        || listed(ASSIGNMENT_BUILTINS)
+        || listed(STRICT_SSL_COMMANDS)
+        || secret_store_command(name)
         || name.starts_with("python")
         || (unwrap_prefixes
             && (listed(EXEC_WRAPPER_COMMANDS)
@@ -5043,16 +5102,6 @@ fn env_run_without_redaction(normalized: &str) -> bool {
     })
 }
 
-/// The words of a command behind its name, with quotes and backslashes
-/// removed.
-fn argument_words(normalized: &str, ansi_c: bool) -> Vec<String> {
-    shell_words_unquoted(normalized, ansi_c)
-        .into_iter()
-        .skip(1)
-        .map(|word| word.text)
-        .collect()
-}
-
 fn is_option_word(word: &str) -> bool {
     word.len() > 1 && word.starts_with('-')
 }
@@ -5112,17 +5161,35 @@ fn has_short_flag(arguments: &[String], flag: char) -> bool {
 /// secret manager: the source a credential broker reads from. The agent is
 /// meant to use such a secret through the broker, not to read it.
 fn secret_store_read_command(cmd: &str, normalized: &str, ansi_c: bool) -> bool {
+    // Nearly every command ends here, before its words are read again.
+    if !secret_store_command(cmd) {
+        return false;
+    }
     let listed = SECRET_STORE_READ_SUBCOMMANDS
         .iter()
         .find(|(name, _)| *name == cmd)
         .map(|(_, paths)| *paths);
     // `git-credential-osxkeychain get`, as git runs it.
-    let credential_helper = cmd.starts_with("git-credential-");
-    // Nearly every command ends here, before its words are read again.
-    if listed.is_none() && !credential_helper && !SECRET_STORE_OPTION_COMMANDS.contains(&cmd) {
+    let credential_helper = cmd.starts_with(GIT_CREDENTIAL_HELPER_PREFIX);
+    let mut words = shell_words_unquoted(normalized, ansi_c)
+        .into_iter()
+        .map(|word| word.text);
+    // `cmd` is cut at `=`, so `PASS=1 make test` arrives here as `pass`.
+    // The command behind an assignment is scanned on its own.
+    if !words
+        .next()
+        .is_some_and(|word| command_basename(&word) == cmd)
+    {
         return false;
     }
-    let arguments = argument_words(normalized, ansi_c);
+    let mut arguments = words.collect::<Vec<_>>();
+    // `gcloud beta secrets versions access …`.
+    if cmd == "gcloud"
+        && let Some(track) = arguments.iter().position(|word| !is_option_word(word))
+        && matches!(arguments[track].as_str(), "alpha" | "beta")
+    {
+        arguments.remove(track);
+    }
     let starts_with = |path: &[&str]| after_subcommands(&arguments, path).is_some();
     if listed.is_some_and(|paths| paths.iter().any(|path| starts_with(path))) {
         return true;
@@ -5166,6 +5233,76 @@ fn secret_store_read_command(cmd: &str, normalized: &str, ansi_c: bool) -> bool 
     }
 }
 
+/// `kubectl` options that take their value from the next word, in lower
+/// case. A value is not a resource: `kubectl get pods -n secrets`.
+const KUBECTL_VALUE_OPTIONS: &[&str] = &[
+    "--namespace",
+    "--selector",
+    "--field-selector",
+    "--context",
+    "--cluster",
+    "--user",
+    "--kubeconfig",
+    "--filename",
+    "--sort-by",
+    "--label-columns",
+    "--chunk-size",
+    "--server",
+    "--token",
+    "--as",
+    "--request-timeout",
+];
+
+/// Short `kubectl` options that take a value, `-o` aside, in lower case
+/// (`-L` arrives as `-l`).
+const KUBECTL_SHORT_VALUE_FLAGS: &[char] = &['n', 'l', 'f', 'k', 's'];
+
+/// What a word of a `kubectl get` command is.
+enum KubectlWord<'a> {
+    /// An output format: `-o yaml`, `-oyaml`, `-Ao yaml`, `--output=json`,
+    /// or a template, which selects the `go-template` format.
+    Output(Option<&'a str>),
+    /// An option whose value is the next word.
+    TakesValue,
+    Flag,
+    Operand,
+}
+
+fn kubectl_word(word: &str) -> KubectlWord<'_> {
+    if let Some(long) = word.strip_prefix("--") {
+        let (name, value) = match long.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (long, None),
+        };
+        return match name {
+            "output" => KubectlWord::Output(value),
+            "template" => KubectlWord::Output(Some("go-template")),
+            _ if value.is_none() && KUBECTL_VALUE_OPTIONS.contains(&word) => {
+                KubectlWord::TakesValue
+            }
+            _ => KubectlWord::Flag,
+        };
+    }
+    let Some(cluster) = word.strip_prefix('-').filter(|cluster| !cluster.is_empty()) else {
+        return KubectlWord::Operand;
+    };
+    // `-Ao yaml`: flags in one word, the last of which may take a value.
+    for (index, flag) in cluster.char_indices() {
+        let value = cluster[index + flag.len_utf8()..].trim_start_matches('=');
+        if flag == 'o' {
+            return KubectlWord::Output((!value.is_empty()).then_some(value));
+        }
+        if KUBECTL_SHORT_VALUE_FLAGS.contains(&flag) {
+            return if value.is_empty() {
+                KubectlWord::TakesValue
+            } else {
+                KubectlWord::Flag
+            };
+        }
+    }
+    KubectlWord::Flag
+}
+
 /// True for `kubectl get secret … -o yaml`: an output format, or a template,
 /// that includes the secret's data. The default table, `-o name` and
 /// `-o wide` do not.
@@ -5173,39 +5310,34 @@ fn kubectl_prints_secret(arguments: &[String]) -> bool {
     let Some(rest) = after_subcommands(arguments, &["get"]) else {
         return false;
     };
-    // `secret`, `secrets`, `secret/name`, `pods,secrets`, `secrets.v1.`.
-    let names_secret = rest
-        .iter()
-        .filter(|word| !is_option_word(word))
-        .flat_map(|word| word.split(','))
-        .any(|resource| {
-            let kind = resource.split(['/', '.']).next().unwrap_or(resource);
-            matches!(kind, "secret" | "secrets")
-        });
-    if !names_secret {
-        return false;
-    }
+    let mut prints_data = false;
+    let mut operands = Vec::new();
     let mut words = rest.iter();
     while let Some(word) = words.next() {
-        let format = if matches!(word.as_str(), "-o" | "--output") {
-            words.next().map(String::as_str)
-        } else if let Some(format) = word.strip_prefix("--output=") {
-            Some(format)
-        } else if word == "--template" || word.starts_with("--template=") {
-            // A template alone selects the `go-template` format.
-            return true;
-        } else if word.starts_with("--") {
-            None
-        } else {
-            // `-oyaml`, `-o=yaml`.
-            word.strip_prefix("-o")
-                .map(|format| format.trim_start_matches('='))
-        };
-        if format.is_some_and(|format| !matches!(format, "name" | "wide")) {
-            return true;
+        match kubectl_word(word) {
+            KubectlWord::Output(format) => {
+                let format = format.or_else(|| words.next().map(String::as_str));
+                prints_data |= format.is_some_and(|format| !matches!(format, "name" | "wide"));
+            }
+            KubectlWord::TakesValue => {
+                words.next();
+            }
+            KubectlWord::Flag => {}
+            KubectlWord::Operand => operands.push(word.as_str()),
         }
     }
-    false
+    // `secret`, `secrets`, `pods,secrets`, `secrets.v1.`, `secret/name`. The
+    // first operand names the resource types; the ones behind it are object
+    // names, unless each is written as `type/name`.
+    let names_secret = |operand: &&str| {
+        operand.split(',').any(|resource| {
+            let kind = resource.split(['/', '.']).next().unwrap_or(resource);
+            matches!(kind, "secret" | "secrets")
+        })
+    };
+    let typed_names = operands.first().is_some_and(|first| first.contains('/'));
+    let resources = if typed_names { operands.len() } else { 1 };
+    prints_data && operands.iter().take(resources).any(names_secret)
 }
 
 fn is_falsy_setting(value: &str) -> bool {
@@ -5224,7 +5356,7 @@ fn weakens_proxy_or_tls(assignment: &str) -> bool {
         "node_tls_reject_unauthorized" | "pythonhttpsverify" => value == "0",
         // git only looks at whether the variable is set.
         "git_ssl_no_verify" => true,
-        "npm_config_strict_ssl" => is_falsy_setting(value),
+        "npm_config_strict_ssl" | "yarn_enable_strict_ssl" => is_falsy_setting(value),
         _ => PROXY_VARIABLES.contains(&name) && value.is_empty(),
     }
 }
@@ -5235,8 +5367,16 @@ fn weakens_proxy_or_tls(assignment: &str) -> bool {
 /// usual reason is a certificate or connection error, which is to be fixed
 /// in the broker's configuration instead.
 fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
-    // Nearly every command ends here, before its words are read again.
-    if !contains_any(normalized, BROKER_BYPASS_MARKERS) {
+    // Nearly every command ends here, before its words are read again. A
+    // quote or a backslash may split a marker (`HTTPS_"PROXY"`), so those
+    // commands are read in full.
+    let has_marker = contains_any(normalized, BROKER_BYPASS_MARKERS)
+        || (normalized.contains(SHELL_QUOTING)
+            && contains_any(
+                &normalized.replace(SHELL_QUOTING, ""),
+                BROKER_BYPASS_MARKERS,
+            ));
+    if !has_marker {
         return false;
     }
     let words = shell_words_unquoted(normalized, ansi_c)
@@ -5254,11 +5394,13 @@ fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
     {
         return true;
     }
-    let Some(command) = words.get(assigned) else {
+    // `builtin unset HTTPS_PROXY`.
+    let builtin = usize::from(words.get(assigned).is_some_and(|word| word == "builtin"));
+    let Some(command) = words.get(assigned + builtin) else {
         return false;
     };
     let cmd = command_basename(command);
-    let arguments = &words[assigned + 1..];
+    let arguments = &words[assigned + builtin + 1..];
     let names_proxy_variable = |word: &String| PROXY_VARIABLES.contains(&word.as_str());
     match cmd {
         "unset" => arguments.iter().any(names_proxy_variable),
@@ -5280,10 +5422,10 @@ fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
                 .next()
                 .unwrap_or_default();
             arguments.iter().enumerate().any(|(index, word)| {
-                let bare = word.trim_start_matches('-');
-                if bare == "no-strict-ssl" {
+                if word == "--no-strict-ssl" {
                     return true;
                 }
+                let bare = word.trim_start_matches('-');
                 let (key, value) = match bare.split_once('=') {
                     Some((key, value)) => (key, Some(value)),
                     None => (bare, arguments.get(index + 1).map(String::as_str)),
@@ -5297,10 +5439,14 @@ fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
     }
 }
 
+/// Options of `git` itself that take their value from the next word.
+const GIT_VALUE_OPTIONS: &[&str] = &["--git-dir", "--work-tree", "--namespace", "--config-env"];
+
 /// True when git is told not to verify certificates: `git -c
 /// http.sslVerify=false …`, `git clone --config http.sslVerify=false …`,
 /// `git config http.sslVerify false`. The key only counts where git reads a
-/// setting, so a commit message or a search pattern that names it does not.
+/// setting, so a commit message or a search pattern that names it does not,
+/// and neither does a subcommand's own `-c` (`git grep -c`).
 fn git_turns_off_ssl_verify(arguments: &[String]) -> bool {
     let is_key = |key: &str| key.ends_with("sslverify") && !key.contains(char::is_whitespace);
     let turns_off = |setting: &str| {
@@ -5308,20 +5454,41 @@ fn git_turns_off_ssl_verify(arguments: &[String]) -> bool {
             .split_once('=')
             .is_some_and(|(key, value)| is_key(key) && is_falsy_setting(value))
     };
-    let by_option = arguments.iter().enumerate().any(|(index, word)| {
-        if matches!(word.as_str(), "-c" | "--config") {
-            arguments.get(index + 1).is_some_and(|next| turns_off(next))
-        } else {
-            word.strip_prefix("--config=")
-                .or_else(|| word.strip_prefix("-c"))
-                .is_some_and(turns_off)
-        }
-    });
-    by_option
-        || after_subcommands(arguments, &["config"]).is_some_and(|rest| {
-            rest.windows(2)
-                .any(|pair| is_key(&pair[0]) && is_falsy_setting(&pair[1]))
+    // `-c key=value`, or `--config key=value` for `git clone`. `-C <dir>`
+    // arrives in lower case as well and holds no setting.
+    let set_by_option = |options: &[String]| {
+        options.iter().enumerate().any(|(index, word)| {
+            if matches!(word.as_str(), "-c" | "--config") {
+                options.get(index + 1).is_some_and(|next| turns_off(next))
+            } else {
+                word.strip_prefix("--config=")
+                    .or_else(|| word.strip_prefix("-c"))
+                    .is_some_and(turns_off)
+            }
         })
+    };
+    // git's own options end at the subcommand.
+    let mut subcommand = 0;
+    while let Some(word) = arguments.get(subcommand) {
+        if word == "-c" || GIT_VALUE_OPTIONS.contains(&word.as_str()) {
+            subcommand += 2;
+        } else if is_option_word(word) {
+            subcommand += 1;
+        } else {
+            break;
+        }
+    }
+    let (options, command) = arguments.split_at(subcommand.min(arguments.len()));
+    if set_by_option(options) {
+        return true;
+    }
+    match command.split_first() {
+        Some((name, rest)) if name == "clone" => set_by_option(rest),
+        Some((name, rest)) if name == "config" => rest
+            .windows(2)
+            .any(|pair| is_key(&pair[0]) && is_falsy_setting(&pair[1])),
+        _ => false,
+    }
 }
 
 /// Options of `env` that take their value from the next word, in lower case.
@@ -8371,19 +8538,98 @@ mod tests {
                 "{path}"
             );
         }
+        // The wildcard covers the absolute path a file tool sends.
         let allowed = ActionGuardConfig {
-            allow: vec!["Write(.env.schema)".into()],
+            allow: vec!["Write(*.env.schema)".into()],
             ..ActionGuardConfig::default()
         };
-        let write = serde_json::json!({
-            "tool_name": "Write",
-            "tool_input": { "file_path": ".env.schema" }
+        for path in [".env.schema", "/repo/apps/web/.env.schema"] {
+            let write = serde_json::json!({
+                "tool_name": "Write",
+                "tool_input": { "file_path": path }
+            });
+            assert!(
+                detect_dangerous_action_with_config(&write.to_string(), &allowed)
+                    .unwrap()
+                    .is_none(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn dotenv_schema_writes_go_by_the_tool_not_by_words_in_the_payload() {
+        // Reads, whatever else the payload says.
+        for payload in [
+            serde_json::json!({
+                "permission_mode": "acceptEdits",
+                "tool_name": "Read",
+                "tool_input": { "file_path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "transcript_path": "/home/dev/-code-editor/session.jsonl",
+                "tool_name": "Read",
+                "tool_input": { "file_path": "/home/dev/create-app/.env.schema" }
+            }),
+            serde_json::json!({
+                "tool_name": "Grep",
+                "tool_input": { "pattern": "updatedAt", "path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "hook_event_name": "beforeReadFile",
+                "file_path": ".env.schema",
+                "content": "# Update me\nAPP_ENV=development\n"
+            }),
+            serde_json::json!({
+                "toolCall": { "name": "view_file", "args": { "AbsolutePath": ".env.schema" } }
+            }),
+            serde_json::json!({
+                "agent_action_name": "pre_read_code",
+                "tool_info": { "file_path": ".env.schema" }
+            }),
+        ] {
+            assert_eq!(category_of_payload(payload.clone()), None, "{payload}");
+        }
+        // Writes, under each agent's name for the tool.
+        for payload in [
+            serde_json::json!({
+                "tool_name": "MultiEdit",
+                "tool_input": { "file_path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "toolCall": {
+                    "name": "replace_file_content",
+                    "args": { "TargetFile": ".env.schema" }
+                }
+            }),
+            serde_json::json!({
+                "toolName": "search_replace",
+                "toolInput": { "file_path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "tool_name": "replace_string_in_file",
+                "tool_input": { "filePath": ".env.schema" }
+            }),
+            serde_json::json!({
+                "agent_action_name": "pre_write_code",
+                "tool_info": { "file_path": ".env.schema" }
+            }),
+            // No tool name: the payload's own words decide.
+            serde_json::json!({ "action": "write", "file_path": ".env.schema" }),
+        ] {
+            assert_eq!(
+                category_of_payload(payload.clone()),
+                Some("secret_file_access"),
+                "{payload}"
+            );
+        }
+        // A real dotenv file is denied either way.
+        let payload = serde_json::json!({
+            "permission_mode": "acceptEdits",
+            "tool_name": "Read",
+            "tool_input": { "file_path": ".env" }
         });
-        assert!(
-            detect_dangerous_action_with_config(&write.to_string(), &allowed)
-                .unwrap()
-                .is_none()
-        );
+        assert_eq!(category_of_payload(payload), Some("secret_file_access"));
     }
 
     #[test]
@@ -10776,6 +11022,26 @@ mod tests {
                 "secret_dump_command",
             ),
             ("kubectl get pods,secrets -o yaml", "secret_dump_command"),
+            ("kubectl get secrets -Ao yaml", "secret_dump_command"),
+            ("kubectl get secret db -Aoyaml", "secret_dump_command"),
+            (
+                "kubectl get cm/app secret/db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "gcloud beta secrets versions access latest --secret=api",
+                "secret_dump_command",
+            ),
+            // Behind a wrapper that takes options of its own.
+            ("xargs -n1 gh auth token", "secret_dump_command"),
+            (
+                "taskset -c 0 op read op://vault/item/password",
+                "secret_dump_command",
+            ),
+            (
+                "ionice -c 3 kubectl get secret db -o yaml",
+                "secret_dump_command",
+            ),
             (
                 "kubectl get secret db --template='{{.data.password}}'",
                 "secret_dump_command",
@@ -10850,6 +11116,18 @@ mod tests {
             "kubectl describe secret db",
             "kubectl get pods -o yaml",
             "kubectl get configmap app -o yaml",
+            // `secrets` as a namespace, a label, or an object's name.
+            "kubectl get pods -n secrets -o yaml",
+            "kubectl get pods --namespace secrets -o yaml",
+            "kubectl get pods -o yaml -l app=secret",
+            "kubectl get cm secret -o yaml",
+            "kubectl get secrets -A",
+            "gcloud beta run deploy app",
+            // A variable that is named like a store's command.
+            "PASS=admin node seed.js",
+            "PASS=\"$DB_PASS\" pytest tests/",
+            "pass=1 make test",
+            "vault=1 read notes",
             // Text about the commands is not the commands.
             "echo \"op read is how 1Password prints a secret\"",
             "git commit -m \"docs: explain op read and gh auth token\"",
@@ -10881,6 +11159,10 @@ mod tests {
         "GIT_SSL_NO_VERIFY=1 git fetch",
         "export GIT_SSL_NO_VERIFY=true",
         "npm_config_strict_ssl=false npm install",
+        "YARN_ENABLE_STRICT_SSL=false yarn install",
+        "git -C app -c http.sslVerify=false fetch",
+        "git --git-dir repo.git config http.sslVerify false",
+        "git clone -c http.sslVerify=false https://example.com/app.git",
         "git -c http.sslVerify=false fetch",
         "git config --global http.sslVerify false",
         "git config http.https://example.com.sslVerify false",
@@ -10909,6 +11191,20 @@ mod tests {
             ("if true; then unset HTTPS_PROXY; fi", "broker_bypass"),
             // Quotes that the shell removes.
             ("un\"\"set HTTPS_PROXY", "broker_bypass"),
+            ("unset HTTPS_\"PROXY\"", "broker_bypass"),
+            ("export HTTPS_PRO''XY=", "broker_bypass"),
+            ("git -c http.ss''lVerify=false fetch", "broker_bypass"),
+            ("npm config set strict-s''sl false", "broker_bypass"),
+            ("builtin unset HTTPS_PROXY", "broker_bypass"),
+            // Behind a wrapper that takes options of its own.
+            (
+                "taskset -c 0 git config http.sslVerify false",
+                "broker_bypass",
+            ),
+            (
+                "taskset -c 0 npm config set strict-ssl false",
+                "broker_bypass",
+            ),
             ("export NODE_TLS_REJECT_UNAUTHORIZED='0'", "broker_bypass"),
         ]);
     }
@@ -10958,6 +11254,10 @@ mod tests {
             "git -C app status",
             "npm run test -- \"strict-ssl=false\"",
             "npm run check -- --no-strict-ssl",
+            "pnpm add no-strict-ssl",
+            // A subcommand's own `-c` is not git's.
+            "git grep -c 'http.sslVerify=false' -- '*.md'",
+            "git log -c http.sslVerify=false",
         ]);
     }
 
