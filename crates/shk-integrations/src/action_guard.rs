@@ -6477,13 +6477,20 @@ fn children_ignoring_case(
 ) -> Option<Vec<std::path::PathBuf>> {
     use std::io::ErrorKind;
     match std::fs::read_dir(directory) {
-        Ok(entries) => Some(
-            entries
+        Ok(entries) => {
+            let mut found = entries
                 .flatten()
                 .filter(|entry| entry.file_name().eq_ignore_ascii_case(name))
                 .map(|entry| entry.path())
-                .collect(),
-        ),
+                .collect::<Vec<_>>();
+            // A name the listing does not show still opens the entry: a
+            // Windows short name (`RUNNER~1`).
+            let written = directory.join(name);
+            if found.is_empty() && std::fs::symlink_metadata(&written).is_ok() {
+                found.push(written);
+            }
+            Some(found)
+        }
         Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Some(Vec::new())
         }
