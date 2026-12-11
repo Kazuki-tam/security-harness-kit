@@ -46,6 +46,13 @@ const DOTENV_PATH_PATTERNS: &[&str] = &[".env", "./.env", ".env.*", "./.env.*"];
 const DOTENV_TEMPLATE_NAMES: &[&str] =
     &[".env.example", ".env.sample", ".env.template", ".env.dist"];
 
+/// Dotenv schemas: committed files that declare a project's variables and
+/// where each value comes from, not the values (Varlock's `.env.schema`).
+/// Reading one is allowed like a template. Writing one through a file tool
+/// is not: a schema also says which values a credential broker keeps from
+/// the agent. Exact file names, in lower case.
+const DOTENV_SCHEMA_NAMES: &[&str] = &[".env.schema"];
+
 /// Text a secret path always holds, in lower case: every pattern above and
 /// every direct check in `is_secret_path` contains one of these (checked by
 /// a test). Arguments without any are ruled out before the patterns run.
@@ -671,6 +678,10 @@ pub fn detect_dangerous_action_with_config(
     // patterns (`*key*`, `*token*`) would deny searches of ordinary source
     // directories.
     let is_guarded_path = |path: &str| {
+        // A dotenv schema may be read, not rewritten.
+        if access == "write" && is_dotenv_schema_path(path) {
+            return true;
+        }
         if stated {
             is_secret_path(path)
         } else {
@@ -5839,7 +5850,23 @@ fn is_dotenv_path(raw: &str) -> bool {
     if directory.split('/').any(dotenv_part) {
         return true;
     }
-    dotenv_part(name) && !DOTENV_TEMPLATE_NAMES.contains(&name)
+    dotenv_part(name)
+        && !DOTENV_TEMPLATE_NAMES.contains(&name)
+        && !DOTENV_SCHEMA_NAMES.contains(&name)
+}
+
+/// True for a dotenv schema outside a directory that is itself named like a
+/// dotenv file (that directory makes any path under it a dotenv path).
+fn is_dotenv_schema_path(raw: &str) -> bool {
+    let path = raw
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '`' || c == ':' || c == ';')
+        .trim_start_matches("file://");
+    let lower = path.to_ascii_lowercase().replace('\\', "/");
+    let (directory, name) = lower.rsplit_once('/').unwrap_or(("", &lower));
+    DOTENV_SCHEMA_NAMES.contains(&name)
+        && !directory
+            .split('/')
+            .any(|part| part == ".env" || part.starts_with(".env."))
 }
 
 /// True for the paths that are secret by what they are, not by a word in
@@ -5917,7 +5944,7 @@ fn is_secret_path(raw: &str) -> bool {
     // its name alone is not a secret path. Only the exact file name counts:
     // a directory named like a dotenv file and every other rule still apply.
     let (directory, name) = lower.rsplit_once('/').unwrap_or(("", &lower));
-    let template = DOTENV_TEMPLATE_NAMES.contains(&name)
+    let template = (DOTENV_TEMPLATE_NAMES.contains(&name) || DOTENV_SCHEMA_NAMES.contains(&name))
         && !directory
             .split('/')
             .any(|part| part == ".env" || part.starts_with(".env."));
@@ -8268,6 +8295,65 @@ mod tests {
             });
             assert_eq!(category_of_payload(payload), None, "{path}");
         }
+    }
+
+    #[test]
+    fn dotenv_schemas_can_be_read_but_not_rewritten() {
+        assert_unguarded(&[
+            "cat .env.schema",
+            "cat ./.env.schema",
+            "grep -n proxy config/.env.schema",
+            "git diff .env.schema",
+            "cat <.env.schema",
+            "cat .ENV.Schema",
+        ]);
+        for (tool, path, expected) in [
+            ("Read", ".env.schema", None),
+            ("Read", "apps/web/.env.schema", None),
+            ("Read", "C:\\repo\\.env.schema", None),
+            ("Write", ".env.schema", Some("secret_file_access")),
+            ("Edit", "apps/web/.env.schema", Some("secret_file_access")),
+            ("Write", "C:\\repo\\.ENV.SCHEMA", Some("secret_file_access")),
+            // A template holds placeholders only and may be rewritten.
+            ("Write", ".env.example", None),
+        ] {
+            let payload = serde_json::json!({
+                "tool_name": tool,
+                "tool_input": { "file_path": path }
+            });
+            assert_eq!(category_of_payload(payload), expected, "{tool} {path}");
+        }
+        // Only the exact name: a real dotenv file next to it, a derived
+        // name, and a directory named like a dotenv file are still denied.
+        assert_categories(&[
+            ("cat .env.schema .env", "secret_dump_command"),
+            ("cat .env.schema.local", "secret_dump_command"),
+            ("cat .env.production/.env.schema", "secret_dump_command"),
+        ]);
+        for path in [".env.schema.bak", ".env/.env.schema"] {
+            let payload = serde_json::json!({
+                "tool_name": "Read",
+                "tool_input": { "file_path": path }
+            });
+            assert_eq!(
+                category_of_payload(payload),
+                Some("secret_file_access"),
+                "{path}"
+            );
+        }
+        let allowed = ActionGuardConfig {
+            allow: vec!["Write(.env.schema)".into()],
+            ..ActionGuardConfig::default()
+        };
+        let write = serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": { "file_path": ".env.schema" }
+        });
+        assert!(
+            detect_dangerous_action_with_config(&write.to_string(), &allowed)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

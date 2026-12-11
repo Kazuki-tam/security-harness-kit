@@ -12,3 +12,7 @@ Blocking pre hooks now deny two more groups of shell commands. If a project's ag
 ## Added
 
 - Action guard category `broker_bypass`. A credential broker is a proxy that adds the real credential to a request, so that the agent only holds a placeholder (Varlock's `varlock proxy`, the network secrets of a cloud agent environment). The guard now denies the commands that route around one: reading the secret from the store the broker reads from, taking a program off the proxy, and turning off TLS verification. The limits are in [Hook Action Guard](../detection-model.md#hook-action-guard). The desktop app shows the category as "Proxy or TLS bypass".
+
+## Changed
+
+- The action guard no longer treats `.env.schema` (Varlock's schema file) as a dotenv file to hide: shell commands and file tools may read it, like `.env.example`. A file tool that writes it (`Write`, `Edit`) is still denied as `secret_file_access`, because a schema also says which values a credential broker keeps from the agent; allow that with `allow = ["Write(.env.schema)"]`. The content scan of a schema that is read is unchanged: a plaintext secret in it blocks the read, and so does a placeholder shaped like a real key unless the line above it carries `# shk-ignore-next-line <rule id>`.
