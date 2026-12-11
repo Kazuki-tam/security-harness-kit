@@ -1014,14 +1014,14 @@ The guard also denies commands that print a secret from the place it is stored, 
 | Azure | `az keyvault secret show`, `az keyvault secret download`, `az account get-access-token` |
 | Vault, Doppler, Infisical | `vault read`, `vault kv get`, `doppler secrets get`, `doppler secrets download`, `infisical export`, `infisical secrets get` |
 | GitHub CLI, Git | `gh auth token`, `gh auth status --show-token`, `git credential fill`, `git credential-<helper> get` |
-| Kubernetes | `kubectl get secret … -o <format>` (also `oc`), except `-o name` and `-o wide` |
+| Kubernetes | `kubectl get secret … -o <format>` or `--template=…` (also `oc`), except `-o name` and `-o wide` |
 
 Commands that list, create, or update entries are allowed (`op item list`, `aws secretsmanager list-secrets`, `vault kv put`, `gh auth status`), as are commands that hand the values to a program without printing them (`op run -- …`, `doppler run -- …`, `varlock run -- …`). Allow a read that a project needs with an entry such as `allow = ["Bash(op read op://dev/*)"]`.
 
 In the `recommended` and `strict` profiles the guard denies commands that take what runs after them off the proxy, or that turn off TLS verification (category `broker_bypass`). A credential broker is a proxy that adds the real credential to a request, so that the agent only holds a placeholder. It depends on both settings, and an agent that meets a certificate or connection error tends to switch them off instead of reporting the error:
 
 - **Proxy variables:** `unset HTTPS_PROXY` (also `HTTP_PROXY` and `ALL_PROXY`, in upper or lower case), `export -n HTTPS_PROXY`, `env -u HTTPS_PROXY …`, an empty assignment (`HTTPS_PROXY= node app.js`, `export HTTPS_PROXY=`), and `NO_PROXY=*`.
-- **TLS verification:** `NODE_TLS_REJECT_UNAUTHORIZED=0`, `PYTHONHTTPSVERIFY=0`, `GIT_SSL_NO_VERIFY` set to any value, `npm_config_strict_ssl=false`, `git -c http.sslVerify=false …`, `git config http.sslVerify false`, and `strict-ssl` turned off for npm, pnpm, or Yarn (`npm config set strict-ssl false`, `--strict-ssl=false`, `--no-strict-ssl`, `yarn config set enableStrictSsl false`).
+- **TLS verification:** `NODE_TLS_REJECT_UNAUTHORIZED=0`, `PYTHONHTTPSVERIFY=0`, `GIT_SSL_NO_VERIFY` set to any value, `npm_config_strict_ssl=false`, `git -c http.sslVerify=false …`, `git clone --config http.sslVerify=false …`, `git config http.sslVerify false`, and `strict-ssl` turned off for npm, pnpm, or Yarn (`npm config set strict-ssl false`, `--strict-ssl=false`, `--no-strict-ssl`, `yarn config set enableStrictSsl false`). A command that only names a setting, such as a commit message or a search pattern, is not denied, and neither are words behind `--` that a package manager hands to a script.
 
 Pointing a proxy variable at an address, exempting named hosts (`NO_PROXY=localhost,.internal`), and adding a certificate authority (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`) are allowed. `curl -k` and `curl --noproxy` need no rule of their own in these profiles: `curl` and `wget` are denied there as `external_transfer`. What the two checks do not see is listed in [Hook Action Guard](detection-model.md#hook-action-guard).
 

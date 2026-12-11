@@ -5166,8 +5166,9 @@ fn secret_store_read_command(cmd: &str, normalized: &str, ansi_c: bool) -> bool 
     }
 }
 
-/// True for `kubectl get secret … -o yaml`: an output format that includes
-/// the secret's data. The default table, `-o name` and `-o wide` do not.
+/// True for `kubectl get secret … -o yaml`: an output format, or a template,
+/// that includes the secret's data. The default table, `-o name` and
+/// `-o wide` do not.
 fn kubectl_prints_secret(arguments: &[String]) -> bool {
     let Some(rest) = after_subcommands(arguments, &["get"]) else {
         return false;
@@ -5190,6 +5191,9 @@ fn kubectl_prints_secret(arguments: &[String]) -> bool {
             words.next().map(String::as_str)
         } else if let Some(format) = word.strip_prefix("--output=") {
             Some(format)
+        } else if word == "--template" || word.starts_with("--template=") {
+            // A template alone selects the `go-template` format.
+            return true;
         } else if word.starts_with("--") {
             None
         } else {
@@ -5266,21 +5270,15 @@ fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
         _ if ASSIGNMENT_BUILTINS.contains(&cmd) => {
             arguments.iter().any(|word| weakens_proxy_or_tls(word))
         }
-        // `git -c http.sslVerify=false …`, `git config http.sslVerify false`.
-        "git" => arguments
-            .iter()
-            .enumerate()
-            .any(|(index, word)| match word.split_once('=') {
-                Some((key, value)) => key.ends_with("sslverify") && is_falsy_setting(value),
-                None => {
-                    word.ends_with("sslverify")
-                        && arguments
-                            .get(index + 1)
-                            .is_some_and(|value| is_falsy_setting(value))
-                }
-            }),
+        "git" => git_turns_off_ssl_verify(arguments),
         // `npm config set strict-ssl false`, `npm install --strict-ssl=false`.
         _ if STRICT_SSL_COMMANDS.contains(&cmd) => {
+            // Words behind `--` go to the script that is run, not to the
+            // package manager.
+            let arguments = arguments
+                .split(|word| word == "--")
+                .next()
+                .unwrap_or_default();
             arguments.iter().enumerate().any(|(index, word)| {
                 let bare = word.trim_start_matches('-');
                 if bare == "no-strict-ssl" {
@@ -5298,6 +5296,36 @@ fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
         _ => false,
     }
 }
+
+/// True when git is told not to verify certificates: `git -c
+/// http.sslVerify=false …`, `git clone --config http.sslVerify=false …`,
+/// `git config http.sslVerify false`. The key only counts where git reads a
+/// setting, so a commit message or a search pattern that names it does not.
+fn git_turns_off_ssl_verify(arguments: &[String]) -> bool {
+    let is_key = |key: &str| key.ends_with("sslverify") && !key.contains(char::is_whitespace);
+    let turns_off = |setting: &str| {
+        setting
+            .split_once('=')
+            .is_some_and(|(key, value)| is_key(key) && is_falsy_setting(value))
+    };
+    let by_option = arguments.iter().enumerate().any(|(index, word)| {
+        if matches!(word.as_str(), "-c" | "--config") {
+            arguments.get(index + 1).is_some_and(|next| turns_off(next))
+        } else {
+            word.strip_prefix("--config=")
+                .or_else(|| word.strip_prefix("-c"))
+                .is_some_and(turns_off)
+        }
+    });
+    by_option
+        || after_subcommands(arguments, &["config"]).is_some_and(|rest| {
+            rest.windows(2)
+                .any(|pair| is_key(&pair[0]) && is_falsy_setting(&pair[1]))
+        })
+}
+
+/// Options of `env` that take their value from the next word, in lower case.
+const ENV_VALUE_OPTIONS: &[&str] = &["-c", "--chdir", "-p", "-a", "--argv0"];
 
 /// True when `env` unsets a proxy variable (`env -u HTTPS_PROXY …`) or sets
 /// one in a way `weakens_proxy_or_tls` describes, for the command it runs.
@@ -5320,6 +5348,8 @@ fn env_drops_proxy_or_tls(arguments: &[String]) -> bool {
             if PROXY_VARIABLES.contains(&name) {
                 return true;
             }
+        } else if ENV_VALUE_OPTIONS.contains(&word.as_str()) {
+            index += 1;
         } else if is_env_assignment(word) {
             if weakens_proxy_or_tls(word) {
                 return true;
@@ -10746,6 +10776,10 @@ mod tests {
                 "secret_dump_command",
             ),
             ("kubectl get pods,secrets -o yaml", "secret_dump_command"),
+            (
+                "kubectl get secret db --template='{{.data.password}}'",
+                "secret_dump_command",
+            ),
             ("oc get secret db -o yaml", "secret_dump_command"),
             // Behind a prefix, a separator, a substitution, or a shell.
             ("FOO=1 op read op://v/i/f", "secret_dump_command"),
@@ -10832,6 +10866,7 @@ mod tests {
         "env -u HTTPS_PROXY node app.js",
         "env --unset=https_proxy node app.js",
         "env -uHTTP_PROXY node app.js",
+        "env -C app -u HTTPS_PROXY node app.js",
         "env HTTPS_PROXY= node app.js",
         "HTTPS_PROXY= node app.js",
         "HTTPS_PROXY=\"\" https_proxy='' node app.js",
@@ -10849,6 +10884,10 @@ mod tests {
         "git -c http.sslVerify=false fetch",
         "git config --global http.sslVerify false",
         "git config http.https://example.com.sslVerify false",
+        "git config set http.sslVerify false",
+        "git clone --config http.sslVerify=false https://example.com/app.git",
+        "git clone --config=http.sslVerify=false https://example.com/app.git",
+        "git -chttp.sslVerify=false fetch",
         "npm config set strict-ssl false",
         "npm install --strict-ssl=false",
         "npm install --no-strict-ssl",
@@ -10912,6 +10951,13 @@ mod tests {
             "cargo test proxy_ssl",
             "openssl x509 -in cert.pem -noout -text",
             "git commit -m \"docs: explain unset HTTPS_PROXY\"",
+            // The setting is named, not given to the program.
+            "git commit -m \"fix: stop setting http.sslVerify=false\"",
+            "git commit -m http.sslVerify=false",
+            "git log --grep \"sslVerify=false\"",
+            "git -C app status",
+            "npm run test -- \"strict-ssl=false\"",
+            "npm run check -- --no-strict-ssl",
         ]);
     }
 
