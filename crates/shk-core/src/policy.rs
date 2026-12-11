@@ -88,8 +88,13 @@ pub struct ScanSection {
     /// apply in artifacts mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_exclude: Option<Vec<String>>,
-    /// Per-file size limit for `shk scan --artifacts`: JavaScript bundles and
-    /// source maps routinely exceed `max_file_size_bytes`.
+    /// Per-file size limit consulted by `shk scan --artifacts`. Bundles and
+    /// source maps often exceed `max_file_size_bytes`, so an artifacts scan
+    /// uses the larger of this value and `max_file_size_bytes`, capped at
+    /// [`ARTIFACT_MAX_FILE_SIZE_CAP_BYTES`] (128 MiB). `0` uses the 32 MiB
+    /// default; a value above the cap is clamped to it. Either case emits a
+    /// low `policy.artifact_max_file_size_bytes` finding and does not fail
+    /// policy load.
     #[serde(default = "default_artifact_max_file")]
     pub artifact_max_file_size_bytes: u64,
 }
