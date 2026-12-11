@@ -11436,7 +11436,7 @@ mod tests {
         assert_unguarded(&[
             "unset NODE_TLS_REJECT_UNAUTHORIZED",
             "export NODE_TLS_REJECT_UNAUTHORIZED=1",
-            "export HTTPS_PROXY=http://127.0.0.1:8080",
+            "export HTTPS_PROXY=http://proxy.internal:8080",
             "npm config get strict-ssl",
             "git config http.sslVerify true",
             "echo \"op read prints a secret\"",
