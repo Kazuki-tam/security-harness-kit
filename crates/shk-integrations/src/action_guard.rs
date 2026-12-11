@@ -5647,7 +5647,13 @@ fn environment_dump_command(command: &str, words: &[&str]) -> bool {
 
 fn command_basename(cmd: &str) -> &str {
     let basename = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
-    basename.strip_suffix(".exe").unwrap_or(basename)
+    // Windows launches `op.cmd` / `npm.cmd` / `gh.ps1` by those names. The
+    // command word is already lowercased. One suffix, so `tool.cmd.exe` is
+    // not peeled twice.
+    [".exe", ".cmd", ".bat", ".ps1"]
+        .iter()
+        .find_map(|suffix| basename.strip_suffix(suffix))
+        .unwrap_or(basename)
 }
 
 fn env_invocation_dumps(command: &str, cmd: &str) -> bool {
@@ -6049,7 +6055,7 @@ fn is_dotenv_path(raw: &str) -> bool {
     }
     dotenv_part(name)
         && !DOTENV_TEMPLATE_NAMES.contains(&name)
-        && !DOTENV_SCHEMA_NAMES.contains(&name)
+        && !dotenv_schema_read_exempt(path, name)
 }
 
 /// True for a dotenv schema outside a directory that is itself named like a
@@ -6064,6 +6070,118 @@ fn is_dotenv_schema_path(raw: &str) -> bool {
         && !directory
             .split('/')
             .any(|part| part == ".env" || part.starts_with(".env."))
+}
+
+/// The read exemption for a file named exactly `.env.schema`. It does not
+/// cover a directory of that name, a symlink to a different file, or a
+/// case-variant next to the real schema that points somewhere else. The
+/// command text is lowercased before this runs, so the directory is listed
+/// and compared without regard to case. A missing path stays exempt: the
+/// name is all there is.
+fn dotenv_schema_read_exempt(path: &str, name: &str) -> bool {
+    if !DOTENV_SCHEMA_NAMES.contains(&name) {
+        return false;
+    }
+    if schema_named_path_is_disguise(path) {
+        return false;
+    }
+    // `git show HEAD:.env.schema` names the file behind a revision. The
+    // worktree file, when there is one, is what a symlink disguise uses.
+    // A Windows drive (`c:/repo/.env.schema`) is not a revision prefix.
+    let slash = path.replace('\\', "/");
+    let named = match slash.rsplit_once(':') {
+        Some((head, tail))
+            if !(head.len() == 1
+                && head.chars().all(|c| c.is_ascii_alphabetic())
+                && tail.starts_with('/')) =>
+        {
+            tail
+        }
+        _ => slash.as_str(),
+    };
+    let named = named.strip_prefix("./").unwrap_or(named);
+    named == path || named == slash.as_str() || !schema_named_path_is_disguise(named)
+}
+
+/// True when `path`'s file name is `.env.schema` and that entry is not a
+/// schema file: a directory, or a symlink to a different file. Shell text is
+/// lowercased before it arrives, so a parent directory whose case differs is
+/// resolved from the real entries. A path that is not on disk is not a
+/// disguise.
+fn schema_named_path_is_disguise(path: &str) -> bool {
+    let path = path.strip_prefix("./").unwrap_or(path);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if !name.eq_ignore_ascii_case(".env.schema") {
+        return false;
+    }
+    match resolve_existing_path(path) {
+        Some(found) => !entry_is_exact_schema(&found),
+        // The parent exists but could not be read: do not exempt it.
+        None if schema_parent_unreadable(path) => true,
+        None => false,
+    }
+}
+
+fn schema_parent_unreadable(path: &str) -> bool {
+    let slash = path.replace('\\', "/");
+    let parent = slash
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or(".");
+    let parent = if parent.is_empty() { "." } else { parent };
+    match std::fs::read_dir(parent) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(_) => false,
+    }
+}
+
+/// The file at `path`, or the same path with directory-entry case restored.
+fn resolve_existing_path(path: &str) -> Option<std::path::PathBuf> {
+    let direct = std::path::Path::new(path);
+    if std::fs::symlink_metadata(direct).is_ok() {
+        return Some(direct.to_path_buf());
+    }
+    let slash = path.replace('\\', "/");
+    let absolute = slash.starts_with('/');
+    let mut parts = slash
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".");
+    let mut current = if absolute {
+        std::path::PathBuf::from("/")
+    } else {
+        find_child(std::path::Path::new("."), parts.next()?)?
+    };
+    for part in parts {
+        current = find_child(&current, part)?;
+    }
+    Some(current)
+}
+
+fn find_child(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        entry
+            .file_name()
+            .eq_ignore_ascii_case(name)
+            .then(|| entry.path())
+    })
+}
+
+/// A regular file, or a symlink whose target is a file named `.env.schema`.
+fn entry_is_exact_schema(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        let Ok(target) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        return target.is_file()
+            && target.file_name().is_some_and(|file_name| {
+                file_name.eq_ignore_ascii_case(std::ffi::OsStr::new(".env.schema"))
+            });
+    }
+    meta.is_file()
 }
 
 /// True for the paths that are secret by what they are, not by a word in
@@ -6141,10 +6259,11 @@ fn is_secret_path(raw: &str) -> bool {
     // its name alone is not a secret path. Only the exact file name counts:
     // a directory named like a dotenv file and every other rule still apply.
     let (directory, name) = lower.rsplit_once('/').unwrap_or(("", &lower));
-    let template = (DOTENV_TEMPLATE_NAMES.contains(&name) || DOTENV_SCHEMA_NAMES.contains(&name))
-        && !directory
-            .split('/')
-            .any(|part| part == ".env" || part.starts_with(".env."));
+    let directory_is_dotenv = directory
+        .split('/')
+        .any(|part| part == ".env" || part.starts_with(".env."));
+    let template = (DOTENV_TEMPLATE_NAMES.contains(&name) || dotenv_schema_read_exempt(path, name))
+        && !directory_is_dotenv;
     if !template && (lower.ends_with("/.env") || lower.contains("/.env.")) {
         return true;
     }
@@ -8630,6 +8749,75 @@ mod tests {
             "tool_input": { "file_path": ".env" }
         });
         assert_eq!(category_of_payload(payload), Some("secret_file_access"));
+    }
+
+    #[test]
+    fn dotenv_schema_lookalikes_are_not_exempt() {
+        for path in [
+            ".env.schema.",
+            ".env.schema ",
+            ".env.schema/",
+            ".env.schema/secret.txt",
+            ".env.schema/../.env",
+            "notes/.env.schema.bak",
+            ".env.schema.local",
+        ] {
+            let payload = serde_json::json!({
+                "tool_name": "Read",
+                "tool_input": { "file_path": path }
+            });
+            assert_eq!(
+                category_of_payload(payload),
+                Some("secret_file_access"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn dotenv_schema_directory_and_symlink_are_not_exempt() {
+        let read = |path: &std::path::Path| {
+            serde_json::json!({
+                "tool_name": "Read",
+                "tool_input": { "file_path": path }
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let schema_dir = dir.path().join(".env.schema");
+        std::fs::create_dir(&schema_dir).unwrap();
+        assert_eq!(
+            category_of_payload(read(&schema_dir)),
+            Some("secret_file_access")
+        );
+
+        #[cfg(unix)]
+        {
+            let schema_root = tempfile::tempdir().unwrap();
+            let nested = schema_root.path().join("nested");
+            std::fs::create_dir(&nested).unwrap();
+            let real = nested.join(".env.schema");
+            std::fs::write(&real, "API_TOKEN=op(\"op://vault/item/token\")\n").unwrap();
+            let alias = schema_root.path().join(".env.schema");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            assert_eq!(
+                category_of_payload(read(&alias)),
+                None,
+                "symlink to a schema"
+            );
+
+            let secret_root = tempfile::tempdir().unwrap();
+            let secret = secret_root.path().join(".env");
+            std::fs::write(&secret, "DB_PASSWORD=correct-horse-battery-staple\n").unwrap();
+            let disguised = secret_root.path().join(".env.schema");
+            std::os::unix::fs::symlink(&secret, &disguised).unwrap();
+            assert_eq!(
+                category_of_payload(read(&disguised)),
+                Some("secret_file_access"),
+                "symlink to .env"
+            );
+            let cat = format!("cat {}", disguised.display());
+            assert_eq!(category_of(&cat), Some("secret_dump_command"), "{cat}");
+        }
     }
 
     #[test]
@@ -11206,6 +11394,53 @@ mod tests {
                 "broker_bypass",
             ),
             ("export NODE_TLS_REJECT_UNAUTHORIZED='0'", "broker_bypass"),
+        ]);
+    }
+
+    #[test]
+    fn credential_broker_guards_survive_simple_evasions() {
+        assert_categories(&[
+            ("/usr/bin/op read op://v/i/f", "secret_dump_command"),
+            ("/usr/bin/op.exe read op://v/i/f", "secret_dump_command"),
+            ("OP read op://v/i/f", "secret_dump_command"),
+            ("op re\\ad 'op://v/i/f'", "secret_dump_command"),
+            ("o\\p read op://v/i/f", "secret_dump_command"),
+            ("sudo /usr/bin/op read op://v/i/f", "secret_dump_command"),
+            ("sudo -u root -- op read op://v/i/f", "secret_dump_command"),
+            ("env -i /usr/bin/op read op://v/i/f", "secret_dump_command"),
+            ("command -p op read op://v/i/f", "secret_dump_command"),
+            ("exec /usr/bin/op read op://v/i/f", "secret_dump_command"),
+            ("sh -c 'op read op://v/i/f'", "secret_dump_command"),
+            ("sh -lc \"op read op://v/i/f\"", "secret_dump_command"),
+            ("  op   read   op://v/i/f  ", "secret_dump_command"),
+            ("op.cmd read op://v/i/f", "secret_dump_command"),
+            ("gh.cmd auth token", "secret_dump_command"),
+            ("kubectl.cmd get secret db -o yaml", "secret_dump_command"),
+            ("/usr/bin/env -u HTTPS_PROXY node app.js", "broker_bypass"),
+            ("sudo unset HTTPS_PROXY", "broker_bypass"),
+            ("command unset HTTPS_PROXY", "broker_bypass"),
+            ("un\\set HTTPS_PROXY", "broker_bypass"),
+            ("unset  'HTTPS_PROXY'", "broker_bypass"),
+            ("sh -c 'unset HTTPS_PROXY'", "broker_bypass"),
+            (
+                "/usr/bin/git -c http.sslVerify=false fetch",
+                "broker_bypass",
+            ),
+            ("git -c 'http.sslVerify=false' fetch", "broker_bypass"),
+            ("GIT -c HTTP.sslVerify=FALSE fetch", "broker_bypass"),
+            ("npm.cmd config set strict-ssl false", "broker_bypass"),
+            ("sudo npm config set strict-ssl false", "broker_bypass"),
+            ("npm  config   set   strict-ssl   false", "broker_bypass"),
+        ]);
+        // Settings that keep verification on, and text about the commands.
+        assert_unguarded(&[
+            "unset NODE_TLS_REJECT_UNAUTHORIZED",
+            "export NODE_TLS_REJECT_UNAUTHORIZED=1",
+            "export HTTPS_PROXY=http://127.0.0.1:8080",
+            "npm config get strict-ssl",
+            "git config http.sslVerify true",
+            "echo \"op read prints a secret\"",
+            "echo sslverify=false",
         ]);
     }
 
