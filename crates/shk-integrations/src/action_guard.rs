@@ -704,6 +704,38 @@ const PATTERN_OPTIONS: &[&str] = &[
     "-iwholename",
 ];
 
+/// True when the command that `text` ends in is git's: the first word behind
+/// the last operator outside quotes, variable assignments and the words
+/// that open a compound command aside (`if git diff --quiet -- '…'`).
+fn command_word_is_git(text: &str) -> bool {
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match quote {
+            Some('\'') if ch == '\'' => quote = None,
+            Some('\'') => {}
+            _ if ch == '\\' => escaped = true,
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if matches!(ch, '"' | '\'') => quote = Some(ch),
+            None if matches!(ch, '\n' | ';' | '&' | '|' | '(' | ')' | '`') => start = index + 1,
+            None => {}
+        }
+    }
+    text[start..].split_whitespace().find(|word| {
+        !matches!(
+            *word,
+            "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "time" | "{"
+        ) && !word
+            .split_once('=')
+            .is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    }) == Some("git")
+}
+
 /// Schema paths of one payload that are looked up; a further one is taken
 /// for a disguise.
 const MAX_SCHEMA_PATHS: usize = 256;
@@ -778,11 +810,7 @@ impl SchemaLookup {
                     .next()
                     .unwrap_or_default();
                 // A pathspec of git, which reads a link as a link.
-                let pathspec = option == "--"
-                    && before
-                        .rsplit(['\n', ';', '&', '|', '(', '`'])
-                        .next()
-                        .is_some_and(|segment| segment.split_whitespace().next() == Some("git"));
+                let pathspec = option == "--" && command_word_is_git(before);
                 if !pathspec && !PATTERN_OPTIONS.contains(&option) {
                     return false;
                 }
@@ -801,6 +829,7 @@ impl SchemaLookup {
                 // `cd "$PWD/sub"`, `cd ~/project`: the directory behind the
                 // variable is the one to look in.
                 let (first, rest) = word.split_once('/').unwrap_or((word, ""));
+                let rest = rest.trim_start_matches('/');
                 let first = first.to_ascii_lowercase();
                 let at_home;
                 let word = if WORKING_DIRECTORY_WORDS.contains(&first.as_str()) {
@@ -823,6 +852,11 @@ impl SchemaLookup {
                 }
             };
             for command in self.commands().to_vec() {
+                // A substitution for the working directory is cut into words
+                // below; the variable is not.
+                let command = ["$(pwd)", "$(PWD)", "`pwd`", "`PWD`"]
+                    .iter()
+                    .fold(command, |command, spelled| command.replace(spelled, "$PWD"));
                 // As the shell splits it (`cd "my dir"`, `cd my\ dir`), and
                 // cut at every quote as well, for the command inside a
                 // quoted string (`bash -c "cd sub && …"`).
@@ -1768,10 +1802,44 @@ struct CommentReading {
     /// `$` is literal and `'…'` a plain single-quoted string that ends at the
     /// next quote, as in dash and other shells without ANSI-C quoting.
     ansi_c: bool,
+    /// How heredocs are read.
+    heredocs: HeredocReading,
     /// A comment was dropped.
     dropped: Cell<bool>,
     /// A `#` that `Eager` reads as a comment was kept as word text.
     kept_ambiguous: Cell<bool>,
+    /// A body ended at a delimiter joined from several lines:
+    /// `whole_delimiters` reads on differently.
+    split_delimiter_met: Cell<bool>,
+    /// A quote was open behind a line that opens a heredoc:
+    /// `quote_delays_body` reads on differently.
+    quote_open_at_heredoc: Cell<bool>,
+    /// A substitution ended before the body of a heredoc opened inside it
+    /// did: `ends_with_substitution` reads on differently.
+    heredoc_cut_by_substitution: Cell<bool>,
+}
+
+/// One way of reading where the bodies of heredocs start and end. Shells
+/// differ on it, and so may this lexer from all of them.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct HeredocReading {
+    /// A heredoc's body ends only at a delimiter written on one line, as
+    /// dash and ash read it. Otherwise also at one that a trailing backslash
+    /// splits, as bash and zsh do (`EO\` / `F` ends a body opened with
+    /// `<<EOF`).
+    whole_delimiters: bool,
+    /// A quote left open on the line that opens a heredoc runs on, and the
+    /// body starts behind the line it ends on (`cat <<EOF 'a` / `b'; cmd`).
+    /// Otherwise the body starts on the next line: the quote may be one this
+    /// lexer made up (the quotes of a substitution in a quoted string nest).
+    quote_delays_body: bool,
+    /// A heredoc ends where the substitution it was opened inside does. One
+    /// inside a substitution that ends on the same line (`` `cat <<EOF` ``,
+    /// `$(cat <<EOF)`) has no body, as dash and ash read it, and the body of
+    /// one inside backticks ends on the line with the closing one, as every
+    /// shell reads it: the lines behind are commands. Otherwise a body runs
+    /// to its delimiter.
+    ends_with_substitution: bool,
 }
 
 impl CommentReading {
@@ -1779,9 +1847,19 @@ impl CommentReading {
         Self {
             mode,
             ansi_c,
+            heredocs: HeredocReading::default(),
             dropped: Cell::new(false),
             kept_ambiguous: Cell::new(false),
+            split_delimiter_met: Cell::new(false),
+            quote_open_at_heredoc: Cell::new(false),
+            heredoc_cut_by_substitution: Cell::new(false),
         }
+    }
+
+    /// As `new`, for another way of reading heredocs.
+    fn with_heredocs(mut self, heredocs: HeredocReading) -> Self {
+        self.heredocs = heredocs;
+        self
     }
 
     /// The text of `segment` with ANSI-C quoted strings written out, where
@@ -1806,7 +1884,9 @@ impl CommentReading {
 ///
 /// Likewise `$'…'` is read both ways shells read it: which shell runs the
 /// text (`sh` is dash on many systems) is not known, and where the string
-/// ends decides what runs after it.
+/// ends decides what runs after it. The same holds for where a heredoc's
+/// body starts and ends: each way of reading it is a reading of the whole
+/// text, so that the body of one never becomes command text of another.
 fn detect_candidate_command(
     text: &str,
     command_typed: bool,
@@ -1818,12 +1898,14 @@ fn detect_candidate_command(
     let mut reparses_left = reparses;
     // Taken from the end: the ANSI-C readings come first.
     let mut pending = Vec::new();
-    if text.contains("$'") {
-        pending.push((CommentMode::Words, false));
+    let base = HeredocReading::default();
+    // A line break may be escaped between the `$` and the quote.
+    if text.contains("$'") || text.contains("$\\\n") {
+        pending.push((CommentMode::Words, false, base));
     }
-    pending.push((CommentMode::Words, true));
+    pending.push((CommentMode::Words, true, base));
     let mut matched = None;
-    while let Some((mode, ansi_c)) = pending.pop() {
+    while let Some((mode, ansi_c, heredocs)) = pending.pop() {
         // Every reading gets the same re-parses; the payload is charged for
         // the most expensive one. Examined text is charged for all of them.
         budget.reparses.set(reparses);
@@ -1832,20 +1914,45 @@ fn detect_candidate_command(
             policy,
             command_typed,
             budget,
-            CommentReading::new(mode, ansi_c),
+            CommentReading::new(mode, ansi_c).with_heredocs(heredocs),
         );
         matched = detect_command(text, &scan, 0, false);
         reparses_left = reparses_left.min(budget.reparses.get());
         if matched.is_some() {
             break;
         }
+        if heredocs != base {
+            continue;
+        }
+        // The other readings of heredocs differ only where this one met
+        // what they read differently. Each is tried alone and with the
+        // others.
+        let met = [
+            scan.comments.split_delimiter_met.get(),
+            scan.comments.quote_open_at_heredoc.get(),
+            scan.comments.heredoc_cut_by_substitution.get(),
+        ];
+        for choice in 1..8u8 {
+            let chosen = [choice & 1 != 0, choice & 2 != 0, choice & 4 != 0];
+            if (0..3).all(|index| met[index] || !chosen[index]) {
+                pending.push((
+                    mode,
+                    ansi_c,
+                    HeredocReading {
+                        whole_delimiters: chosen[0],
+                        quote_delays_body: chosen[1],
+                        ends_with_substitution: chosen[2],
+                    },
+                ));
+            }
+        }
         if mode == CommentMode::Words {
             // The other readings differ only where this one met a `#`.
             if scan.comments.dropped.get() {
-                pending.push((CommentMode::Ignored, ansi_c));
+                pending.push((CommentMode::Ignored, ansi_c, base));
             }
             if scan.comments.kept_ambiguous.get() {
-                pending.push((CommentMode::Eager, ansi_c));
+                pending.push((CommentMode::Eager, ansi_c, base));
             }
         }
     }
@@ -3744,6 +3851,12 @@ struct HeredocDelimiter {
     value: String,
     strip_tabs: bool,
     expand_body: bool,
+    /// It was opened inside a backtick substitution.
+    in_backtick: bool,
+    /// The `$(` substitutions it was opened inside.
+    substitution_depth: usize,
+    /// One of those ended on the line that opened it.
+    substitution_closed: bool,
 }
 
 /// The command without its heredoc bodies and comments. The substitutions of
@@ -3772,43 +3885,52 @@ fn command_without_heredoc_bodies(
         appended.clear();
     };
 
-    let mut bodies_as_commands = false;
-    let mut physical_lines = command.split_inclusive('\n').peekable();
-    while let Some(first) = physical_lines.next() {
+    let lines = command.split_inclusive('\n').collect::<Vec<_>>();
+    let mut next = 0;
+    while next < lines.len() {
+        let body_of = pending
+            .front()
+            .filter(|_| !(comments.heredocs.quote_delays_body && state.quote.is_some()));
         // A backslash in front of the line break joins the next line to
         // this one: in command text, where the heredoc's body then starts a
         // line later (`cat <<EOF | \` / `  sh`), and in a body the shell
         // expands, where the joined line may be the delimiter.
-        let body_of = pending.front();
-        let mut joined = std::borrow::Cow::Borrowed(first);
-        let mut joins = 0;
-        while physical_lines.peek().is_some()
-            && ends_in_line_continuation(&joined)
-            && match body_of {
-                Some(delimiter) => delimiter.expand_body,
-                // The break is escaped where the line so far, read as the
-                // one line it is, ends outside a comment and outside the
-                // quotes a backslash means nothing in. Past the lines that
-                // is worked out for, the rest are read one by one, and
-                // what follows both ways, as below.
-                None if joins == MAX_JOINED_COMMAND_LINES => {
-                    bodies_as_commands = true;
-                    false
-                }
-                None => {
-                    let mut probe = state.clone();
-                    let so_far = &joined[..joined.len() - 2];
-                    let (_, comment) = heredoc_delimiters(so_far, &mut probe, comments);
-                    comment.is_none() && !matches!(probe.quote, Some('\'' | '$'))
-                }
+        let count = match body_of {
+            Some(delimiter) if delimiter.expand_body => {
+                1 + lines[next..lines.len() - 1]
+                    .iter()
+                    .take_while(|line| ends_in_line_continuation(line))
+                    .count()
             }
+            Some(_) => 1,
+            None => continued_command_lines(&lines[next..], &state, comments),
+        };
+        let mut count = count;
+        if body_of.is_some_and(|delimiter| delimiter.in_backtick)
+            && let Some(closing) = lines[next..next + count]
+                .iter()
+                .position(|line| line.contains('`'))
         {
-            let next = physical_lines.next().unwrap_or_default();
-            let text = joined.to_mut();
-            text.truncate(text.len() - 2);
-            text.push_str(next);
-            joins += 1;
+            // The backtick ends the substitution, and the body with it.
+            // That line is read as command text from its start.
+            comments.heredoc_cut_by_substitution.set(true);
+            if comments.heredocs.ends_with_substitution {
+                if closing == 0 {
+                    while pending
+                        .front()
+                        .is_some_and(|delimiter| delimiter.in_backtick)
+                    {
+                        pending.pop_front();
+                    }
+                    finish_body(&mut body, &mut appended);
+                    continue;
+                }
+                count = closing;
+            }
         }
+        let physical = &lines[next..next + count];
+        next += count;
+        let joined = join_continued_lines(physical);
         let line_with_newline = joined.as_ref();
         let line = line_with_newline
             .strip_suffix('\n')
@@ -3819,17 +3941,19 @@ fn command_without_heredoc_bodies(
             } else {
                 line
             };
-            if bodies_as_commands {
-                // Read as commands as well, see below.
-                filtered.push_str(line_with_newline);
-            }
-            if candidate == delimiter.value {
+            let mut ends_body = candidate == delimiter.value;
+            if ends_body && count > 1 {
                 // bash and zsh end the body at a delimiter that a trailing
                 // backslash splits (`EO\` / `F`); dash and ash read on to
-                // the next whole one. What follows is read both ways: the
-                // lines one shell takes for a later body are commands to
-                // the other.
-                bodies_as_commands |= matches!(joined, std::borrow::Cow::Owned(_));
+                // the next whole one. They do skip escaped line breaks in
+                // front of it (`\` / `EOF`).
+                comments.split_delimiter_met.set(true);
+                let whole = physical[..count - 1]
+                    .iter()
+                    .all(|line| line.trim_start_matches('\t') == "\\\n");
+                ends_body = whole || !comments.heredocs.whole_delimiters;
+            }
+            if ends_body {
                 pending.pop_front();
                 filtered.push('\n');
                 finish_body(&mut body, &mut appended);
@@ -3846,7 +3970,16 @@ fn command_without_heredoc_bodies(
             continue;
         }
 
-        let (delimiters, comment_start) = heredoc_delimiters(line, &mut state, comments);
+        let (mut delimiters, comment_start) = heredoc_delimiters(line, &mut state, comments);
+        if delimiters
+            .iter()
+            .any(|delimiter| delimiter.substitution_closed)
+        {
+            comments.heredoc_cut_by_substitution.set(true);
+            if comments.heredocs.ends_with_substitution {
+                delimiters.retain(|delimiter| !delimiter.substitution_closed);
+            }
+        }
         match comment_start {
             // A comment runs to the end of the line. Dropping it keeps its
             // quotes and operators away from the segment splitter.
@@ -3859,13 +3992,10 @@ fn command_without_heredoc_bodies(
             None => filtered.push_str(line_with_newline),
         }
         pending.extend(delimiters);
-        // A quote left open on a line that opens a heredoc runs on into the
-        // next line, and the body starts behind that one (`cat <<EOF 'a` /
-        // `b'; cmd`). Where the quote is one this lexer made up, it starts
-        // here. The lines are read both ways. With comments unread, an
-        // apostrophe in one would do the same to every such line.
+        // With comments unread, an apostrophe in one leaves a quote open on
+        // every such line.
         if !pending.is_empty() && state.quote.is_some() && comments.mode != CommentMode::Ignored {
-            bodies_as_commands = true;
+            comments.quote_open_at_heredoc.set(true);
         }
     }
     finish_body(&mut body, &mut appended);
@@ -3873,10 +4003,62 @@ fn command_without_heredoc_bodies(
     filtered
 }
 
-/// Lines of command text joined into one at their escaped line breaks. The
-/// line so far is read again for each one, so that a word, a delimiter or an
-/// operator the break splits is read whole.
-const MAX_JOINED_COMMAND_LINES: usize = 64;
+/// The lines joined into one at their escaped line breaks.
+fn join_continued_lines<'l>(lines: &[&'l str]) -> std::borrow::Cow<'l, str> {
+    let [first, rest @ ..] = lines else {
+        return std::borrow::Cow::Borrowed("");
+    };
+    if rest.is_empty() {
+        return std::borrow::Cow::Borrowed(first);
+    }
+    let mut joined = String::with_capacity(lines.iter().map(|line| line.len()).sum());
+    for line in lines {
+        // The backslash and the break of the line before.
+        joined.truncate(joined.len().saturating_sub(2));
+        joined.push_str(line);
+    }
+    std::borrow::Cow::Owned(joined)
+}
+
+/// How many of `lines` the command line that starts with the first one runs
+/// over: a trailing backslash joins the next line, except in a comment and
+/// in the quotes a backslash means nothing in. The joined lines are read as
+/// the one line they are, so that a word, a delimiter or an operator a
+/// break splits is read whole. A longer run of continued lines is read
+/// again from its start a few times, in windows that grow.
+fn continued_command_lines(
+    lines: &[&str],
+    state: &ShellLineState,
+    comments: &CommentReading,
+) -> usize {
+    let mut window = 16;
+    loop {
+        let continued = lines[..lines.len() - 1]
+            .iter()
+            .take(window)
+            .take_while(|line| ends_in_line_continuation(line))
+            .count();
+        if continued == 0 {
+            return 1;
+        }
+        let joined = join_continued_lines(&lines[..=continued]);
+        // Where each line behind the first starts in the joined text.
+        let mut joins = Vec::with_capacity(continued);
+        let mut offset = 0;
+        for line in &lines[..continued] {
+            offset += line.len() - 2;
+            joins.push(offset);
+        }
+        let text = joined.strip_suffix('\n').unwrap_or(&joined);
+        let (_, _, dead) = read_shell_line(text, &mut state.clone(), comments, &joins);
+        match dead {
+            // The break behind that line is not escaped.
+            Some(join) => return join + 1,
+            None if continued < window => return continued + 1,
+            None => window *= 4,
+        }
+    }
+}
 
 /// True for a line that ends in a line break behind an odd run of
 /// backslashes: the last one escapes the break.
@@ -3922,6 +4104,8 @@ struct ShellLineState {
     /// quotes. Quotes nest in there, which the flat `quote` state cannot
     /// follow.
     quoted_substitution_depth: usize,
+    /// Open parentheses of `$(` substitutions outside quotes.
+    substitution_depth: usize,
 }
 
 /// Heredoc delimiters opened on `line`, plus the byte offset where an unquoted
@@ -3931,6 +4115,21 @@ fn heredoc_delimiters(
     state: &mut ShellLineState,
     comments: &CommentReading,
 ) -> (Vec<HeredocDelimiter>, Option<usize>) {
+    let (delimiters, comment_start, _) = read_shell_line(line, state, comments, &[]);
+    (delimiters, comment_start)
+}
+
+/// `heredoc_delimiters`, for a line joined from several. `joins` are the
+/// byte offsets where the joined lines start. The third value is the index
+/// of the first of them that lies in a comment or in a quote a backslash
+/// means nothing in (`'…'`, `$'…'`): the line break there was not escaped.
+fn read_shell_line(
+    line: &str,
+    state: &mut ShellLineState,
+    comments: &CommentReading,
+    joins: &[usize],
+) -> (Vec<HeredocDelimiter>, Option<usize>, Option<usize>) {
+    let in_literal_quote = |state: &ShellLineState| matches!(state.quote, Some('\'' | '$'));
     // Most lines hold none of the characters the loop below reacts to. All
     // it does for such a line is to note that the line break ends the word.
     let reacted_to = |byte: u8| {
@@ -3940,17 +4139,28 @@ fn heredoc_delimiters(
         )
     };
     if !line.bytes().any(reacted_to) {
+        // The quote the line starts in is the one every join lies in.
+        let dead = (!joins.is_empty() && in_literal_quote(state)).then_some(0);
         state.mid_word = state.quote.is_some();
         state.mid_word_after_parenthesis = state.mid_word;
-        return (Vec::new(), None);
+        return (Vec::new(), None, dead);
     }
     let chars = line.char_indices().collect::<Vec<_>>();
     let mut delimiters = Vec::new();
     let mut index = 0;
     let mut escaped = false;
+    // The joins passed so far, and the first one in a literal quote.
+    let mut passed = 0;
+    let mut dead = None;
 
     while index < chars.len() {
         let (offset, ch) = chars[index];
+        while passed < joins.len() && joins[passed] <= offset {
+            if dead.is_none() && in_literal_quote(state) {
+                dead = Some(passed);
+            }
+            passed += 1;
+        }
         if escaped {
             // An escaped character (`\ `, `\;`) is ordinary word text.
             escaped = false;
@@ -3983,7 +4193,9 @@ fn heredoc_delimiters(
             };
             if starts_comment {
                 comments.dropped.set(true);
-                return (delimiters, Some(offset));
+                // Every join behind this point lies in the comment.
+                let dead = dead.or((passed < joins.len()).then_some(passed));
+                return (delimiters, Some(offset), dead);
             }
             if !state.mid_word_after_parenthesis {
                 comments.kept_ambiguous.set(true);
@@ -4004,6 +4216,11 @@ fn heredoc_delimiters(
             }
             if ch == '`' {
                 state.backtick = !state.backtick;
+                if !state.backtick {
+                    for delimiter in delimiters.iter_mut().filter(|d| d.in_backtick) {
+                        delimiter.substitution_closed = true;
+                    }
+                }
             }
             if state.quoted_substitution_depth > 0 {
                 match ch {
@@ -4036,6 +4253,23 @@ fn heredoc_delimiters(
             // `((…))` is a command of its own; `$((…))` is part of a word.
             state.mid_word_after_parenthesis = ch == '$';
             continue;
+        }
+        if state.quote.is_none() {
+            let after_dollar = index > 0 && chars[index - 1].1 == '$';
+            match ch {
+                '(' if state.substitution_depth > 0 || after_dollar => {
+                    state.substitution_depth += 1;
+                }
+                ')' if state.substitution_depth > 0 => {
+                    state.substitution_depth -= 1;
+                    for delimiter in &mut delimiters {
+                        if delimiter.substitution_depth > state.substitution_depth {
+                            delimiter.substitution_closed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         if state.quote.is_some()
             || ch != '<'
@@ -4092,7 +4326,7 @@ fn heredoc_delimiters(
                 continue;
             }
             if delimiter_quote.is_none()
-                && (current.is_whitespace() || matches!(current, ';' | '|' | '&' | '(' | ')'))
+                && (current.is_whitespace() || matches!(current, ';' | '|' | '&' | '(' | ')' | '`'))
             {
                 break;
             }
@@ -4104,6 +4338,9 @@ fn heredoc_delimiters(
                 value: delimiter,
                 strip_tabs,
                 expand_body,
+                in_backtick: state.backtick,
+                substitution_depth: state.substitution_depth,
+                substitution_closed: false,
             });
         }
     }
@@ -4114,7 +4351,11 @@ fn heredoc_delimiters(
         state.mid_word = state.quote.is_some();
         state.mid_word_after_parenthesis = state.mid_word;
     }
-    (delimiters, None)
+    // A join at the very end of the text: the last line is empty.
+    if dead.is_none() && passed < joins.len() && in_literal_quote(state) {
+        dead = Some(passed);
+    }
+    (delimiters, None, dead)
 }
 
 fn shell_arithmetic_end(chars: &[(usize, char)], index: usize) -> Option<usize> {
@@ -6868,7 +7109,20 @@ fn schema_parent_is_disguised_at(lookup: &mut SchemaLookup, parent: &str, depth:
         roots.push(std::path::PathBuf::from("."));
     } else {
         roots.extend(lookup.bases.iter().cloned());
-        roots.extend(lookup.named_directories().iter().cloned());
+        // A directory the command only names is looked into where it can be
+        // listed. One that cannot may not be where the command reads at all
+        // (`ls /root; cat .env.schema`): there the entry as written decides.
+        for named in lookup.named_directories().to_vec() {
+            if std::fs::read_dir(&named).is_ok() {
+                roots.push(named);
+            } else if std::fs::symlink_metadata(named.join(relative).join(DOTENV_SCHEMA_FILE))
+                .is_ok_and(|_| {
+                    !entry_is_exact_schema(&named.join(relative).join(DOTENV_SCHEMA_FILE))
+                })
+            {
+                return true;
+            }
+        }
     }
     roots
         .iter()
@@ -7534,13 +7788,60 @@ mod tests {
                 "secret_dump_command",
             ),
         ]);
-        // More joined lines than are read as one: what follows is read both
-        // as a body and as commands.
-        let long = format!(
-            "cat {}<<EOF \\\n; cat .env\nbody\nEOF",
-            "x \\\n".repeat(3 * MAX_JOINED_COMMAND_LINES)
-        );
-        assert_eq!(category_of(&long), Some("secret_dump_command"));
+        // A quote in a body is the body's own, whichever way the lines
+        // around it are read: it hides nothing behind the heredoc.
+        assert_categories(&[
+            (
+                "cat <<EOF 'a\nb'\nit's\nEOF\ncat .env",
+                "secret_dump_command",
+            ),
+            (": <<E '\n'\nx\nE\n# it's\ncat .env", "secret_dump_command"),
+            (
+                "cat <<EOF\nEO\\\nF\ncat <<'EOF'\nit's\nEOF\ncat .env",
+                "secret_dump_command",
+            ),
+            // As dash reads it: the body runs on to the whole delimiter.
+            (
+                "cat <<EOF\nEO\\\nF\necho '\nEOF\ncat .env\n#'",
+                "secret_dump_command",
+            ),
+            // … which may stand behind escaped line breaks.
+            (
+                "cat <<EOF\nEO\\\nF\n: '\n: <<E\nEOF\nE\ncat << X\n\\\nX\ncat .env\n'",
+                "secret_dump_command",
+            ),
+        ]);
+        // Many joined lines are one command line, and a heredoc behind them
+        // is read like any other.
+        for lines in [15, 16, 17, 63, 64, 65, 66, 200, 1_000] {
+            let continued = "x \\\n".repeat(lines);
+            for (command, category) in [
+                (
+                    format!("echo {continued}end\ncat <<'EOF'\nit's\nEOF\ncat .env"),
+                    Some("secret_dump_command"),
+                ),
+                (
+                    format!("cat {continued}<<EOF \\\n; cat .env\nbody\nEOF"),
+                    Some("secret_dump_command"),
+                ),
+                (
+                    format!(
+                        "echo {continued}end\ncat > README.md <<'EOF'\nDon't run cat .env\nEOF"
+                    ),
+                    None,
+                ),
+                (
+                    format!("echo '{continued}' \\\n<<EOF\nbody\nEOF\ncat .env"),
+                    Some("secret_dump_command"),
+                ),
+                (
+                    format!("echo # {continued}\ncat .env"),
+                    Some("secret_dump_command"),
+                ),
+            ] {
+                assert_eq!(category_of(&command), category, "{lines}: {command}");
+            }
+        }
         // Many joined lines are each read once.
         let started = std::time::Instant::now();
         let long = format!("echo {}done", "word \\\n".repeat(20_000));
@@ -7556,6 +7857,51 @@ mod tests {
             // An apostrophe in a comment on the line that opens the heredoc.
             "cat > docs/setup.md <<'EOF' # don't expand\nCopy .env.example to .env and fill it in.\nEOF",
             "cat > docs/setup.md <<EOF # don't expand\nCopy .env.example to .env and fill it in.\nEOF",
+        ]);
+    }
+
+    #[test]
+    fn heredoc_ends_with_the_substitution_it_was_opened_in() {
+        // dash and ash give such a heredoc no body: the next line is a
+        // command. bash and zsh read a body.
+        assert_categories(&[
+            ("echo $(cat <<EOF)\ncat .env\nEOF", "secret_dump_command"),
+            ("echo `cat <<EOF`\ncat .env\nEOF", "secret_dump_command"),
+            (
+                "echo $(echo 'q' \\\n; cat <\\\n<EOF \\\nend)\ncat .env",
+                "secret_dump_command",
+            ),
+            ("x=$( (cat <<EOF) )\ncat .env\nEOF", "secret_dump_command"),
+            // What follows the body counts whichever way it is read.
+            (
+                "echo $(cat <<EOF)\nbody\nEOF\ncat .env",
+                "secret_dump_command",
+            ),
+            // Backticks end with the next one, and a body inside them
+            // with it.
+            ("echo `\ncat <<EOF\necho `\ncat .env", "secret_dump_command"),
+            ("x=`cat <<EOF\nhello\n`; cat .env", "secret_dump_command"),
+            (
+                "x=`cat <<EOF\nhello \\\nworld `\ncat .env",
+                "secret_dump_command",
+            ),
+            (
+                "echo `\ncat <<EOF\necho $(\ncat <<\\\nX\necho `\ncat .env\n'a\\'; cat .env #'",
+                "secret_dump_command",
+            ),
+            // A line break escaped between the `$` and the quote: the quote
+            // is an ordinary one, and ends at the next apostrophe.
+            ("$\\\n'a\\'; cat .env #'", "secret_dump_command"),
+            ("echo $\\\n'a\\'; cat .env #'", "secret_dump_command"),
+        ]);
+        assert_unguarded(&[
+            // The substitution ends behind the body: the body is a body.
+            "x=$(cat <<EOF\nCopy .env.example to .env, then run cat .env\nEOF\n)",
+            "x=`cat <<EOF\nrun cat .env\nEOF\n`\necho \"$x\"",
+            "git commit -m \"$(cat <<'EOF'\nDon't cat .env in CI\nEOF\n)\"",
+            "echo $(date) && cat <<EOF\nrun cat .env\nEOF",
+            "echo `date` && cat <<EOF\nrun cat .env\nEOF",
+            "f() { cat <<EOF\nrun cat .env\nEOF\n}",
         ]);
     }
 
@@ -9911,6 +10257,12 @@ mod tests {
             "cd \"$PWD/sub\" && cat .env.schema",
             "cd $CLAUDE_PROJECT_DIR/sub && cat .env.schema",
             "cd \"${CLAUDE_PROJECT_DIR}/sub\" && cat .env.schema",
+            "cd $PWD//sub && cat .env.schema",
+            "cd $(pwd)/sub && cat .env.schema",
+            "cd `pwd`/sub && cat .env.schema",
+            // A pathspec of another command than git.
+            "git status; cat -- 's*/.env.schema'",
+            "echo 'git log' && cat -- 's*/.env.schema'",
         ] {
             assert_eq!(
                 category(&bash_payload(command)),
@@ -9944,6 +10296,10 @@ mod tests {
             "find . -path '*/config/.env.schema'",
             "git log -p -- '*/.env.schema'",
             "git diff main -- \"**/.env.schema\"",
+            "git grep -n 'op(' -- '**/.env.schema'",
+            "git log --format='%h | %s (%an)' -- '**/.env.schema'",
+            "GIT_PAGER=cat git log -p -- '*/.env.schema'",
+            "if git diff --quiet -- '**/.env.schema'; then echo same; fi",
             // The path as the end of a word that is no directory here.
             "docker cp web:/app/.env.schema ./schema.txt",
             "echo see:/srv/app/.env.schema",
@@ -10032,9 +10388,18 @@ mod tests {
         // A directory the command changes to, which holds the link itself.
         std::os::unix::fs::symlink("Proj/.env", locked.join(".env.schema")).unwrap();
         let changed_to = category("cd locked && cat .env.schema");
+        // A directory the command only names, and does not read the schema
+        // in, is no reason to deny.
+        let sealed = root.join("sealed");
+        std::fs::create_dir(&sealed).unwrap();
+        std::fs::write(root.join(".env.schema"), "APP_ENV=development\n").unwrap();
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let named = category("ls sealed; du -sh sealed; cat .env.schema");
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(disguised, Some("secret_dump_command"));
         assert_eq!(changed_to, Some("secret_dump_command"));
+        assert_eq!(named, None);
         // A user who may list every directory (root) is not held up.
         if !listable {
             assert_eq!(real, None);
@@ -10586,6 +10951,15 @@ mod tests {
 
     /// The verdict of a single reading of a command.
     fn category_reading(command: &str, mode: CommentMode, ansi_c: bool) -> Option<&'static str> {
+        category_reading_heredocs(command, mode, ansi_c, HeredocReading::default())
+    }
+
+    fn category_reading_heredocs(
+        command: &str,
+        mode: CommentMode,
+        ansi_c: bool,
+        heredocs: HeredocReading,
+    ) -> Option<&'static str> {
         let config = ActionGuardConfig::default();
         let budget = ScanBudget::for_payload(command.len());
         let policy = GuardPolicy::new(&config);
@@ -10594,7 +10968,7 @@ mod tests {
             &policy,
             true,
             &budget,
-            CommentReading::new(mode, ansi_c),
+            CommentReading::new(mode, ansi_c).with_heredocs(heredocs),
         );
         detect_command(command, &scan, 0, false).map(|matched| matched.category)
     }
@@ -10667,10 +11041,27 @@ mod tests {
                     "{command:?}: a reading denies ({reading:?}) but the result allows"
                 );
             }
+            // The same holds for every way of reading heredocs.
+            let mut heredoc_reading_denies = false;
+            for choice in 1..8u8 {
+                let heredocs = HeredocReading {
+                    whole_delimiters: choice & 1 != 0,
+                    quote_delays_body: choice & 2 != 0,
+                    ends_with_substitution: choice & 4 != 0,
+                };
+                for mode in [CommentMode::Words, CommentMode::Eager, CommentMode::Ignored] {
+                    let reading = category_reading_heredocs(&command, mode, true, heredocs);
+                    assert!(
+                        reading.is_none() || result.is_some(),
+                        "{command:?}: a heredoc reading denies ({reading:?}) but the result allows"
+                    );
+                    heredoc_reading_denies |= reading.is_some();
+                }
+            }
             // The readings are also the only source of denials, and the
             // comment-aware one names the reason when it has one.
             assert!(
-                result.is_none() || readings.iter().any(Option::is_some),
+                result.is_none() || heredoc_reading_denies || readings.iter().any(Option::is_some),
                 "{command:?}"
             );
             if readings[0].is_some() {

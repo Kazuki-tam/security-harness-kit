@@ -2422,17 +2422,24 @@ fn resolver_arg_is_reference(arg: &str, depth: usize, key: &str, passes_on: bool
         || resolver_literal_is_reference(literal)
         // What the item would not be reported for as its own value
         // (`PASSWORD_MIN_LENGTH=if(forEnv(production), 12, 8)`).
-        || (passes_on && is_one_literal(arg) && !name_keyed_rule_reports(key, arg, literal))
+        || (passes_on
+            && one_literal(arg).is_some_and(|inner| {
+                !env_assignment_valid(&format!("{key}={inner}"))
+                    && !name_keyed_rule_reports(key, arg, inner)
+            }))
 }
 
-/// One word, or one quoted string: not two arguments with the comma between
-/// them left out (`fallback($A "…")`).
-fn is_one_literal(arg: &str) -> bool {
-    let inner = unquote_resolver_arg(arg);
-    if inner.len() < arg.len() {
-        return !inner.contains(&arg[..1]);
+/// The text of one word or of one quoted string: not two arguments with the
+/// comma between them left out (`fallback($A "…")`).
+fn one_literal(arg: &str) -> Option<&str> {
+    let quote = arg.chars().next().filter(|c| RESOLVER_QUOTES.contains(c));
+    match quote {
+        Some(quote) => arg[1..]
+            .strip_suffix(quote)
+            .filter(|inner| !inner.contains(quote)),
+        None => (!arg.contains(|c: char| c.is_whitespace() || RESOLVER_QUOTES.contains(&c)))
+            .then_some(arg),
     }
-    !arg.contains(|c: char| c.is_whitespace() || RESOLVER_QUOTES.contains(&c))
 }
 
 /// True when a rule that goes by an item's name reports `literal` as the
@@ -4808,9 +4815,21 @@ jobs:
             format!("DOTENV_PRIVATE_KEY=fallback($A, \"{prefixed}\")\n"),
             format!("API_KEY=fallback($A \"{passphrase}\")\n"),
             format!("API_KEY=fallback($A, \"a\" \"{passphrase}\")\n"),
+            // A passphrase of several words.
+            "DB_PASSWORD=fallback($A, \"correct horse battery staple\")\n".to_string(),
+            "JWT_SECRET=if($A, \"a long signing secret of words\", $B)\n".to_string(),
         ] {
             let m = scan_content(&text, ".env.schema", &cfg);
             assert!(!m.is_empty(), "{text}: {m:?}");
+        }
+        // A short word in any quotes is no value.
+        for text in [
+            "API_KEY_MODE=fallback($A, `live`)\n",
+            "API_KEY_MODE=fallback($A, 'live')\n",
+            "API_KEY_MODE=fallback($A, live)\n",
+        ] {
+            let m = scan_content(text, ".env.schema", &cfg);
+            assert!(m.is_empty(), "{text}: {m:?}");
         }
         // One finding for the item, on the line it starts at.
         let text = format!("# schema\n\nDB_PASSWORD=fallback(\n  \"{passphrase}\"\n)\n");
