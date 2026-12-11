@@ -111,9 +111,12 @@ pub enum Commands {
         follow_symlinks: bool,
         /// Scan build output (bundles, source maps) for embedded secrets.
         ///
-        /// Ignores .gitignore, matches [scan] artifact_exclude relative to PATH
-        /// instead of include/exclude, and raises the per-file size limit to
-        /// [scan] artifact_max_file_size_bytes (32 MiB by default, 128 MiB cap).
+        /// Ignores .gitignore and matches [scan] artifact_exclude relative to
+        /// PATH instead of include/exclude. The per-file size limit is the
+        /// larger of [scan] max_file_size_bytes and [scan]
+        /// artifact_max_file_size_bytes (32 MiB by default), capped at 128 MiB.
+        /// 0 or a value above 128 MiB in artifact_max_file_size_bytes is clamped
+        /// and adds a low policy.artifact_max_file_size_bytes finding.
         #[arg(long, conflicts_with_all = [
             "staged",
             "changed_since",
@@ -1384,6 +1387,38 @@ mod tests {
 
         let mut root = Cli::command();
         check_command(&mut root, "shk");
+    }
+
+    #[test]
+    fn artifacts_help_uses_the_larger_size_limit() {
+        use clap::CommandFactory;
+
+        let mut root = Cli::command();
+        let scan = root.find_subcommand_mut("scan").expect("scan subcommand");
+        let artifacts = scan
+            .get_arguments()
+            .find(|arg| arg.get_id() == "artifacts")
+            .expect("artifacts flag");
+        let mut help = artifacts
+            .get_help()
+            .map(|text| text.to_string())
+            .unwrap_or_default();
+        if let Some(long) = artifacts.get_long_help() {
+            help.push('\n');
+            help.push_str(&long.to_string());
+        }
+        assert!(
+            help.contains("larger of")
+                && help.contains("max_file_size_bytes")
+                && help.contains("artifact_max_file_size_bytes")
+                && help.contains("capped at 128 MiB")
+                && help.contains("policy.artifact_max_file_size_bytes"),
+            "{help}"
+        );
+        assert!(
+            !help.contains("replaces") && !help.contains("raises the per-file size limit to"),
+            "{help}"
+        );
     }
 }
 

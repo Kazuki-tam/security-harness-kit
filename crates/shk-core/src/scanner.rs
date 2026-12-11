@@ -46,8 +46,11 @@ pub struct ScanOptions {
     pub policy_root: Option<PathBuf>,
     /// Build-output scan (`shk scan --artifacts`): `.gitignore` is not
     /// honoured, `[scan] artifact_exclude` (matched relative to the scan
-    /// target) replaces `include` / `exclude`, and
-    /// `artifact_max_file_size_bytes` replaces `max_file_size_bytes`.
+    /// target) replaces `include` / `exclude`, and the per-file size limit
+    /// is the larger of `max_file_size_bytes` and
+    /// `artifact_max_file_size_bytes`, capped at 128 MiB. A value of 0 or
+    /// above 128 MiB in `artifact_max_file_size_bytes` is clamped and emits
+    /// a low `policy.artifact_max_file_size_bytes` finding.
     /// Filesystem scans only.
     pub artifacts: bool,
 }
