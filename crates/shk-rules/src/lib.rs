@@ -1861,8 +1861,13 @@ pub fn redact_line_untruncated(line: &str, cfg: &RuleEngineConfig) -> String {
 /// Env rules only fire on dotenv-style files (`.env`, `.env.local`, `dev.env`, ...);
 /// in source code, uppercase constants reading from the environment
 /// (`DB_PASSWORD = os.environ[...]`) would otherwise false-positive.
-/// `.env.example` / `.env.sample` templates are excluded.
+/// `.env.example` / `.env.sample` templates are excluded. A schema is matched
+/// without regard to case, because the read exemption is case-insensitive and
+/// the content scan is what still has to see a real value there.
 fn env_rules_apply_to(rel_path: &str) -> bool {
+    if is_dotenv_schema(rel_path) {
+        return true;
+    }
     let file_name = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
     (file_name.starts_with(".env") || file_name.ends_with(".env"))
         && !file_name.ends_with(".env.example")
@@ -1939,8 +1944,10 @@ const MAX_FILLER_PREFIX: usize = 16;
 ///   the secret, and it is shaped like a key so that an SDK's format check
 ///   accepts it. A placeholder that is not filler is still reported, since a
 ///   real key may have been pasted there.
-/// - An env rule on a value that is a resolver call (`op("op://…")`,
-///   `varlock("local:…")`): it names where the value comes from.
+/// - An env rule on a resolver call whose arguments are references
+///   (`op("op://…")`, `env("VAR")`, `varlock("local:…")`, `plugin()`), not
+///   on a literal wrapped in a call (`x("a-real-password")`,
+///   `op("a-real-password")`).
 fn drop_schema_declarations(content: &str, matches: &mut Vec<RuleMatch>) {
     if matches.is_empty() {
         return;
@@ -1984,8 +1991,20 @@ fn is_filler_placeholder(value: &str) -> bool {
     run >= MIN_FILLER_RUN && value.chars().count() - run <= MAX_FILLER_PREFIX
 }
 
-/// True when the value assigned on `line` is a call, such as `op("op://…")`
-/// or `fallback(a(), b())`, with nothing behind it but a comment.
+/// How deep a resolver call may nest (`fallback(op(...), env(...))`). Deeper
+/// text is not treated as a declaration: a crafted line must not walk off the
+/// stack, and it is reported instead.
+const MAX_RESOLVER_CALL_DEPTH: usize = 8;
+
+/// True when the value assigned on `line` is one resolver call and every
+/// argument is a reference rather than a literal value. Nothing may follow
+/// the call except a comment.
+///
+/// A reference is an `op://` item path, a `local:` handle that looks encoded
+/// (mixed case, and a digit or base64 symbol), a variable name passed to
+/// `env`, or a nested call of the same kind. A call with no arguments
+/// (`plugin()`) carries no value. A quoted literal is a value even when a
+/// known resolver wraps it (`op("correct-horse-battery-staple")`).
 fn schema_value_is_resolver_call(line: &str) -> bool {
     let Some((_, value)) = line.split_once('=') else {
         return false;
@@ -1998,16 +2017,124 @@ fn schema_value_is_resolver_call(line: &str) -> bool {
     if !(tail.is_empty() || tail.starts_with('#')) {
         return false;
     }
-    let call = &value[..=end];
-    let Some((name, _)) = call.split_once('(') else {
+    resolver_call_is_reference(value[..=end].trim(), 0)
+}
+
+fn resolver_call_is_reference(call: &str, depth: usize) -> bool {
+    if depth > MAX_RESOLVER_CALL_DEPTH {
+        return false;
+    }
+    let Some(open) = call.find('(') else {
         return false;
     };
-    let mut name_chars = name.chars();
-    name_chars
+    if !call.ends_with(')') || !is_resolver_name(call[..open].trim()) {
+        return false;
+    }
+    let name = call[..open].trim();
+    let inner = call[open + 1..call.len() - 1].trim();
+    if inner.is_empty() {
+        return true;
+    }
+    let Some(args) = split_resolver_args(inner) else {
+        return false;
+    };
+    if name == "env" {
+        return args.len() == 1 && is_env_var_name(unquote_resolver_arg(args[0].trim()));
+    }
+    args.iter()
+        .all(|arg| resolver_arg_is_reference(arg.trim(), depth))
+}
+
+fn resolver_arg_is_reference(arg: &str, depth: usize) -> bool {
+    if arg.contains('(') {
+        return resolver_call_is_reference(arg, depth + 1);
+    }
+    resolver_literal_is_reference(unquote_resolver_arg(arg))
+}
+
+fn is_resolver_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name_chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && call.matches('(').count() == call.matches(')').count()
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn unquote_resolver_arg(arg: &str) -> &str {
+    let bytes = arg.as_bytes();
+    if bytes.len() >= 2 {
+        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return &arg[1..arg.len() - 1];
+        }
+    }
+    arg
+}
+
+/// `op://` item paths and encoded `local:` handles. A passphrase, with or
+/// without a `local:` prefix, is not a handle: a handle is long, mixed case,
+/// and contains a digit or a base64 symbol.
+fn resolver_literal_is_reference(literal: &str) -> bool {
+    if let Some(rest) = literal.strip_prefix("op://") {
+        return !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '(' | ')'));
+    }
+    let Some(rest) = literal.strip_prefix("local:") else {
+        return false;
+    };
+    (16..=512).contains(&rest.len())
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
+        && rest.chars().any(|c| c.is_ascii_uppercase())
+        && rest.chars().any(|c| c.is_ascii_lowercase())
+        && rest
+            .chars()
+            .any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '='))
+}
+
+/// Arguments of one call, split on commas that are outside quotes and nested
+/// calls. `None` when quotes or parentheses do not balance: the line is then
+/// reported rather than treated as a declaration.
+fn split_resolver_args(inner: &str) -> Option<Vec<&str>> {
+    let mut args = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for (index, ch) in inner.char_indices() {
+        if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' if depth == 0 => return None,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(&inner[start..index]);
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() || depth != 0 {
+        return None;
+    }
+    args.push(&inner[start..]);
+    Some(args)
 }
 
 #[cfg(test)]
@@ -4095,6 +4222,49 @@ jobs:
                 "{text}: {m:?}"
             );
         }
+    }
+
+    #[test]
+    fn dotenv_schema_literal_inside_a_call_stays_a_finding() {
+        let cfg = RuleEngineConfig::default();
+        // not real credentials: synthetic detector fixture values only
+        let passphrase = "correct-horse-battery-staple";
+        let key = ["sk_test_", "aB3dE5gH7jK9mN2pQ4sT6vW8"].concat();
+        for text in [
+            format!("DB_PASSWORD=x(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=op(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=op('{passphrase}')\n"),
+            format!("DB_PASSWORD=fallback(\"{passphrase}\", env(\"A_KEY\"))\n"),
+            format!("DB_PASSWORD=env(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=env(\"A_KEY\", \"{passphrase}\")\n"),
+            format!("DB_PASSWORD=varlock(\"local:{passphrase}\")\n"),
+            format!("DB_PASSWORD=op(\"op://dev/db/password\", \"{passphrase}\")\n"),
+            "DB_PASSWORD=random(12345678)\n".to_string(),
+            format!("STRIPE_SECRET_KEY=op(\"{key}\")\n"),
+        ] {
+            let m = scan_content(&text, ".env.schema", &cfg);
+            assert!(
+                m.iter().any(|x| x.rule_id == "env.sensitive_assignment"),
+                "{text}: {m:?}"
+            );
+        }
+        let wrapped_key = format!("STRIPE_SECRET_KEY=x(\"{key}\")\n");
+        let m = scan_content(&wrapped_key, ".env.schema", &cfg);
+        assert!(
+            m.iter().any(|x| x.rule_id == "secret.stripe_api_key"),
+            "{wrapped_key}: {m:?}"
+        );
+        // The same literals under another casing of the schema name, which the
+        // read exemption also accepts.
+        let m = scan_content(
+            &format!("DB_PASSWORD=x(\"{passphrase}\")\n"),
+            "config/.ENV.SCHEMA",
+            &cfg,
+        );
+        assert!(
+            m.iter().any(|x| x.rule_id == "env.sensitive_assignment"),
+            "{m:?}"
+        );
     }
 
     #[test]
