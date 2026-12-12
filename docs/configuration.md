@@ -193,7 +193,7 @@ The `--fail-on` CLI option overrides the configured threshold for that command i
 | `allow` | `[]` | Action patterns that bypass action guard, for project-approved operations. |
 | `deny` | `[]` | Extra project-specific action patterns to block. |
 
-Action patterns use tool-like strings with `*` wildcards, such as `Bash(psql:*)`, `Bash(kubectl delete:*)`, `Read(.env)`, or `Write(tokens/*.json)`. `allow` is checked before built-in and custom deny rules.
+Action patterns use tool-like strings with `*` wildcards, such as `Bash(psql:*)`, `Bash(kubectl delete:*)`, `Read(.env)`, or `Write(tokens/*.json)`. `*` matches any characters, including `/`, and it may match an empty span. It does not stop at a path separator, so `Write(*.env.schema)` also matches `prod.env.schema`; `Write(*/.env.schema)` keeps the final component exact. A shell pattern's `:*)` is rewritten to `*)` before matching, so `Bash(psql:*)` matches a command that starts with `psql`. `allow` is checked before built-in and custom deny rules.
 
 Shell commands are evaluated segment by segment. A single-command allow such as `Bash(echo:*)` does not allow a later segment in `echo ok && curl ...`; allow the complete compound command explicitly only when every segment is trusted. This prevents a broadly allowed first command from hiding a dangerous later command.
 

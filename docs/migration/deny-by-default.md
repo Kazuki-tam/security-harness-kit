@@ -1,6 +1,6 @@
 # Migrating to deny-by-default credential guards
 
-Blocking pre-hooks from [PR #550](https://github.com/Kazuki-tam/security-harness-kit/pull/550) (merge `fe1fa3931f254d0bfd3c1571071527246c2a38a2`) deny commands that used to run, and `shk doctor --json` no longer reports `.env.schema` as an env file. This page is the upgrade procedure. Behavior in the current release is in [Read before upgrading](../release-notes/unreleased.md), [`shk hooks install-ai`](../commands.md#shk-hooks-install-ai), [Action Guard Settings](../configuration.md#action-guard-settings), and [Hook Action Guard](../detection-model.md#hook-action-guard).
+Blocking pre-hooks from [PR #550](https://github.com/Kazuki-tam/security-harness-kit/pull/550) (merge `fe1fa3931f254d0bfd3c1571071527246c2a38a2`) deny commands that used to run, and `shk doctor --json` no longer reports `.env.schema` as an env file. This page is the upgrade procedure. What `main` does is summarized in [Read before upgrading](../release-notes/unreleased.md) and specified in [`shk hooks install-ai`](../commands.md#shk-hooks-install-ai), [Action Guard Settings](../configuration.md#action-guard-settings), and [Hook Action Guard](../detection-model.md#hook-action-guard).
 
 A credential broker is a proxy that adds the real credential to a request, so the agent only holds a placeholder (Varlock's `varlock proxy`, the network secrets of a cloud agent environment). `shk` does not broker credentials. The action guard, the scan, and doctor now work alongside one.
 
@@ -54,16 +54,29 @@ allow = [
 deny = []
 ```
 
-Match the command the agent actually runs. `Bash(unset HTTPS_PROXY)` does not allow `unset HTTP_PROXY` or `NODE_TLS_REJECT_UNAUTHORIZED=0`. File-tool writes of `.env.schema` stay `secret_file_access`; allow those with `allow = ["Write(*.env.schema)"]` (`*` covers the absolute path a file tool sends). Shell writes (`sed -i`, `>> .env.schema`) are not denied.
+Match the command the agent actually runs. `Bash(unset HTTPS_PROXY)` does not allow `unset HTTP_PROXY` or `NODE_TLS_REJECT_UNAUTHORIZED=0`.
+
+File-tool writes of `.env.schema` stay `secret_file_access`. Every writing tool is matched as `Write(<path>)` (`Edit` included), after the pattern and the path are lowercased and `\` is rewritten to `/`. In that pattern, `*` matches any characters, including `/`, and it may match an empty span. It is not limited to one path segment. `Write(*.env.schema)` therefore allows `prod.env.schema` and `foo.env.schema` as well as `.env.schema`. Add the exact relative name and a pattern that requires a slash immediately before the file name to the same `allow` array:
+
+```toml
+allow = [
+  "Write(.env.schema)",
+  "Write(*/.env.schema)",
+]
+```
+
+`Write(.env.schema)` matches that relative name. A leading `./` and a `file://` prefix are removed before the comparison, so both `./.env.schema` and `file://.env.schema` are the same pattern. `Write(*/.env.schema)` matches a nested or absolute path whose final component is `.env.schema`, including the absolute path a file tool sends, and it does not match `prod.env.schema`. `**` is not a separate glob: only `*` is a wildcard, so `Write(**/.env.schema)` is the same match as `Write(*/.env.schema)`.
+
+A `Write` entry applies only to file-tool actions. Shell command text is a separate check, and the command reader does not treat an in-place edit or an output redirection as a file-tool write. It also does not deny every shell command that can change the file. That is a limit of the reader, described in [Hook Action Guard](../detection-model.md#hook-action-guard), not a second allow path.
 
 ### Check the upgrade with `shk doctor`
 
 Doctor does not replay shell commands, so it cannot tell you that an allow entry matches. It does tell you whether the binary and hooks you will run are current, and whether the schema side of this upgrade is clean.
 
 1. Install the upgraded `shk` on the `PATH` the AI tool uses. `shk doctor` names the executable `PATH` selects and any shadowed copies.
-2. Run `shk doctor` and `shk doctor env` from the project root (or pass the directory, and use the global `--project-root` when policy should resolve elsewhere).
+2. Run `shk doctor` and `shk doctor env` from the project root. `shk doctor env <dir>` checks that directory; the full suite does not take a path. Use the global `--project-root` when policy should resolve somewhere other than the working directory.
 3. Read the schema line. A clean schema prints `env: .env.schema is a schema (not an encryption target; no secret-like values)`. A schema with `secret` or `env` findings prints `env: .env.schema holds values that look like secrets (N finding(s))` and tells you to run `shk scan .env.schema`. Move real values to a secret manager or an encrypted env file; leave declarations, `@placeholder=` fillers, and resolver calls in the schema. Do not run `shk env encrypt` on it: encryption replaces every value, resolver calls included, with ciphertext.
-4. When a blocking pre-hook denies a command, the reason names `secret_dump_command` or `broker_bypass`. Add the narrow `allow` entry above, or stop running the command. Re-run that command through the hook. Doctor will not show this result.
+4. When a blocking pre-hook denies a command, the reason is `shk action guard: secret_dump_command blocked` or `shk action guard: broker_bypass blocked`. Add a narrow shell entry to `allow`, as in the first list above, or stop running the command. Re-run that command through the hook. Doctor does not show this result.
 5. Verify the schema report:
 
 ```bash
@@ -107,7 +120,7 @@ With a schema, it is the on-disk name and the number of `secret` and `env` findi
 
 | Field | Meaning |
 |-------|---------|
-| `name` | File name as stored on disk. When the directory has more than one case spelling (`.env.schema` and `.ENV.SCHEMA`), `name` is `.env.schema` if that spelling exists, otherwise the first remaining name. |
+| `name` | File name as stored on disk. When the directory has more than one case spelling, the exact lowercase name `.env.schema` is reported if it exists; otherwise the remaining names are sorted lexicographically and `name` is the first. |
 | `findingCount` | Count of findings whose `kind` is `secret` or `env`, at every severity, summed across those spellings. PII and other kinds are not included. `0` is a clean schema and adds no advisory warning. |
 
 `envFiles` is unchanged for real env files: `name`, `state` (`plaintext`, `mixed`, or `encrypted`), `plaintextKeys` (key names only), `encryptedKeyCount`. A successful report always contains both `envFiles` and `envSchema`.
@@ -130,7 +143,7 @@ A schema is meant to be committed. When an ignore file has `.env.*`, add `!.env.
 | | Blocking pre-hook read of `.env.schema` | `shk scan .env.schema` |
 |--|------------------------------------------|------------------------|
 | Role | Last line of defense before the file enters the model. The path exemption would otherwise let a medium passphrase through. | Diagnostic. Lists findings so you can fix the schema. `shk doctor` points here. |
-| `secret` or `env` finding still in the file | Blocks at every `--fail-on` level, including `critical` and the default `high`. | Exits by `[thresholds].scan_fail_on` (default `high`) or by `--fail-on` for that invocation. A `medium` finding does not fail at `high` or `critical`. |
+| `secret` or `env` finding still in the file | Blocks at every `--fail-on` level, including `critical` and the default `high`. | Follows `[thresholds].scan_fail_on` (default `high`), or `--fail-on` for that invocation. A `medium` finding does not fail at `high` or `critical`. |
 | Other kinds (for example `pii`) | Follow the hook threshold only. | Follow the scan threshold only. |
 | `--audit`, `--post` | Do not block. | Not hook mode. |
 | `--log-blocked` | Still blocks. The audit line includes `rule_ids` for the findings that caused the block, including a schema `secret` or `env` finding below the threshold. The log stays metadata-only. | Not hook mode. |
@@ -147,7 +160,7 @@ shk scan .env.schema --fail-on medium    # exit 1
 
 A blocking pre-hook `Read` of that file is denied at each of those levels. The deny uses the tool's usual hook exit (exit `2` for Claude Code `PreToolUse`; Copilot's pre-tool deny is the stdout JSON on exit `0`). A key-format `secret` finding at `high` or `critical` fails both the default scan and the pre-hook.
 
-Use the split as follows. Run `shk scan .env.schema` (add `--json` to read rule ids) until the `secret` and `env` findings you intend to keep are gone or suppressed with `# shk-ignore-next-line <rule_id>`. Confirm `shk doctor --json` shows `"findingCount": 0`. The pre-hook then allows the read. A placeholder or a resolver reference that the schema rules already skip does not need an ignore marker; see [Dotenv schemas](../detection-model.md#dotenv-schemas).
+Use the split as follows. Run `shk scan .env.schema` (add `--json` to read rule ids) until the `secret` and `env` findings you intend to keep are gone or suppressed with `# shk-ignore-next-line <rule_id>`. Confirm `shk doctor --json` shows `"findingCount": 0`. The schema check then allows the read. Any other finding still follows the hook threshold. A placeholder or a resolver reference that the schema rules already skip does not need an ignore marker; see [Dotenv schemas](../detection-model.md#dotenv-schemas).
 
 `cat .env.schema` is different. The post hook scans command output, does not block, and does not know the output came from a schema, so a filler `@placeholder=` value printed that way can still be reported. A file tool that writes the schema is still denied as `secret_file_access`.
 
@@ -163,7 +176,7 @@ Default `shk scan` fails at `high`. A `medium` finding does not fail that comman
 
 Add `trusted_resolvers: Vec<String>` to `RulesSection` and to `RuleEngineConfig`. In `resolver_call_is_reference`, use that list instead of the unconditional `SCHEMA_LOOKUP_RESOLVERS` membership test. Shaped references stay as they are (`op://` with a slash, one `env` / `ref` name, an encoded `local:` handle, `$VAR`, an empty call, and the settings already recognized). A name is trusted only when it is in the config list. An empty list trusts no plugin resolver.
 
-`shk scan`, the pre-commit hook, and AI hooks all use `rule_engine_config()`, so they share the list. With an empty default, `DB_PASSWORD=awsSecret("prod/db-password")` and `exec("echo secret")` become `env.sensitive_assignment` again: `shk scan` still exits `0` at the default `high` threshold, and a pre-hook read blocks because the finding kind is `env`. Doctor `findingCount` goes up by those findings. The desktop app is unchanged. This is a behavior change for every schema that uses a listed resolver. It is not a change for unknown calls or for `op("literal")`, which are already findings. Keeping the current names as the default would preserve today's behavior and only let a project delete names. That does not meet "explicit".
+`shk scan`, `shk mask`, the pre-commit hook, and AI hooks all call `Policy::rule_engine_config()` from the scanner or masker, so they share the list. With an empty default, `DB_PASSWORD=awsSecret("prod/db-password")` and `exec("echo secret")` become `env.sensitive_assignment` again: `shk scan` still exits `0` at the default `high` threshold, and a pre-hook read blocks because the finding kind is `env`. Doctor `findingCount` goes up by those findings. The desktop app is unchanged. This is a behavior change for every schema that uses a listed resolver. It is not a change for unknown calls or for `op("literal")`, which are already findings. Keeping the current names as the default would preserve today's behavior and only let a project delete names. That does not meet "explicit".
 
 Tests to update:
 
