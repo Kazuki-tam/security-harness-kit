@@ -118,9 +118,16 @@ from a pipe or a redirected file is denied because its script is not visible.
 
 The guard reads the command line, not what the command does. A sensitive path that never appears
 on the command line is not seen (`echo NAME | xargs cat`, `find . -exec cat {} +`, a script file
-that opens the path itself), nor is one assembled from variables or command substitutions at run
-time, reached through `$_`, or read by a function or alias that redefines a command on the safe
-list. A shell deeper inside a compound command that a pipe feeds (`… | if x; then bash; fi`) or
+that opens the path itself), nor is one reached through `$_`, or read by a function or alias that
+redefines a command on the safe list. An expansion is read as far as its text shows what it turns
+into: a dotenv name written as the default of `${x:-…}` or with an expansion glued to it
+(`cat ${x:-.env}`, `cat .env$c`), one that a command substitution prints (`cat $(echo .env)`), and a
+command that `echo`, `printf` or a heredoc prints where a command stands (`$(echo cat .env)`,
+`${x:-cat .env}`) are denied. What the text does not show is not seen: a value assigned earlier
+and expanded later (`x='cat .env'; $x`), a name put together from pieces (`cat $(echo .e)nv`), text
+made by another program (`$(echo tac .vne | rev)`), and a value in front of the name's dot
+(`cat $STAGE.env`, which reads `.env` when `STAGE` is empty). The forms and what they cost are
+listed under [`shk hooks install-ai`](commands.md#shk-hooks-install-ai). A shell deeper inside a compound command that a pipe feeds (`… | if x; then bash; fi`) or
 behind a wrapper there (`… | timeout 5 bash`) is not recognised as reading the pipe, and a script
 for an interpreter is only checked for the plain forms of printing the environment. The other sensitive name patterns (`*key*`, `*token*`, …) are only applied to listed reader
 commands. For those, a bare data file name counts like a path (`cat credentials.json`,
