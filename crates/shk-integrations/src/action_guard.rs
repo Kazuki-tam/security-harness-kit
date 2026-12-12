@@ -707,6 +707,20 @@ struct SchemaLookup {
     /// `find sub …`): a relative path may be relative to one of them. Read
     /// from the payload when first needed.
     named_directories: Option<Vec<std::path::PathBuf>>,
+    /// Set with `named_directories`: a command changes to a directory that
+    /// only the shell can work out (`cd "$dir"`, `cd -`), or the commands
+    /// name more directories than are followed. Where a relative path
+    /// leads cannot be told then.
+    directory_unknown: bool,
+    /// Set with `named_directories`: the directories in front of the
+    /// schema's name in the words of the commands that end in it, as the
+    /// shell reads those words.
+    schema_directories: Vec<(schema_words::Start, String)>,
+    /// Set with `named_directories`: one of those words holds a directory
+    /// only the shell can work out.
+    schema_word_unknown: bool,
+    /// Whether one of `schema_directories` holds a disguise, once looked up.
+    schema_word_verdict: Option<bool>,
     /// Verdicts so far, by path: a payload may name one path many times.
     verdicts: HashMap<String, bool>,
 }
@@ -719,11 +733,21 @@ thread_local! {
 /// for a disguise.
 const MAX_SCHEMA_PATHS: usize = 256;
 
-/// Directories of a payload's commands that are followed as bases.
-const MAX_NAMED_DIRECTORIES: usize = 32;
+/// Directories of a payload's commands that are followed as bases. With
+/// more, a relative schema path is taken for a disguise.
+const MAX_NAMED_DIRECTORIES: usize = 256;
 
-/// Words of a payload's commands that are tried as directories.
-const MAX_DIRECTORY_WORDS: usize = 1024;
+/// Words of a payload's commands that are tried as directories. With more,
+/// a relative schema path is taken for a disguise.
+const MAX_DIRECTORY_WORDS: usize = 4096;
+
+/// Directory entries looked at to find the directories a payload's commands
+/// name. With more, a relative schema path is taken for a disguise.
+const MAX_DIRECTORY_LOOKUPS: usize = 65_536;
+
+/// Directories looked into for the words of a payload's commands that end
+/// in the schema's name. With more, the schema is taken for a disguise.
+const MAX_SCHEMA_WORD_LOOKUPS: usize = 4096;
 
 impl SchemaLookup {
     /// The payload's commands.
@@ -746,9 +770,13 @@ impl SchemaLookup {
             let command = command.to_ascii_lowercase();
             for (start, _) in command.match_indices(&path) {
                 let before = &command[..start];
+                // The character may be longer than a byte (a no-break
+                // space).
                 let word_start = before
-                    .rfind(|c: char| c.is_whitespace() || "=<>;&|".contains(c))
-                    .map_or(0, |index| index + 1);
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| c.is_whitespace() || "=<>;&|".contains(*c))
+                    .map_or(0, |(index, c)| index + c.len_utf8());
                 let prefix = before[word_start..].replace(['"', '\'', '\\'], "");
                 if !prefix.is_empty() {
                     words.push(format!("{prefix}{path}"));
@@ -761,11 +789,12 @@ impl SchemaLookup {
         words
     }
 
-    /// The directories the payload's commands name, under each base and up
-    /// to two levels under each other (`cd apps && cd web`).
+    /// The directories the payload's commands name, under each base and
+    /// under each other (`cd apps && cd web`).
     fn named_directories(&mut self) -> &[std::path::PathBuf] {
         if self.named_directories.is_none() {
             let mut words = Vec::new();
+            let mut known = HashSet::new();
             let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
             let mut add = |word: &str| {
                 // `cd "$PWD/sub"`, `cd ~/project`: the directory behind the
@@ -788,7 +817,7 @@ impl SchemaLookup {
                 if !word.is_empty()
                     && word != "."
                     && words.len() < MAX_DIRECTORY_WORDS
-                    && !words.iter().any(|known| known == word)
+                    && known.insert(word.to_string())
                 {
                     words.push(word.to_string());
                 }
@@ -821,29 +850,1018 @@ impl SchemaLookup {
                     .split(|c: char| cut(c) || matches!(c, '"' | '\''))
                     .for_each(&mut add);
             }
+            // The same words as the shell splits and unquotes them, the
+            // directories a command changes to, and the words that end in
+            // the schema's name.
+            let mut named = schema_words::Named::default();
+            for command in self.commands().to_vec() {
+                schema_words::read(&command, 0, &mut named);
+            }
+            let toplevels = self.toplevels();
+            let home_directory = home.as_ref().ok().map(std::path::PathBuf::from);
+            let starts = |start: schema_words::Start, base: Option<&std::path::Path>| {
+                let mut starts = Vec::new();
+                match start {
+                    schema_words::Start::Current => {
+                        starts.extend(base.map(|base| base.to_path_buf()))
+                    }
+                    schema_words::Start::Root => starts.push(std::path::PathBuf::from("/")),
+                    schema_words::Start::Home => starts.extend(home_directory.clone()),
+                    // Where `git rev-parse --show-toplevel` leads from the
+                    // directory the command is in at that point.
+                    schema_words::Start::Toplevel => {
+                        starts.extend(base.map(|base| base.to_path_buf()));
+                        starts.extend(toplevels.iter().cloned());
+                    }
+                }
+                starts
+            };
+            let mut cut = named.too_many || words.len() >= MAX_DIRECTORY_WORDS;
+            for (start, path) in &named.literal {
+                let mut spelled = Vec::new();
+                match start {
+                    schema_words::Start::Current => spelled.push(path.clone()),
+                    _ => spelled.extend(
+                        starts(*start, None)
+                            .iter()
+                            .map(|from| from.join(path).to_string_lossy().into_owned()),
+                    ),
+                }
+                if *start == schema_words::Start::Toplevel {
+                    spelled.push(path.clone());
+                }
+                for word in spelled {
+                    if word.is_empty() || known.contains(&word) {
+                        continue;
+                    }
+                    if words.len() >= MAX_DIRECTORY_WORDS {
+                        cut = true;
+                        break;
+                    }
+                    known.insert(word.clone());
+                    words.push(word);
+                }
+            }
+
+            // Every directory a word names under a base, and under each
+            // directory found that way (`cd a && cd b && cd c && …`). One
+            // directory under two names is followed once.
+            let canonical = |directory: &std::path::Path| {
+                std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf())
+            };
+            let mut seen = self
+                .bases
+                .iter()
+                .map(|base| canonical(base))
+                .collect::<HashSet<_>>();
             let mut found = Vec::<std::path::PathBuf>::new();
             let mut level = self.bases.clone();
-            for _ in 0..3 {
+            let mut lookups = 0usize;
+            let mut first_level = true;
+            'levels: while !level.is_empty() {
                 let mut next = Vec::new();
                 for base in &level {
+                    let mut candidates = Vec::new();
                     for word in &words {
-                        let directory = base.join(word);
-                        if found.len() + next.len() < MAX_NAMED_DIRECTORIES
-                            && !self.bases.contains(&directory)
-                            && !found.contains(&directory)
-                            && !next.contains(&directory)
-                            && directory.is_dir()
-                        {
-                            next.push(directory);
+                        lookups += 1;
+                        if lookups > MAX_DIRECTORY_LOOKUPS {
+                            cut = true;
+                            break 'levels;
                         }
+                        let directory = base.join(word);
+                        if directory.is_dir() {
+                            candidates.push(directory);
+                        }
+                    }
+                    for (start, components) in &named.patterns {
+                        // A pattern that starts at a fixed place leads to
+                        // the same directories from every base.
+                        let fixed =
+                            matches!(start, schema_words::Start::Root | schema_words::Start::Home);
+                        if fixed && !first_level {
+                            continue;
+                        }
+                        for from in starts(*start, Some(base)) {
+                            let complete = schema_words::matching(
+                                &from,
+                                components,
+                                &mut lookups,
+                                MAX_DIRECTORY_LOOKUPS,
+                                &mut candidates,
+                            );
+                            if !complete {
+                                cut = true;
+                                break 'levels;
+                            }
+                        }
+                    }
+                    first_level = false;
+                    for directory in candidates {
+                        if !seen.insert(canonical(&directory)) {
+                            continue;
+                        }
+                        if found.len() + next.len() >= MAX_NAMED_DIRECTORIES {
+                            cut = true;
+                            found.extend(next);
+                            break 'levels;
+                        }
+                        next.push(directory);
                     }
                 }
                 found.extend(next.iter().cloned());
                 level = next;
             }
+            self.directory_unknown = named.unknown || cut;
+            self.schema_directories = named.schema_directories;
+            self.schema_word_unknown = named.schema_unknown;
             self.named_directories = Some(found);
         }
         self.named_directories.as_deref().unwrap_or_default()
+    }
+
+    /// The top directories of the Git worktrees the bases are in.
+    fn toplevels(&self) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for base in &self.bases {
+            let base = std::fs::canonicalize(base).unwrap_or_else(|_| base.clone());
+            if let Some(top) = base
+                .ancestors()
+                .find(|directory| directory.join(".git").exists())
+                && !found.iter().any(|known| known == top)
+            {
+                found.push(top.to_path_buf());
+            }
+        }
+        found
+    }
+
+    /// True when a word of the payload's commands ends in the schema's name
+    /// and the directory in front of that name, as the shell reads the
+    /// word, holds a disguise or cannot be worked out. So does a directory
+    /// that only a part of the word names: behind an option letter
+    /// (`-asub/.env.schema`), an `@`, a `=`, a `:` or a comma. The path the
+    /// guard judges is cut out of the command in ways the shell does not
+    /// cut it (at a no-break space, at a backslash, at a quote), so the
+    /// word is looked up as well.
+    fn schema_word_is_disguised(&mut self) -> bool {
+        if let Some(verdict) = self.schema_word_verdict {
+            return verdict;
+        }
+        let mut roots = self.bases.clone();
+        for named in self.named_directories().to_vec() {
+            if std::fs::read_dir(&named).is_ok() || std::fs::metadata(named.join(".")).is_ok() {
+                roots.push(named);
+            }
+        }
+        let toplevels = self.toplevels();
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from);
+        let mut lookups = 0usize;
+        let mut verdict = self.schema_word_unknown;
+        'words: for (start, directory) in &self.schema_directories {
+            let directory = std::path::Path::new(directory);
+            let mut under = Vec::new();
+            match start {
+                schema_words::Start::Current => under.extend(roots.iter().cloned()),
+                schema_words::Start::Root => under.push(std::path::PathBuf::from("/")),
+                schema_words::Start::Home => match &home {
+                    Some(home) => under.push(home.clone()),
+                    None => verdict = true,
+                },
+                schema_words::Start::Toplevel => {
+                    under.extend(roots.iter().cloned());
+                    under.extend(toplevels.iter().cloned());
+                }
+            }
+            for root in &under {
+                lookups += 1;
+                if verdict
+                    || lookups > MAX_SCHEMA_WORD_LOOKUPS
+                    || schema_disguised_under(root, directory)
+                {
+                    verdict = true;
+                    break 'words;
+                }
+            }
+        }
+        self.schema_word_verdict = Some(verdict);
+        verdict
+    }
+}
+
+/// The words of a payload's commands as the shell splits and unquotes them,
+/// as far as the `.env.schema` lookup needs them: the directories a command
+/// names or changes to, and the words that end in the schema's name.
+///
+/// The text is read flat: a heredoc body and a comment are read as command
+/// text too, and a quoted word that holds blanks is read once more as the
+/// command it may be (`bash -c "cd sub && …"`), as is the body of a command
+/// substitution. That finds more directories than the command uses, not
+/// fewer.
+mod schema_words {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    /// One part of a shell word, by how the shell takes it.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) enum Part {
+        /// A character that stands for itself, quoted or not.
+        Text(char),
+        /// An unquoted `*`, `?`, `[`, `]`, `{`, `}` or `,`.
+        Pattern(char),
+        /// An unquoted `~` at the start of the word.
+        Tilde,
+        /// A `$…` or backtick expansion, or a `$'…'` string with an escape
+        /// in it, as written.
+        Expansion(String),
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub(super) enum Token {
+        Word {
+            parts: Vec<Part>,
+            quoted: bool,
+        },
+        /// An operator or a line break: a command may start behind it.
+        Separator,
+    }
+
+    /// Splits `command` at the blanks and operators the shell splits it at
+    /// (a space, a tab, a line break; not a no-break or an ideographic
+    /// space) and takes quotes and backslashes off the way it does.
+    pub(super) fn tokens(command: &str) -> Vec<Token> {
+        let chars = command.chars().collect::<Vec<_>>();
+        let mut tokens = Vec::new();
+        let mut parts = Vec::new();
+        let mut quoted = false;
+        // A word is being read; an empty quoted one is a word too.
+        let mut open = false;
+        let mut index = 0;
+        while index < chars.len() {
+            let ch = chars[index];
+            let next = chars.get(index + 1).copied();
+            let mut ends_word = false;
+            match ch {
+                '\\' => {
+                    match next {
+                        // An escaped line break joins the lines.
+                        Some('\n') => {}
+                        Some(escaped) => {
+                            parts.push(Part::Text(escaped));
+                            open = true;
+                        }
+                        None => {
+                            parts.push(Part::Text('\\'));
+                            open = true;
+                        }
+                    }
+                    index += 2;
+                }
+                '\'' => {
+                    open = true;
+                    quoted = true;
+                    index += 1;
+                    while let Some(inner) = chars.get(index).copied() {
+                        index += 1;
+                        if inner == '\'' {
+                            break;
+                        }
+                        parts.push(Part::Text(inner));
+                    }
+                }
+                '"' => {
+                    open = true;
+                    quoted = true;
+                    index += 1;
+                    while let Some(inner) = chars.get(index).copied() {
+                        match inner {
+                            '"' => {
+                                index += 1;
+                                break;
+                            }
+                            '\\' => {
+                                match chars.get(index + 1).copied() {
+                                    Some('\n') => {}
+                                    Some(escaped @ ('"' | '\\' | '$' | '`')) => {
+                                        parts.push(Part::Text(escaped));
+                                    }
+                                    Some(other) => {
+                                        parts.push(Part::Text('\\'));
+                                        parts.push(Part::Text(other));
+                                    }
+                                    None => parts.push(Part::Text('\\')),
+                                }
+                                index += 2;
+                            }
+                            '$' | '`' => index = expansion(&chars, index, &mut parts),
+                            _ => {
+                                parts.push(Part::Text(inner));
+                                index += 1;
+                            }
+                        }
+                    }
+                }
+                '$' if next == Some('\'') => {
+                    open = true;
+                    quoted = true;
+                    let start = index;
+                    index += 2;
+                    let mut escapes = false;
+                    let mut text = Vec::new();
+                    while let Some(inner) = chars.get(index).copied() {
+                        index += 1;
+                        match inner {
+                            '\'' => break,
+                            '\\' => {
+                                escapes = true;
+                                index += 1;
+                            }
+                            _ => text.push(Part::Text(inner)),
+                        }
+                    }
+                    if escapes {
+                        // What the escapes stand for is not worked out.
+                        let end = index.min(chars.len());
+                        parts.push(Part::Expansion(chars[start..end].iter().collect()));
+                    } else {
+                        parts.extend(text);
+                    }
+                }
+                // `$"…"` is a double-quoted string.
+                '$' if next == Some('"') => index += 1,
+                '$' | '`' => {
+                    open = true;
+                    index = expansion(&chars, index, &mut parts);
+                }
+                ' ' | '\t' => {
+                    ends_word = true;
+                    index += 1;
+                }
+                '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' => {
+                    ends_word = true;
+                    index += 1;
+                }
+                '*' | '?' | '[' | ']' | '{' | '}' | ',' => {
+                    parts.push(Part::Pattern(ch));
+                    open = true;
+                    index += 1;
+                }
+                '~' if !open => {
+                    parts.push(Part::Tilde);
+                    open = true;
+                    index += 1;
+                }
+                _ => {
+                    parts.push(Part::Text(ch));
+                    open = true;
+                    index += 1;
+                }
+            }
+            if ends_word {
+                if open {
+                    tokens.push(Token::Word {
+                        parts: std::mem::take(&mut parts),
+                        quoted,
+                    });
+                }
+                open = false;
+                quoted = false;
+                if !matches!(ch, ' ' | '\t') {
+                    tokens.push(Token::Separator);
+                }
+            }
+        }
+        if open {
+            tokens.push(Token::Word { parts, quoted });
+        }
+        tokens
+    }
+
+    /// Reads the expansion that starts at `start` (a `$` or a backtick) and
+    /// returns where it ends. A `$` that starts none is text.
+    fn expansion(chars: &[char], start: usize, parts: &mut Vec<Part>) -> usize {
+        let name_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+        let end = match (chars[start], chars.get(start + 1).copied()) {
+            ('`', _) => {
+                let mut end = start + 1;
+                while end < chars.len() && chars[end] != '`' {
+                    end += if chars[end] == '\\' { 2 } else { 1 };
+                }
+                end + 1
+            }
+            ('$', Some(opening @ ('(' | '{'))) => {
+                let closing = if opening == '(' { ')' } else { '}' };
+                let mut depth = 0usize;
+                let mut end = start + 1;
+                while end < chars.len() {
+                    if chars[end] == '\\' {
+                        end += 2;
+                        continue;
+                    }
+                    if chars[end] == opening {
+                        depth += 1;
+                    } else if chars[end] == closing {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    end += 1;
+                }
+                end + 1
+            }
+            ('$', Some(digit)) if digit.is_ascii_digit() => start + 2,
+            ('$', Some(first)) if name_char(first) => {
+                let mut end = start + 1;
+                while end < chars.len() && name_char(chars[end]) {
+                    end += 1;
+                }
+                end
+            }
+            ('$', Some('?' | '$' | '!' | '#' | '@' | '*' | '-')) => start + 2,
+            (other, _) => {
+                parts.push(Part::Text(other));
+                return start + 1;
+            }
+        };
+        let end = end.min(chars.len());
+        parts.push(Part::Expansion(chars[start..end].iter().collect()));
+        end
+    }
+
+    /// The word's characters, with an expansion as it is written.
+    pub(super) fn text(parts: &[Part]) -> String {
+        let mut text = String::new();
+        for part in parts {
+            match part {
+                Part::Text(ch) | Part::Pattern(ch) => text.push(*ch),
+                Part::Tilde => text.push('~'),
+                Part::Expansion(raw) => text.push_str(raw),
+            }
+        }
+        text
+    }
+
+    /// Where a directory path starts.
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub(super) enum Start {
+        /// In the directory the command is in.
+        Current,
+        /// At `/`.
+        Root,
+        /// In the home directory (`~`, `$HOME`).
+        Home,
+        /// At the top of the Git worktree
+        /// (`$(git rev-parse --show-toplevel)`).
+        Toplevel,
+    }
+
+    /// One character of a path component that may be a pattern.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) enum Glyph {
+        Is(char),
+        /// `?`, and a bracket expression: which characters it stands for is
+        /// not worked out.
+        One,
+        /// `*`, and a brace list: its alternatives are not worked out.
+        Any,
+    }
+
+    /// The expansions that stand for a directory the lookup knows.
+    fn known_start(raw: &str) -> Option<Start> {
+        match raw {
+            "$PWD"
+            | "${PWD}"
+            | "$(pwd)"
+            | "`pwd`"
+            | "$(pwd -P)"
+            | "$(pwd -L)"
+            | "`pwd -P`"
+            | "`pwd -L`"
+            | "$CLAUDE_PROJECT_DIR"
+            | "${CLAUDE_PROJECT_DIR}" => Some(Start::Current),
+            "$HOME" | "${HOME}" => Some(Start::Home),
+            "$(git rev-parse --show-toplevel)" | "`git rev-parse --show-toplevel`" => {
+                Some(Start::Toplevel)
+            }
+            _ => None,
+        }
+    }
+
+    /// Where the word leads when it is taken for a directory: where the
+    /// path starts, and its components. `None` when only the shell can work
+    /// that out: another variable or substitution, another user's home
+    /// (`~name`), the directory before (`~-`), a brace list with a `/` in
+    /// it.
+    pub(super) fn directory(parts: &[Part]) -> Option<(Start, Vec<Vec<Glyph>>)> {
+        let ends_name = |part: Option<&Part>| matches!(part, None | Some(Part::Text('/')));
+        let (start, rest) = match parts.first() {
+            Some(Part::Tilde) => {
+                let name = parts[1..]
+                    .iter()
+                    .map_while(|part| match part {
+                        Part::Text(ch) | Part::Pattern(ch) if *ch != '/' => Some(*ch),
+                        _ => None,
+                    })
+                    .collect::<String>();
+                let rest = &parts[1 + name.chars().count()..];
+                if !ends_name(rest.first()) {
+                    return None;
+                }
+                match name.as_str() {
+                    "" => (Start::Home, rest),
+                    "+" => (Start::Current, rest),
+                    _ => return None,
+                }
+            }
+            Some(Part::Expansion(raw)) => {
+                if !ends_name(parts.get(1)) {
+                    return None;
+                }
+                (known_start(raw)?, &parts[1..])
+            }
+            Some(Part::Text('/')) => (Start::Root, parts),
+            _ => (Start::Current, parts),
+        };
+        let mut components = vec![Vec::new()];
+        let mut index = 0;
+        while index < rest.len() {
+            let glyph = match &rest[index] {
+                Part::Expansion(_) | Part::Tilde => return None,
+                Part::Text('/') => {
+                    components.push(Vec::new());
+                    index += 1;
+                    continue;
+                }
+                Part::Text(ch) => Glyph::Is(*ch),
+                Part::Pattern('*') => Glyph::Any,
+                Part::Pattern('?') => Glyph::One,
+                Part::Pattern('[') => {
+                    // The closing bracket, with at least one character in
+                    // between, in the same component.
+                    let closing = rest.get(index + 2..).and_then(|behind| {
+                        behind
+                            .iter()
+                            .take_while(|part| !matches!(part, Part::Text('/')))
+                            .position(|part| *part == Part::Pattern(']'))
+                    });
+                    match closing {
+                        Some(offset) => {
+                            index += 2 + offset;
+                            Glyph::One
+                        }
+                        None => Glyph::Is('['),
+                    }
+                }
+                Part::Pattern('{') => {
+                    let mut depth = 0usize;
+                    let mut closing = None;
+                    let mut list = false;
+                    for (offset, part) in rest[index..].iter().enumerate() {
+                        match part {
+                            Part::Pattern('{') => depth += 1,
+                            Part::Pattern('}') => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    closing = Some(index + offset);
+                                    break;
+                                }
+                            }
+                            Part::Pattern(',') if depth == 1 => list = true,
+                            _ => {}
+                        }
+                    }
+                    match closing {
+                        Some(closing) if list || text(&rest[index + 1..closing]).contains("..") => {
+                            let inside = &rest[index + 1..closing];
+                            if inside
+                                .iter()
+                                .any(|part| matches!(part, Part::Text('/') | Part::Expansion(_)))
+                            {
+                                return None;
+                            }
+                            index = closing;
+                            Glyph::Any
+                        }
+                        _ => Glyph::Is('{'),
+                    }
+                }
+                Part::Pattern(ch) => Glyph::Is(*ch),
+            };
+            if let Some(component) = components.last_mut() {
+                component.push(glyph);
+            }
+            index += 1;
+        }
+        components.retain(|component| !component.is_empty());
+        Some((start, components))
+    }
+
+    /// The component when it is no pattern.
+    fn literal_component(component: &[Glyph]) -> Option<String> {
+        component
+            .iter()
+            .map(|glyph| match glyph {
+                Glyph::Is(ch) => Some(*ch),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The path when none of its components is a pattern.
+    pub(super) fn literal(components: &[Vec<Glyph>]) -> Option<String> {
+        let names = components
+            .iter()
+            .map(|component| literal_component(component))
+            .collect::<Option<Vec<_>>>()?;
+        Some(names.join("/"))
+    }
+
+    /// True when `name` matches the pattern.
+    fn matches(pattern: &[Glyph], name: &[char]) -> bool {
+        // Where the last `*` stands, and the name behind what it took.
+        let mut retry = None;
+        let (mut at, mut read) = (0, 0);
+        while read < name.len() {
+            match pattern.get(at) {
+                Some(Glyph::Any) => {
+                    retry = Some((at, read));
+                    at += 1;
+                }
+                Some(Glyph::One) => {
+                    at += 1;
+                    read += 1;
+                }
+                Some(Glyph::Is(ch)) if *ch == name[read] => {
+                    at += 1;
+                    read += 1;
+                }
+                _ => match retry {
+                    Some((star, taken)) => {
+                        retry = Some((star, taken + 1));
+                        at = star + 1;
+                        read = taken + 1;
+                    }
+                    None => return false,
+                },
+            }
+        }
+        pattern[at..].iter().all(|glyph| *glyph == Glyph::Any)
+    }
+
+    /// Adds the directories the pattern matches under `from`. False when
+    /// they cannot all be found: a directory on the way cannot be listed,
+    /// or more than `limit` entries were looked at.
+    pub(super) fn matching(
+        from: &Path,
+        components: &[Vec<Glyph>],
+        lookups: &mut usize,
+        limit: usize,
+        found: &mut Vec<PathBuf>,
+    ) -> bool {
+        use std::io::ErrorKind;
+        let mut directories = vec![from.to_path_buf()];
+        for component in components {
+            let mut next = Vec::new();
+            match literal_component(component) {
+                Some(name) => {
+                    next.extend(directories.iter().map(|directory| directory.join(&name)))
+                }
+                None => {
+                    for directory in &directories {
+                        let entries = match std::fs::read_dir(directory) {
+                            Ok(entries) => entries,
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    ErrorKind::NotFound | ErrorKind::NotADirectory
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => return false,
+                        };
+                        for entry in entries.flatten() {
+                            *lookups += 1;
+                            if *lookups > limit {
+                                return false;
+                            }
+                            let name = entry.file_name();
+                            let name = name.to_string_lossy().chars().collect::<Vec<_>>();
+                            if matches(component, &name) {
+                                next.push(entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+            directories = next;
+        }
+        found.extend(
+            directories
+                .into_iter()
+                .filter(|directory| directory.is_dir()),
+        );
+        true
+    }
+
+    /// Quoted words and command substitutions that are read as a command,
+    /// one inside the other.
+    const MAX_NESTED_DEPTH: usize = 4;
+
+    /// Directory patterns of one payload that are followed.
+    const MAX_PATTERNS: usize = 64;
+
+    /// What the commands of a payload name.
+    #[derive(Default)]
+    pub(super) struct Named {
+        /// Directories that are written out, by where they start.
+        pub(super) literal: Vec<(Start, String)>,
+        /// Directories a command changes to that are spelled as a pattern.
+        pub(super) patterns: Vec<(Start, Vec<Vec<Glyph>>)>,
+        /// A command changes to a directory only the shell can work out.
+        pub(super) unknown: bool,
+        /// The directories in front of the schema's name in the words that
+        /// end in it.
+        pub(super) schema_directories: Vec<(Start, String)>,
+        /// One of those words holds a directory only the shell can work
+        /// out, or one spelled as a pattern.
+        pub(super) schema_unknown: bool,
+        /// More of any of these than are kept.
+        pub(super) too_many: bool,
+        seen: HashSet<(Start, String)>,
+        seen_schema_directories: HashSet<(Start, String)>,
+    }
+
+    impl Named {
+        /// Notes the word as a directory a command may name, and as a
+        /// schema path.
+        fn note(&mut self, parts: &[Part]) {
+            if let Some((start, components)) = directory(parts)
+                && let Some(path) = literal(&components)
+            {
+                self.add_literal(start, path);
+            }
+            // A word that ends in `/.env.schema`, quoted or not.
+            let name = super::DOTENV_SCHEMA_FILE;
+            let cut = parts.len().saturating_sub(name.len() + 1);
+            let ends_in_name = parts.len() > name.len()
+                && parts[cut..]
+                    .iter()
+                    .zip("/".chars().chain(name.chars()))
+                    .all(|(part, ch)| matches!(part, Part::Text(found) if found.eq_ignore_ascii_case(&ch)));
+            if ends_in_name {
+                let (directories, worked_out) = schema_directories(&parts[..cut]);
+                self.schema_unknown |= !worked_out;
+                for directory in directories {
+                    if !self.seen_schema_directories.insert(directory.clone()) {
+                        continue;
+                    }
+                    if self.schema_directories.len() >= super::MAX_SCHEMA_PATHS {
+                        self.schema_unknown = true;
+                    } else {
+                        self.schema_directories.push(directory);
+                    }
+                }
+            }
+        }
+
+        fn add_literal(&mut self, start: Start, path: String) {
+            if self.seen.insert((start, path.clone())) {
+                if self.literal.len() >= super::MAX_DIRECTORY_WORDS {
+                    self.too_many = true;
+                } else {
+                    self.literal.push((start, path));
+                }
+            }
+        }
+
+        /// Notes the word as the directory a command changes to. False when
+        /// only the shell can work out where it leads.
+        fn change_to(&mut self, parts: &[Part], or_unknown: bool) -> bool {
+            // `cd -` goes back to a directory the lookup has not seen.
+            if or_unknown && parts == [Part::Text('-')] {
+                self.unknown = true;
+                return false;
+            }
+            match directory(parts) {
+                None => {
+                    self.unknown |= or_unknown;
+                    return false;
+                }
+                Some((start, components)) => match literal(&components) {
+                    Some(path) => self.add_literal(start, path),
+                    None if self.patterns.contains(&(start, components.clone())) => {}
+                    None if self.patterns.len() >= MAX_PATTERNS => self.too_many = true,
+                    None => self.patterns.push((start, components)),
+                },
+            }
+            true
+        }
+    }
+
+    /// Words a command may stand behind.
+    const COMMAND_PREFIXES: &[&str] = &[
+        "builtin",
+        "command",
+        "eval",
+        "exec",
+        "time",
+        "then",
+        "do",
+        "else",
+        "elif",
+        "if",
+        "while",
+        "until",
+        "{",
+        "!",
+        "noglob",
+        "nocorrect",
+    ];
+
+    /// True for `NAME=value` in front of a command.
+    fn assignment(word: &str) -> bool {
+        let name = word.split('=').next().unwrap_or_default();
+        word.contains('=')
+            && !name.is_empty()
+            && !name.starts_with(|ch: char| ch.is_ascii_digit())
+            && name
+                .trim_end_matches('+')
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    }
+
+    /// True when a word of the same simple command (up to the next operator
+    /// or line break) names the schema by a path that is not absolute:
+    /// `env -C "$dir" cat .env.schema`, `env -C "$dir" sh -c 'cat .env.schema'`.
+    fn schema_behind(tokens: &[Token]) -> bool {
+        tokens
+            .iter()
+            .map_while(|token| match token {
+                Token::Word { parts, .. } => Some(text(parts)),
+                Token::Separator => None,
+            })
+            .any(|word| {
+                !word.starts_with('/')
+                    && word
+                        .to_ascii_lowercase()
+                        .contains(super::DOTENV_SCHEMA_FILE)
+            })
+    }
+
+    /// Reads the words of `command` into `named`.
+    pub(super) fn read(command: &str, depth: usize, named: &mut Named) {
+        let tokens = tokens(command);
+        let mut command_start = true;
+        for (index, token) in tokens.iter().enumerate() {
+            let Token::Word { parts, quoted } = token else {
+                command_start = true;
+                continue;
+            };
+            let word = text(parts);
+            // The commands inside the word: a quoted string that may be
+            // one (`bash -c "cd sub && …"`), and each command substitution.
+            let mut inside = Vec::new();
+            if *quoted && word.contains([' ', '\t', '\n', ';', '&', '|']) {
+                inside.push(word.as_str());
+            }
+            for part in parts {
+                let Part::Expansion(raw) = part else {
+                    continue;
+                };
+                let body = raw
+                    .strip_prefix("$(")
+                    .map(|body| body.strip_suffix(')').unwrap_or(body))
+                    .or_else(|| {
+                        raw.strip_prefix('`')
+                            .map(|body| body.strip_suffix('`').unwrap_or(body))
+                    });
+                inside.extend(body);
+            }
+            for command in inside {
+                if depth < MAX_NESTED_DEPTH {
+                    read(command, depth + 1, named);
+                } else {
+                    // Deeper than is read: a `cd` in there is not seen.
+                    named.too_many = true;
+                }
+            }
+            named.note(parts);
+            let behind = |skip: usize| match tokens.get(index + skip) {
+                Some(Token::Word { parts, .. }) => Some(parts),
+                _ => None,
+            };
+            if command_start && matches!(word.as_str(), "cd" | "pushd" | "chdir") {
+                // The options a `cd` takes in front of the directory.
+                let option = |parts: &[Part]| {
+                    let word = text(parts);
+                    word == "--"
+                        || (word.len() > 1
+                            && word.starts_with('-')
+                            && word[1..].chars().all(|ch| "LPe@".contains(ch)))
+                };
+                let mut skip = 1;
+                while behind(skip).is_some_and(|parts| option(parts)) {
+                    skip += 1;
+                }
+                match behind(skip) {
+                    Some(target) => {
+                        named.change_to(target, true);
+                    }
+                    // A bare `cd` goes home.
+                    None if word != "pushd" => named.add_literal(Start::Home, String::new()),
+                    None => {}
+                }
+            } else if matches!(word.as_str(), "-C" | "--chdir" | "--directory" | "--cwd") {
+                // The directory a program is told to work in (`git -C`,
+                // `env -C`, `make -C`). The option changes the directory of
+                // that program only, so one that cannot be worked out counts
+                // only when the same program is handed the schema.
+                if let Some(target) = behind(1)
+                    && !named.change_to(target, false)
+                    && schema_behind(&tokens[index + 1..])
+                {
+                    named.unknown = true;
+                }
+            } else if let Some(option) = ["--chdir=", "--directory=", "--cwd=", "-C"]
+                .iter()
+                .find(|option| word.starts_with(**option))
+                && parts
+                    .get(..option.len())
+                    .is_some_and(|glued| glued.iter().all(|part| matches!(part, Part::Text(_))))
+                && !named.change_to(&parts[option.len()..], false)
+                && schema_behind(&tokens[index + 1..])
+            {
+                named.unknown = true;
+            }
+            command_start = command_start
+                && (COMMAND_PREFIXES.contains(&word.as_str())
+                    || word.starts_with('-')
+                    || assignment(&word));
+        }
+    }
+
+    /// The directories a word may name in front of the schema's name, given
+    /// the parts in front of the `/` of that name: the whole of them, and
+    /// what stands behind an option letter, an `@`, a `=`, a `:` or a comma
+    /// (`-asub`, `--file=sub`, `HEAD:sub`). False when the shell alone can
+    /// work out where the word leads: it holds a variable or a substitution
+    /// that is not one for a directory the lookup knows, or a directory
+    /// spelled as a pattern.
+    pub(super) fn schema_directories(before: &[Part]) -> (Vec<(Start, String)>, bool) {
+        const MAX_GLUED: usize = 32;
+        let option = before.first() == Some(&Part::Text('-'));
+        // Where the letters of an option end.
+        let letters = before
+            .iter()
+            .position(|part| matches!(part, Part::Text('/') | Part::Expansion(_)))
+            .unwrap_or(before.len());
+        // The first part that the shell replaces.
+        let replaced = before
+            .iter()
+            .position(|part| matches!(part, Part::Expansion(_) | Part::Tilde));
+        let mut worked_out = replaced.is_none();
+        // A brace list with a `/` in it (`-a{x,sub/dir}/.env.schema`): the
+        // words the shell makes of it are not worked out.
+        if replaced.is_none() && directory(before).is_none() {
+            return (Vec::new(), false);
+        }
+        let mut found = Vec::new();
+        for start in 0..=before.len() {
+            let glued = start == 0
+                || matches!(
+                    before[start - 1],
+                    Part::Text('=' | '@' | ':' | ',') | Part::Pattern(',')
+                )
+                || (option && start <= letters);
+            if !glued {
+                continue;
+            }
+            let Some((from, components)) = directory(&before[start..]) else {
+                continue;
+            };
+            let from = match (from, start < before.len()) {
+                // Nothing left in front of the `/` of the name: the root.
+                (Start::Current, false) => Start::Root,
+                (from, _) => from,
+            };
+            match literal(&components) {
+                Some(path) => {
+                    if replaced == Some(start) {
+                        worked_out = true;
+                    }
+                    let directory = (from, path);
+                    if found.len() < MAX_GLUED && !found.contains(&directory) {
+                        found.push(directory);
+                    }
+                }
+                // A pattern the shell matches against the disk.
+                None => return (found, false),
+            }
+        }
+        (found, worked_out)
     }
 }
 
@@ -8880,7 +9898,8 @@ fn schema_named_path_is_disguise(path: &str) -> bool {
         if lookup.verdicts.len() >= MAX_SCHEMA_PATHS {
             return true;
         }
-        let verdict = schema_parent_is_disguised(&mut lookup, parent);
+        let verdict =
+            schema_parent_is_disguised(&mut lookup, parent) || lookup.schema_word_is_disguised();
         lookup.verdicts.insert(slash.clone(), verdict);
         verdict
     })
@@ -8960,11 +9979,18 @@ fn schema_parent_is_disguised_at(lookup: &mut SchemaLookup, parent: &str, depth:
         roots.push(std::path::PathBuf::from("."));
     } else {
         roots.extend(lookup.bases.iter().cloned());
+        let named_directories = lookup.named_directories().to_vec();
+        // The command changes to a directory that cannot be told from its
+        // text, or names more directories than are followed: the path may
+        // lead anywhere.
+        if lookup.directory_unknown {
+            return true;
+        }
         // A directory the command only names is looked into where it can be
         // entered: its entries can then be opened, listed or not. One that
         // cannot be entered is not where the command reads
         // (`ls /root; cat .env.schema`).
-        for named in lookup.named_directories().to_vec() {
+        for named in named_directories {
             if std::fs::read_dir(&named).is_ok() || std::fs::metadata(named.join(".")).is_ok() {
                 roots.push(named);
             }
@@ -12337,20 +13363,72 @@ mod tests {
         ] {
             assert_eq!(category(&bash_payload(command)), None, "{command}");
         }
-        // Not followed: a directory the command changes to that only the
-        // shell can work out. The schema is then looked up where the command
-        // was started, which is the documented limit of the lookup.
+        // A directory the command changes to that the shell works out. One
+        // that stands for the working directory or the top of the worktree
+        // is followed, and a pattern is matched against what is on disk.
+        // Behind any other variable or substitution a relative path may
+        // lead anywhere, the real schema included.
         for command in [
             "cd $(pwd -P)/sub && cat .env.schema",
             "cd \"$(git rev-parse --show-toplevel)/sub\" && cat .env.schema",
-            "cd $ROOT/sub; cat .env.schema",
-            "cd \"${ROOT}/sub\" && cat .env.schema",
+            "cd ~+/sub && cat .env.schema",
             "cd su* && cat .env.schema",
             "cd s?b; cat .env.schema",
             "cd [s]ub && cat .env.schema",
+            "cd {sub,} && cat .env.schema",
+            "cd s{u,x}b && cat .env.schema",
+            "cd */ && cat .env.schema",
+            "bash -c 'cd su* && cat .env.schema'",
+            "echo \"$(cd su* && cat .env.schema)\"",
+            "x=`cd s?b && cat .env.schema`",
+            "x=$(cd \"$dir\" && cat .env.schema)",
+            "git -C su* diff --no-index /dev/null .env.schema",
+            "env --chdir=s?b cat .env.schema",
+            "cd $ROOT/sub; cat .env.schema",
+            "cd \"${ROOT}/sub\" && cat .env.schema",
+            "cd \"$dir\" && cat .env.schema",
+            "cd \"$dir\" && cat clean/.env.schema",
+            "cd $(mktemp -d) && cat .env.schema",
+            "cd ~other && cat .env.schema",
+            "cd - && cat .env.schema",
+            "cd $'s\\x75b' && cat .env.schema",
+            "sh -c 'cd $d && cat .env.schema'",
+            "f() { cd \"$1\"; }; f sub; cat .env.schema",
+            "command -p cd $d; cat .env.schema",
+            "X=1 cd $d; cat .env.schema",
+            "if true; then cd $d; fi; cat .env.schema",
+            // A program that is told where to work and handed the schema.
+            "env -C \"$dir\" cat .env.schema",
+            "env --chdir=$ROOT/sub sed -n p .env.schema",
+            "env --chdir \"$dir\" cat .env.schema",
+            "env -C {sub/.,} cat .env.schema",
+            "env -C \"$dir\" sh -c 'cat .env.schema'",
+            "tar -C \"$tmp\" -cf - .env.schema | tar -tf -",
+        ] {
+            assert_eq!(
+                category(&bash_payload(command)),
+                Some("secret_dump_command"),
+                "{command}"
+            );
+        }
+        // No command changes to a directory that cannot be told: a `cd`
+        // that is an argument or part of a message, a directory handed to
+        // one program, and a schema named by its absolute path.
+        for command in [
+            "echo cd $dir; cat .env.schema",
+            "git commit -m \"fix: cd $dir handling\" && cat .env.schema",
+            "tar -C \"$tmp\" -xf a.tgz; cat .env.schema",
+            "git -C \"$repo\" status; cat clean/.env.schema",
+            "git -C \"$repo\" status && cat .env.schema",
+            "make -C \"$dir\" build | tee log; cat .env.schema",
+            "cd cl* && cat .env.schema",
+            "cd c{lean,} && cat .env.schema",
+            "mkdir -p made && cd made && printf 'A=\\n' > .env.schema && cat .env.schema",
         ] {
             assert_eq!(category(&bash_payload(command)), None, "{command}");
         }
+        let absolute = format!("cd \"$dir\" && cat {}/clean/.env.schema", root.display());
+        assert_eq!(category(&bash_payload(&absolute)), None);
         // An absolute path in quotes, in front of the name.
         let quoted = |directory: &str| {
             bash_payload(&format!(
@@ -12404,6 +13482,273 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(category(&bash_payload(&command)), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dotenv_schema_disguise_is_found_however_the_directory_is_spelled() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let category = |command: &str| {
+            detect_dangerous_action_in(&bash_payload(command), &ActionGuardConfig::default(), root)
+                .unwrap()
+                .map(|matched| matched.category)
+        };
+        std::fs::write(root.join(".env"), "DB_PASSWORD=correct-horse\n").unwrap();
+        std::fs::write(root.join(".env.schema"), "APP_ENV=development\n").unwrap();
+        std::fs::create_dir(root.join("clean")).unwrap();
+        std::fs::write(root.join("clean/.env.schema"), "APP_ENV=development\n").unwrap();
+        // Each of these directories holds a `.env.schema` that is a link to
+        // the real `.env`.
+        for directory in [
+            "sub",
+            "d1/d2/d3/d4",
+            "e1/e2/e3/e4/e5/e6",
+            "a\u{3000}b",
+            "a\u{a0}b",
+            "x=y",
+            "b\\s",
+            "~",
+            "q\"t",
+        ] {
+            let directory = root.join(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::os::unix::fs::symlink(root.join(".env"), directory.join(".env.schema")).unwrap();
+        }
+        let many = (0..40)
+            .map(|index| format!("n{index:02}"))
+            .collect::<Vec<_>>();
+        for directory in &many {
+            std::fs::create_dir(root.join(directory)).unwrap();
+        }
+        let many = many.join(" ");
+
+        let denied = [
+            // A chain of directories, however long.
+            "cd d1 && cd d2 && cd d3 && cd d4 && cat .env.schema".to_string(),
+            "cd e1 && cd e2 && cd e3 && cd e4 && cd e5 && cd e6 && cat .env.schema".to_string(),
+            // Many directories named in front.
+            format!("ls {many}; cd sub && cat .env.schema"),
+            // A line break inside the word, escaped.
+            "cd s\\\nub && cat .env.schema".to_string(),
+            "cd \"s\\\nub\" && cat .env.schema".to_string(),
+            // A space the shell does not split at.
+            "cat a\u{3000}b/.env.schema".to_string(),
+            "cd a\u{3000}b && cat .env.schema".to_string(),
+            "cat a\u{a0}b/.env.schema".to_string(),
+            "cd a\u{a0}b && cat .env.schema".to_string(),
+            // Characters the lookup cuts a word at.
+            "cd x=y && cat .env.schema".to_string(),
+            "cd ./x=y && cat .env.schema".to_string(),
+            "cat x=y/.env.schema".to_string(),
+            "cat b\\\\s/.env.schema".to_string(),
+            "cat 'b\\s'/.env.schema".to_string(),
+            "cd 'b\\s' && cat .env.schema".to_string(),
+            "cd \"q\\\"t\" && cat .env.schema".to_string(),
+            // A directory named `~` is not the home directory.
+            "cd '~' && cat .env.schema".to_string(),
+            "cd \\~ && cat .env.schema".to_string(),
+            "cat '~'/.env.schema".to_string(),
+            // A path glued to an option.
+            "xargs -asub/.env.schema echo".to_string(),
+            "pip install -rsub/.env.schema".to_string(),
+            "gcc @sub/.env.schema".to_string(),
+            "grep -hfsub/.env.schema notes.md".to_string(),
+            // A brace list the shell makes several such words of.
+            "xargs -a{zz,d1/d2/d3/d4}/.env.schema echo".to_string(),
+            "xargs --arg-file={zz,d1/d2/d3/d4}/.env.schema echo".to_string(),
+        ];
+        for command in &denied {
+            assert_eq!(category(command), Some("secret_dump_command"), "{command}");
+        }
+        let allowed = [
+            "cat .env.schema".to_string(),
+            "cd clean && cat .env.schema".to_string(),
+            "cd clean && cd . && cd ../clean && cd ./ && cd ../clean && cat .env.schema"
+                .to_string(),
+            format!("ls {many}; cat clean/.env.schema"),
+            "xargs -aclean/.env.schema echo".to_string(),
+            "varlock load --schema=clean/.env.schema".to_string(),
+            // The path as the end of a word that names no directory here.
+            "docker cp web:/app/.env.schema ./schema.txt".to_string(),
+            "echo see:/srv/app/.env.schema".to_string(),
+            "git show HEAD:config/.env.schema".to_string(),
+            "git show HEAD:clean/.env.schema".to_string(),
+            // A schema written into a directory the command makes.
+            "mkdir -p made && cd made && printf 'A=\\n' > .env.schema && cat .env.schema"
+                .to_string(),
+            "mkdir cfg && cp clean/.env.schema cfg/.env.schema && cat cfg/.env.schema".to_string(),
+        ];
+        for command in &allowed {
+            assert_eq!(category(command), None, "{command}");
+        }
+
+        // A space of more than one byte in front of an absolute path.
+        for space in ['\u{a0}', '\u{3000}'] {
+            let command = format!("cat x{space}{}/sub/.env.schema", root.display());
+            assert_eq!(category(&command), Some("secret_dump_command"), "{command}");
+        }
+
+        // More directories than are followed: a relative path may then lead
+        // to any of them. An absolute one is looked up as written.
+        let crowd = (0..MAX_NAMED_DIRECTORIES + 8)
+            .map(|index| format!("m{index:03}"))
+            .collect::<Vec<_>>();
+        for directory in &crowd {
+            std::fs::create_dir(root.join(directory)).unwrap();
+        }
+        let crowd = crowd.join(" ");
+        assert_eq!(
+            category(&format!("ls {crowd}; cat clean/.env.schema")),
+            Some("secret_dump_command")
+        );
+        assert_eq!(
+            category(&format!(
+                "ls {crowd}; cat {}/clean/.env.schema",
+                root.display()
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn schema_lookup_splits_words_the_way_the_shell_does() {
+        use schema_words::{Glyph, Part, Start, Token};
+        let words = |command: &str| {
+            schema_words::tokens(command)
+                .into_iter()
+                .map(|token| match token {
+                    Token::Word { parts, .. } => schema_words::text(&parts),
+                    Token::Separator => ";".to_string(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(words("cd s\\\nub && x"), ["cd", "sub", ";", ";", "x"]);
+        assert_eq!(words("cd a\u{3000}b"), ["cd", "a\u{3000}b"]);
+        assert_eq!(words("cd \"q\\\"t\" 'a b'c"), ["cd", "q\"t", "a bc"]);
+        assert_eq!(words("cat x=y/f<in"), ["cat", "x=y/f", ";", "in"]);
+        assert_eq!(
+            words("cd \"$(git rev-parse --show-toplevel)\"/a"),
+            ["cd", "$(git rev-parse --show-toplevel)/a"]
+        );
+        assert_eq!(
+            words("echo $x${y}z `a b` $"),
+            ["echo", "$x${y}z", "`a b`", "$"]
+        );
+
+        let directory = |word: &str| match schema_words::tokens(word).pop() {
+            Some(Token::Word { parts, .. }) => schema_words::directory(&parts),
+            _ => None,
+        };
+        let plain = |name: &str| name.chars().map(Glyph::Is).collect::<Vec<_>>();
+        assert_eq!(
+            directory("sub/x"),
+            Some((Start::Current, vec![plain("sub"), plain("x")]))
+        );
+        assert_eq!(
+            directory("/srv//app/"),
+            Some((Start::Root, vec![plain("srv"), plain("app")]))
+        );
+        assert_eq!(directory("~/x"), Some((Start::Home, vec![plain("x")])));
+        assert_eq!(
+            directory("'~'/x"),
+            Some((Start::Current, vec![plain("~"), plain("x")]))
+        );
+        assert_eq!(directory("~+"), Some((Start::Current, vec![])));
+        assert_eq!(
+            directory("\"$PWD\"/x"),
+            Some((Start::Current, vec![plain("x")]))
+        );
+        assert_eq!(
+            directory("s*b/[ab]?"),
+            Some((
+                Start::Current,
+                vec![
+                    vec![Glyph::Is('s'), Glyph::Any, Glyph::Is('b')],
+                    vec![Glyph::One, Glyph::One]
+                ]
+            ))
+        );
+        assert_eq!(
+            directory("a{b,c}d/{x}"),
+            Some((
+                Start::Current,
+                vec![
+                    vec![Glyph::Is('a'), Glyph::Any, Glyph::Is('d')],
+                    plain("{x}")
+                ]
+            ))
+        );
+        // A quoted pattern character is the character.
+        assert_eq!(
+            directory("'routes/[id]'"),
+            Some((Start::Current, vec![plain("routes"), plain("[id]")]))
+        );
+        for unknown in [
+            "$dir", "$dir/sub", "sub/$x", "~other", "~-", "$PWD$x", "{a/b,c}", "`pwd`x",
+        ] {
+            assert_eq!(directory(unknown), None, "{unknown}");
+        }
+        assert_eq!(
+            schema_words::tokens("~x").pop(),
+            Some(Token::Word {
+                parts: vec![Part::Tilde, Part::Text('x')],
+                quoted: false
+            })
+        );
+
+        let directories = |word: &str| match schema_words::tokens(word).pop() {
+            Some(Token::Word { parts, .. }) => schema_words::schema_directories(&parts),
+            _ => (Vec::new(), false),
+        };
+        let current = |path: &str| (Start::Current, path.to_string());
+        assert_eq!(
+            directories("-asub"),
+            (
+                vec![
+                    current("-asub"),
+                    current("asub"),
+                    current("sub"),
+                    current("ub"),
+                    current("b"),
+                    (Start::Root, String::new())
+                ],
+                true
+            )
+        );
+        assert_eq!(
+            directories("web:/app"),
+            (
+                vec![current("web:/app"), (Start::Root, "app".to_string())],
+                true
+            )
+        );
+        assert_eq!(
+            schema_words::schema_directories(&[]),
+            (vec![(Start::Root, String::new())], true)
+        );
+        assert_eq!(
+            directories("\"$PWD\"/b\\\\s"),
+            (vec![current("b\\s")], true)
+        );
+        assert_eq!(directories("-a$(pwd)/sub"), (vec![current("sub")], true));
+        assert_eq!(
+            directories("~/x"),
+            (vec![(Start::Home, "x".to_string())], true)
+        );
+        assert_eq!(directories("'~'/x"), (vec![current("~/x")], true));
+        // Only the shell can work these out.
+        for unknown in [
+            "$dir",
+            "$(echo sub)",
+            "\"$c\":/app",
+            "~other",
+            "x$PWD/sub",
+            "s*",
+            "-a{x,sub}",
+        ] {
+            assert!(!directories(unknown).1, "{unknown}");
+        }
     }
 
     #[test]
