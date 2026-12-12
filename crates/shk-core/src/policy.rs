@@ -255,6 +255,13 @@ impl Default for ScanSection {
     }
 }
 
+/// Rule switches. Unknown keys are ignored, as they are under `[scan]`,
+/// `[thresholds]`, `[mask]`, and `[action_guard]`. A typo must not fail
+/// policy load: a policy that does not load makes every blocking hook deny.
+/// The misspelled key does nothing, so `trusted_resolver` (singular) leaves
+/// `trusted_resolvers` empty and resolver calls stay findings. `[env]`,
+/// `[pseudonymize]`, and `[[secrets.profiles]]` reject unknown keys instead,
+/// because those commands can fail on their own without taking the hooks down.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RulesSection {
     #[serde(default = "default_true")]
@@ -1511,6 +1518,14 @@ trusted_resolvers = [" pass ", "awsSecret", "Pass", "exec"]
         assert!(misspelled.rules.trusted_resolvers.is_empty());
         assert!(toml::from_str::<Policy>("[rules]\ntrusted_resolvers = \"pass\"\n").is_err());
         assert!(toml::from_str::<Policy>("[rules]\ntrusted_resolvers = [1]\n").is_err());
+        // Unknown keys under the scan-time tables are ignored. A typo in
+        // `[env]` or `[pseudonymize]` fails the load.
+        assert!(toml::from_str::<Policy>("[scan]\nincludes = [\"**/*\"]\n").is_ok());
+        assert!(toml::from_str::<Policy>("[thresholds]\nscan_fail_onn = \"high\"\n").is_ok());
+        assert!(toml::from_str::<Policy>("[mask]\nmodes = \"strict\"\n").is_ok());
+        assert!(toml::from_str::<Policy>("[action_guard]\nallows = []\n").is_ok());
+        assert!(toml::from_str::<Policy>("[env]\nsecret_storez = \"keyring\"\n").is_err());
+        assert!(toml::from_str::<Policy>("[pseudonymize]\ntoken_bit = 128\n").is_err());
     }
 
     #[test]

@@ -168,6 +168,13 @@ Use the split as follows. Run `shk scan .env.schema` (add `--json` to read rule 
 
 Option (a), an explicit allowlist, is implemented. `[rules] trusted_resolvers` defaults to `[]`. There is no built-in list of plugin or lookup resolvers. Option (b), a separate lower-severity rule that would not block a pre-hook read, is not implemented. `env.sensitive_assignment` is unchanged for every other dotenv file.
 
+**Breaking for hooked projects.** A schema that calls `awsSecret(...)`, `pass(...)`, `exec(...)`, or any other plugin or lookup resolver now has an `env.sensitive_assignment` finding on that line until the name is listed. `shk scan` still exits 0 at the default `high` threshold. A blocking pre-hook `Read` of the file is denied at every `--fail-on`, including `critical`: the deny uses the finding kind, not the threshold. `shk doctor --strict` exits 1 while `findingCount` is not zero. Name the resolvers the project uses before upgrading:
+
+```toml
+[rules]
+trusted_resolvers = ["awsSecret", "pass"]
+```
+
 `[action_guard]` does not carry this list. Resolver calls are a scan rule. `shk scan`, `shk mask`, `shk doctor`, the pre-commit hook, and AI hooks all read it through `Policy::rule_engine_config()`, so one `shk.toml` covers every one of them.
 
 A schema that only names entries lists those resolvers:
@@ -194,6 +201,6 @@ These do not consult the allowlist:
 - A literal passed to `op`, `env`, `ref`, `varlock`, `fallback`, `concat`, `if`, `remap`, `cache`, or `generateOtp`. Listing one of those names does not hide the literal. The entry is dropped.
 - An unknown function (`DB_PASSWORD=x("…")`, `someOtherPlugin("…")`) and any resolver that is not named.
 
-An empty entry, a duplicate, a name that is not an identifier (an ASCII letter or `_`, then letters, digits, or `_`, at most 64 characters), and one of the built-in names above are ignored. Each dropped entry is a low `policy.trusted_resolver` finding on `shk.toml` when `shk scan` runs, including a hook scan. Policy load still succeeds. A value that is not an array of strings fails policy load. A misspelled key such as `trusted_resolver` is ignored, like any other unknown key under `[rules]`, and the list stays empty, so the calls stay findings.
+An empty entry, a duplicate, a name that is not an identifier (an ASCII letter or `_`, then letters, digits, or `_`, at most 64 characters), and one of the built-in names above are ignored. Each dropped entry is a low `policy.trusted_resolver` finding on `shk.toml` when `shk scan` runs, including a hook scan. Policy load still succeeds. A value that is not an array of strings fails policy load. A misspelled key such as `trusted_resolver` is ignored, like any other unknown key under `[rules]`, `[scan]`, `[thresholds]`, `[mask]`, and `[action_guard]`. The list stays empty, so the calls stay findings. A policy that failed to load would make every blocking hook deny, which is why those tables do not reject unknown keys. `[env]` and `[pseudonymize]` do reject them: a mistake there fails only the command that reads that table.
 
-What a named resolver is given is not judged as the value. `exec("echo secret")` is quiet only after `exec` is listed, and a key-format rule can still match the line. A literal that `fallback` or `concat` hands on beside a trusted call stays a finding (`fallback(awsSecret("prod/db"), "literal")`). Key-format rules still scan the line either way.
+What a named resolver is given is not judged as the item's own value, so `env.sensitive_assignment` stays quiet. Format rules do not. `exec("curl -H 'Authorization: Bearer …'")`, a `ghp_…` token, or an `sk_live_…` key inside a trusted call is still a `secret` finding, and a pre-hook read still blocks on it at every `--fail-on`. A passphrase that matches no format rule (`exec("echo correct-horse-battery-staple")`) is not reported once `exec` is listed. That is the difference between `exec`, whose argument is a command, and a store resolver such as `awsSecret` or `pass`, whose argument is an entry name. List `exec` only when that command cannot carry a secret with no format rule. A literal that `fallback` or `concat` hands on beside a trusted call stays a finding (`fallback(awsSecret("prod/db"), "literal")`).

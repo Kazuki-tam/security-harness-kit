@@ -4773,6 +4773,61 @@ jobs:
     }
 
     #[test]
+    fn trusted_resolver_arguments_still_match_secret_formats() {
+        let cfg = cfg_trusting(&["exec", "awsSecret"]);
+        // not real credentials: synthetic detector fixture values only
+        let bearer = "aB3dE5gH7jK9mN2pQ4sT6v";
+        let github = format!("ghp_{}", "aB3dE5gH".repeat(4));
+        let stripe = format!("sk_live_{}", "aB3dE5gH7jK9mN2pQ4sT");
+        let cases = [
+            (
+                format!("DB_PASSWORD=exec(\"curl -H 'Authorization: Bearer {bearer}'\")\n"),
+                "secret.bearer_token",
+            ),
+            (
+                format!("CLI_TOKEN=exec(\"{github}\")\n"),
+                "secret.github_token",
+            ),
+            (
+                format!("STRIPE_SECRET_KEY=awsSecret(\"{stripe}\")\n"),
+                "secret.stripe_api_key",
+            ),
+        ];
+        for (text, rule_id) in &cases {
+            let m = scan_content(text, ".env.schema", &cfg);
+            assert!(
+                m.iter().any(|found| found.rule_id == *rule_id),
+                "{rule_id} inside a trusted resolver: {text} -> {m:?}"
+            );
+            assert!(
+                !m.iter()
+                    .any(|found| found.rule_id == "env.sensitive_assignment"),
+                "name-keyed assignment is quiet once the resolver is trusted: {text} -> {m:?}"
+            );
+            let untrusted = scan_content(text, ".env.schema", &RuleEngineConfig::default());
+            assert!(
+                untrusted
+                    .iter()
+                    .any(|found| found.rule_id == "env.sensitive_assignment"),
+                "{text} -> {untrusted:?}"
+            );
+            assert!(
+                untrusted.iter().any(|found| found.rule_id == *rule_id),
+                "{text} -> {untrusted:?}"
+            );
+        }
+        // A passphrase with no format rule is not reported once `exec` is
+        // trusted. That is why a command resolver is broader than a store
+        // resolver whose argument is an entry name.
+        let passphrase = "DB_PASSWORD=exec(\"echo correct-horse-battery-staple\")\n";
+        assert!(
+            scan_content(passphrase, ".env.schema", &cfg).is_empty(),
+            "{passphrase}"
+        );
+        assert!(!scan_content(passphrase, ".env.schema", &RuleEngineConfig::default()).is_empty());
+    }
+
+    #[test]
     fn dotenv_schema_builtin_reference_calls_ignore_the_allowlist() {
         let cfg = cfg_trusting(&[
             "op",
