@@ -3573,6 +3573,37 @@ mod tests {
         assert!(project.path().join(".env").is_symlink());
     }
 
+    #[test]
+    fn dotenv_schema_is_not_an_env_file_or_an_encrypt_target() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            project.path().join(".env.schema"),
+            "APP_ENV=development\nAPI_TOKEN=op(\"op://vault/item/token\")\n",
+        )
+        .unwrap();
+
+        let files = collect_env_file_statuses(project.path());
+        assert!(files.is_empty(), "{files:?}");
+        assert!(env_encrypt_targets(&files).is_empty());
+
+        let checks = collect_project_check_status(project.path());
+        let status = build_doctor_status_from(&checks);
+        assert!(!status.env_applicable);
+        assert!(
+            !status
+                .issues
+                .iter()
+                .any(|issue| issue.id.starts_with("env")),
+            "{:?}",
+            status.issues
+        );
+        assert!(
+            build_recommended_fixes(&checks, true, false)
+                .iter()
+                .all(|fix| fix.id != "env_encrypt")
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn env_encrypt_fix_refuses_lossy_filename_collisions() {

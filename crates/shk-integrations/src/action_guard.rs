@@ -46,6 +46,14 @@ const DOTENV_PATH_PATTERNS: &[&str] = &[".env", "./.env", ".env.*", "./.env.*"];
 const DOTENV_TEMPLATE_NAMES: &[&str] =
     &[".env.example", ".env.sample", ".env.template", ".env.dist"];
 
+/// Dotenv schemas: committed files that declare a project's variables and
+/// where each value comes from, not the values (Varlock's `.env.schema`).
+/// Reading one is allowed like a template. Writing one through a file tool
+/// is not: a schema also says which values a credential broker keeps from
+/// the agent. Exact file names, in lower case.
+const DOTENV_SCHEMA_FILE: &str = ".env.schema";
+const DOTENV_SCHEMA_NAMES: &[&str] = &[DOTENV_SCHEMA_FILE];
+
 /// Text a secret path always holds, in lower case: every pattern above and
 /// every direct check in `is_secret_path` contains one of these (checked by
 /// a test). Arguments without any are ruled out before the patterns run.
@@ -162,6 +170,106 @@ const DOTENVX_SAFE_SUBCOMMANDS: &[&str] = &["run", "encrypt", "set", "ls", "rota
 
 /// dotenvx subcommands that print decrypted values or private keys.
 const DOTENVX_REVEALING_SUBCOMMANDS: &[&str] = &["get", "decrypt", "keypair"];
+
+/// Commands that print a secret held in a credential store or a secret
+/// manager, by the subcommands they start with: `op read`,
+/// `aws secretsmanager get-secret-value`. Forms that depend on an option
+/// (`security find-generic-password -w`) are in `secret_store_read_command`.
+const SECRET_STORE_READ_SUBCOMMANDS: &[(&str, &[&[&str]])] = &[
+    (
+        "op",
+        &[
+            &["read"],
+            &["inject"],
+            &["item", "get"],
+            &["document", "get"],
+        ],
+    ),
+    ("secret-tool", &[&["lookup"], &["search"]]),
+    ("keyring", &[&["get"]]),
+    ("varlock", &[&["reveal"], &["printenv"]]),
+    (
+        "aws",
+        &[
+            &["secretsmanager", "get-secret-value"],
+            &["secretsmanager", "batch-get-secret-value"],
+        ],
+    ),
+    (
+        "gcloud",
+        &[
+            &["secrets", "versions", "access"],
+            &["auth", "print-access-token"],
+            &["auth", "print-identity-token"],
+            &["auth", "print-refresh-token"],
+            &["auth", "application-default", "print-access-token"],
+        ],
+    ),
+    (
+        "az",
+        &[
+            &["keyvault", "secret", "show"],
+            &["keyvault", "secret", "download"],
+            &["account", "get-access-token"],
+        ],
+    ),
+    ("vault", &[&["read"], &["kv", "get"]]),
+    ("doppler", &[&["secrets", "get"], &["secrets", "download"]]),
+    ("infisical", &[&["export"], &["secrets", "get"]]),
+    ("gh", &[&["auth", "token"]]),
+    ("git", &[&["credential", "fill"]]),
+];
+
+/// Commands with a form that prints a stored secret only under an option or
+/// an argument, handled one by one in `secret_store_read_command`.
+const SECRET_STORE_OPTION_COMMANDS: &[&str] = &[
+    "op", "security", "pass", "varlock", "aws", "gh", "git", "kubectl", "oc",
+];
+
+/// Prefix of the credential helpers git runs (`git-credential-osxkeychain`).
+const GIT_CREDENTIAL_HELPER_PREFIX: &str = "git-credential-";
+
+/// True for a command name `secret_store_read_command` looks at.
+fn secret_store_command(name: &str) -> bool {
+    SECRET_STORE_OPTION_COMMANDS.contains(&name)
+        || SECRET_STORE_READ_SUBCOMMANDS
+            .iter()
+            .any(|(command, _)| *command == name)
+        || name.starts_with(GIT_CREDENTIAL_HELPER_PREFIX)
+}
+
+/// `pass` subcommands that do not print an entry. Any other first argument
+/// names an entry to show (`pass work/api-key`).
+const PASS_QUIET_SUBCOMMANDS: &[&str] = &[
+    "init", "ls", "list", "find", "search", "insert", "add", "edit", "generate", "rm", "remove",
+    "delete", "mv", "rename", "cp", "copy", "git", "help", "version",
+];
+
+/// `aws ssm` subcommands that print a parameter's value.
+const AWS_SSM_READ_SUBCOMMANDS: &[&str] = &[
+    "get-parameter",
+    "get-parameters",
+    "get-parameters-by-path",
+    "get-parameter-history",
+];
+
+/// Variables that route a program's requests through a proxy, in lower case.
+/// A credential broker is such a proxy.
+const PROXY_VARIABLES: &[&str] = &["http_proxy", "https_proxy", "all_proxy"];
+
+/// Text every command that `broker_bypass_command` denies contains, in lower
+/// case (checked by a test). Commands without any are ruled out before their
+/// words are read again.
+const BROKER_BYPASS_MARKERS: &[&str] = &["_proxy", "tls_reject", "httpsverify", "ssl"];
+
+/// Characters the shell removes from a word.
+const SHELL_QUOTING: [char; 3] = ['"', '\'', '\\'];
+
+/// Shell builtins whose arguments are variable assignments.
+const ASSIGNMENT_BUILTINS: &[&str] = &["export", "declare", "typeset", "readonly", "local"];
+
+/// Package managers that read a `strict-ssl` setting.
+const STRICT_SSL_COMMANDS: &[&str] = &["npm", "npx", "pnpm", "pnpx", "yarn"];
 
 /// Shells: `-c` runs an argument, and without a script they run what they
 /// read from standard input.
@@ -352,6 +460,7 @@ enum ActionCategory {
     ExternalTransfer,
     SystemInstall,
     OpaqueExecution,
+    BrokerBypass,
     CustomPolicy,
 }
 
@@ -367,6 +476,7 @@ impl ActionCategory {
             Self::ExternalTransfer => "external_transfer",
             Self::SystemInstall => "system_install",
             Self::OpaqueExecution => "opaque_execution",
+            Self::BrokerBypass => "broker_bypass",
             Self::CustomPolicy => "custom_policy",
         }
     }
@@ -553,6 +663,207 @@ pub fn payload_command_hints(stdin: &str) -> Vec<String> {
     candidate_commands(&v)
 }
 
+/// Keys under which a payload names the directory its command runs in,
+/// besides `REPOSITORY_CONTEXT_KEYS` (the shell tools of Codex and OpenCode).
+const COMMAND_DIRECTORY_KEYS: &[&str] = &["workdir", "directory"];
+
+/// What a `.env.schema` path of the payload being read is looked up with.
+#[derive(Default)]
+struct SchemaLookup {
+    /// The directories a relative path may be relative to. Empty outside
+    /// `detect_dangerous_action_in`: the process's own working directory is
+    /// used then.
+    bases: Vec<std::path::PathBuf>,
+    /// The payload, for its commands.
+    payload: String,
+    /// The payload's commands, read from it when first needed.
+    commands: Option<Vec<String>>,
+    /// Directories the payload's commands name (`cd sub && …`, `git -C sub …`,
+    /// `find sub …`): a relative path may be relative to one of them. Read
+    /// from the payload when first needed.
+    named_directories: Option<Vec<std::path::PathBuf>>,
+    /// Verdicts so far, by path: a payload may name one path many times.
+    verdicts: HashMap<String, bool>,
+}
+
+thread_local! {
+    static SCHEMA_LOOKUP: RefCell<SchemaLookup> = RefCell::new(SchemaLookup::default());
+}
+
+/// Schema paths of one payload that are looked up; a further one is taken
+/// for a disguise.
+const MAX_SCHEMA_PATHS: usize = 256;
+
+/// Directories of a payload's commands that are followed as bases.
+const MAX_NAMED_DIRECTORIES: usize = 32;
+
+/// Words of a payload's commands that are tried as directories.
+const MAX_DIRECTORY_WORDS: usize = 1024;
+
+impl SchemaLookup {
+    /// The payload's commands.
+    fn commands(&mut self) -> &[String] {
+        if self.commands.is_none() {
+            self.commands = Some(payload_command_hints(&self.payload));
+        }
+        self.commands.as_deref().unwrap_or_default()
+    }
+
+    /// The words of the payload's commands that `path` is only the end of
+    /// (`"$PWD"/.env.schema` and `$(echo sub)/.env.schema` are read as
+    /// `/.env.schema` once the quotes and the substitution are cut off),
+    /// with their quotes and backslashes removed: the directory is then not
+    /// the one `path` shows.
+    fn words_ending_in(&mut self, path: &str) -> Vec<String> {
+        let path = path.to_ascii_lowercase();
+        let mut words = Vec::new();
+        for command in self.commands() {
+            let command = command.to_ascii_lowercase();
+            for (start, _) in command.match_indices(&path) {
+                let before = &command[..start];
+                let word_start = before
+                    .rfind(|c: char| c.is_whitespace() || "=<>;&|".contains(c))
+                    .map_or(0, |index| index + 1);
+                let prefix = before[word_start..].replace(['"', '\'', '\\'], "");
+                if !prefix.is_empty() {
+                    words.push(format!("{prefix}{path}"));
+                }
+            }
+        }
+        words.sort();
+        words.dedup();
+        words.truncate(MAX_NAMED_DIRECTORIES);
+        words
+    }
+
+    /// The directories the payload's commands name, under each base and up
+    /// to two levels under each other (`cd apps && cd web`).
+    fn named_directories(&mut self) -> &[std::path::PathBuf] {
+        if self.named_directories.is_none() {
+            let mut words = Vec::new();
+            let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
+            let mut add = |word: &str| {
+                // `cd "$PWD/sub"`, `cd ~/project`: the directory behind the
+                // variable is the one to look in.
+                let (first, rest) = word.split_once('/').unwrap_or((word, ""));
+                let rest = rest.trim_start_matches('/');
+                let first = first.to_ascii_lowercase();
+                let at_home;
+                let word = if WORKING_DIRECTORY_WORDS.contains(&first.as_str()) {
+                    rest
+                } else if let (true, Ok(home)) =
+                    (HOME_DIRECTORY_WORDS.contains(&first.as_str()), &home)
+                {
+                    at_home = format!("{home}/{rest}");
+                    at_home.as_str()
+                } else {
+                    word
+                };
+                let word = word.trim_end_matches('/');
+                if !word.is_empty()
+                    && word != "."
+                    && words.len() < MAX_DIRECTORY_WORDS
+                    && !words.iter().any(|known| known == word)
+                {
+                    words.push(word.to_string());
+                }
+            };
+            for command in self.commands().to_vec() {
+                // A substitution for the working directory is cut into words
+                // below; the variable is not.
+                let command = ["$(pwd)", "$(PWD)", "`pwd`", "`PWD`"]
+                    .iter()
+                    .fold(command, |command, spelled| command.replace(spelled, "$PWD"));
+                // As the shell splits it (`cd "my dir"`, `cd my\ dir`), and
+                // cut at every quote as well, for the command inside a
+                // quoted string (`bash -c "cd sub && …"`).
+                let cut = |c: char| c.is_whitespace() || ";&|()<>=`".contains(c);
+                let mut word = String::new();
+                let mut quote = None;
+                let mut chars = command.chars();
+                while let Some(ch) = chars.next() {
+                    match quote {
+                        Some(open) if ch == open => quote = None,
+                        Some(_) => word.push(ch),
+                        None if ch == '\\' => word.extend(chars.next()),
+                        None if matches!(ch, '"' | '\'') => quote = Some(ch),
+                        None if cut(ch) => add(&std::mem::take(&mut word)),
+                        None => word.push(ch),
+                    }
+                }
+                add(&word);
+                command
+                    .split(|c: char| cut(c) || matches!(c, '"' | '\''))
+                    .for_each(&mut add);
+            }
+            let mut found = Vec::<std::path::PathBuf>::new();
+            let mut level = self.bases.clone();
+            for _ in 0..3 {
+                let mut next = Vec::new();
+                for base in &level {
+                    for word in &words {
+                        let directory = base.join(word);
+                        if found.len() + next.len() < MAX_NAMED_DIRECTORIES
+                            && !self.bases.contains(&directory)
+                            && !found.contains(&directory)
+                            && !next.contains(&directory)
+                            && directory.is_dir()
+                        {
+                            next.push(directory);
+                        }
+                    }
+                }
+                found.extend(next.iter().cloned());
+                level = next;
+            }
+            self.named_directories = Some(found);
+        }
+        self.named_directories.as_deref().unwrap_or_default()
+    }
+}
+
+/// `detect_dangerous_action_with_config` for a hook that reads files from
+/// `project_dir`, which need not be the process's working directory (a
+/// global hook started elsewhere). A relative `.env.schema` is looked up
+/// there, in the working directory the payload names, in the process's, and
+/// in the directories the payload's commands name.
+pub fn detect_dangerous_action_in(
+    stdin: &str,
+    config: &ActionGuardConfig,
+    project_dir: &std::path::Path,
+) -> Result<Option<ActionGuardMatch>> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCHEMA_LOOKUP.with(|lookup| *lookup.borrow_mut() = SchemaLookup::default());
+        }
+    }
+    let mut bases = vec![std::path::PathBuf::from("."), project_dir.to_path_buf()];
+    let mut named = payload_repository_context_hints(stdin);
+    if let Ok(v) = parse_hook_payload(stdin) {
+        collect_strings_for_keys(&v, COMMAND_DIRECTORY_KEYS, &mut named);
+    }
+    for directory in named.into_iter().map(std::path::PathBuf::from) {
+        if directory.is_absolute() {
+            bases.push(directory);
+        } else {
+            bases.push(project_dir.join(directory));
+        }
+    }
+    // One directory under two names is looked up once.
+    let mut seen = HashSet::new();
+    bases.retain(|base| seen.insert(std::fs::canonicalize(base).unwrap_or_else(|_| base.clone())));
+    SCHEMA_LOOKUP.with(|lookup| {
+        *lookup.borrow_mut() = SchemaLookup {
+            bases,
+            payload: stdin.to_string(),
+            ..SchemaLookup::default()
+        };
+    });
+    let _reset = Reset;
+    detect_dangerous_action_with_config(stdin, config)
+}
+
 pub fn detect_dangerous_action_with_config(
     stdin: &str,
     config: &ActionGuardConfig,
@@ -590,7 +901,19 @@ pub fn detect_dangerous_action_with_config(
             is_always_secret_path(path)
         }
     };
+    // A dotenv schema may be read, not rewritten. What `access` says cannot
+    // decide that: it goes by words anywhere in the payload, so it would
+    // take a read for a write in a session whose permission mode is
+    // `acceptEdits`, and `deny = ["Read(*.env.schema)"]` would not match it.
+    let tool_writes = payload_tool_writes(&v);
     for path in candidate_paths(&v) {
+        let schema = is_dotenv_schema_path(&path);
+        let schema_write = schema && tool_writes;
+        let access = match (schema, tool_writes) {
+            (true, true) => "write",
+            (true, false) => "read",
+            (false, _) => access,
+        };
         let action = format!("{}({path})", action_access_name(access));
         if action_allowed(&action, &config.allow) {
             continue;
@@ -601,7 +924,9 @@ pub fn detect_dangerous_action_with_config(
                 format!("shk action guard: `{action}` denied by project policy"),
             )));
         }
-        if !is_guarded_path(&path) || !profile.includes(ActionCategory::SecretFileAccess) {
+        if !(schema_write || is_guarded_path(&path))
+            || !profile.includes(ActionCategory::SecretFileAccess)
+        {
             continue;
         }
         return Ok(Some(guard_match(
@@ -971,6 +1296,62 @@ fn access_kind_for_path(v: &Value) -> (&'static str, bool) {
     }
 }
 
+/// Keys that hold the name of the tool, or of the hook event, a payload is
+/// for: `tool_name` (Claude Code, Codex, OpenCode), `toolName` (Copilot,
+/// Grok Build), `agent_action_name` (Windsurf), `hook_event_name` (Cursor's
+/// `beforeReadFile`).
+const TOOL_NAME_KEYS: &[&str] = &[
+    "tool_name",
+    "toolName",
+    "tool",
+    "agent_action_name",
+    "hook_event_name",
+];
+
+/// Words in a tool's name that say it changes the file it is given, in lower
+/// case: `Write`, `MultiEdit`, `search_replace`, `replace_file_content`,
+/// `create_file`, `insert_edit_into_file`, `apply_patch`, `pre_write_code`.
+const WRITE_TOOL_NAME_WORDS: &[&str] = &[
+    "write", "edit", "replace", "create", "insert", "append", "patch", "update", "delete",
+    "remove", "rename", "move", "save", "modify", "truncate",
+];
+
+/// Starts of a tool's name that say the same (`put_file`,
+/// `set_file_contents`); inside a name they are part of other words.
+const WRITE_TOOL_NAME_PREFIXES: &[&str] = &["put", "set_"];
+
+/// True when a tool of this name, in lower case, changes the file it is
+/// given. An MCP tool is named `mcp__<server>__<tool>`; the server's name
+/// (`text-editor`) says nothing about the call.
+fn tool_name_writes(name: &str) -> bool {
+    let tool = name.rsplit("__").next().unwrap_or(name);
+    contains_any(tool, WRITE_TOOL_NAME_WORDS)
+        || WRITE_TOOL_NAME_PREFIXES
+            .iter()
+            .any(|prefix| tool.starts_with(prefix))
+}
+
+/// True when the payload's tool changes the file it names, going by the
+/// tool's name. A payload that does not name its tool is taken for a write
+/// when it says so anywhere, as `access_kind_for_path` does.
+fn payload_tool_writes(v: &Value) -> bool {
+    let mut names = TOOL_NAME_KEYS
+        .iter()
+        .filter_map(|key| v.get(key).and_then(Value::as_str))
+        // Antigravity nests the call, and Windsurf the name of an MCP tool.
+        .chain(v.pointer("/toolCall/name").and_then(Value::as_str))
+        .chain(
+            v.pointer("/tool_info/mcp_tool_name")
+                .and_then(Value::as_str),
+        )
+        .map(str::to_ascii_lowercase)
+        .peekable();
+    if names.peek().is_none() {
+        return access_kind_for_path(v).0 == "write";
+    }
+    names.any(|name| tool_name_writes(&name))
+}
+
 /// True when a search tool's file glob can select a dotenv file.
 fn glob_selects_dotenv(glob: &str) -> bool {
     // A leading `!` excludes what the glob matches.
@@ -1025,7 +1406,9 @@ fn glob_matches_any(pattern: &str, names: &[&str]) -> bool {
 
 fn candidate_paths(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    collect_strings_for_keys(v, TARGET_PATH_KEYS, &mut out);
+    // Each path of a list is a path of its own (`paths: [".env.schema",
+    // "README.md"]`); joined, the two would read as one dotenv file.
+    collect_strings(v, TARGET_PATH_KEYS, false, &mut out);
     out.sort();
     out.dedup();
     out
@@ -1140,26 +1523,32 @@ fn candidate_commands(v: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The strings under `keys`, at any depth. A list of strings is also added
+/// as one string, its items joined by spaces: an argv list is one command.
 fn collect_strings_for_keys(v: &Value, keys: &[&str], acc: &mut Vec<String>) {
+    collect_strings(v, keys, true, acc);
+}
+
+fn collect_strings(v: &Value, keys: &[&str], join_lists: bool, acc: &mut Vec<String>) {
     match v {
         Value::Object(map) => {
             for (key, value) in map {
                 if keys.iter().any(|candidate| candidate == &key.as_str()) {
-                    push_string_values(value, acc);
+                    push_string_values(value, join_lists, acc);
                 }
-                collect_strings_for_keys(value, keys, acc);
+                collect_strings(value, keys, join_lists, acc);
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_strings_for_keys(item, keys, acc);
+                collect_strings(item, keys, join_lists, acc);
             }
         }
         _ => {}
     }
 }
 
-fn push_string_values(v: &Value, acc: &mut Vec<String>) {
+fn push_string_values(v: &Value, join_lists: bool, acc: &mut Vec<String>) {
     match v {
         Value::String(s) => acc.push(s.clone()),
         Value::Array(items) => {
@@ -1168,16 +1557,16 @@ fn push_string_values(v: &Value, acc: &mut Vec<String>) {
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join(" ");
-            if !joined.is_empty() {
+            if join_lists && !joined.is_empty() {
                 acc.push(joined);
             }
             for item in items {
-                push_string_values(item, acc);
+                push_string_values(item, join_lists, acc);
             }
         }
         Value::Object(map) => {
             for value in map.values() {
-                push_string_values(value, acc);
+                push_string_values(value, join_lists, acc);
             }
         }
         _ => {}
@@ -1247,11 +1636,22 @@ struct ScanBudget {
     policy_work: Cell<usize>,
     /// A comparison was skipped because none was left.
     policy_overdrawn: Cell<bool>,
+    /// The same allowance once more, for the readings of the reader of the
+    /// release before: they repeat the work of the others, and what those
+    /// may examine is not to shrink because of it.
+    before: Option<Box<ScanBudget>>,
 }
 
 impl ScanBudget {
     /// The budget for a payload whose candidate strings hold `payload_bytes`.
     fn for_payload(payload_bytes: usize) -> Self {
+        Self {
+            before: Some(Box::new(Self::once(payload_bytes))),
+            ..Self::once(payload_bytes)
+        }
+    }
+
+    fn once(payload_bytes: usize) -> Self {
         Self {
             reparses: Cell::new(MAX_NESTED_COMMAND_REPARSES),
             examined_bytes: Cell::new(
@@ -1263,6 +1663,7 @@ impl ScanBudget {
                 MAX_POLICY_WORK.max(payload_bytes.saturating_mul(POLICY_WORK_PER_PAYLOAD_BYTE)),
             ),
             policy_overdrawn: Cell::new(false),
+            before: None,
         }
     }
 
@@ -1330,10 +1731,47 @@ struct CommentReading {
     /// `$` is literal and `'…'` a plain single-quoted string that ends at the
     /// next quote, as in dash and other shells without ANSI-C quoting.
     ansi_c: bool,
+    /// How heredocs are read.
+    heredocs: HeredocReading,
+    /// Heredocs, comments and line breaks are read by `reading_before`.
+    as_before: bool,
     /// A comment was dropped.
     dropped: Cell<bool>,
     /// A `#` that `Eager` reads as a comment was kept as word text.
     kept_ambiguous: Cell<bool>,
+    /// A body ended at a delimiter joined from several lines:
+    /// `whole_delimiters` reads on differently.
+    split_delimiter_met: Cell<bool>,
+    /// A quote or a substitution was open behind a line that opens a
+    /// heredoc: `body_delayed` reads on differently.
+    body_delay_met: Cell<bool>,
+    /// A substitution ended before the body of a heredoc opened inside it
+    /// did: `ends_with_substitution` reads on differently.
+    heredoc_cut_by_substitution: Cell<bool>,
+}
+
+/// One way of reading where the bodies of heredocs start and end. Shells
+/// differ on it, and so may this lexer from all of them.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct HeredocReading {
+    /// A heredoc's body ends only at a delimiter written on one line, as
+    /// dash and ash read it. Otherwise also at one that a trailing backslash
+    /// splits, as bash and zsh do (`EO\` / `F` ends a body opened with
+    /// `<<EOF`).
+    whole_delimiters: bool,
+    /// A quote or a substitution left open on the line that opens a heredoc
+    /// runs on, and the body starts behind the line it ends on
+    /// (`cat <<EOF 'a` / `b'; cmd`, `cat <<EOF $(` / `cmd)`). Otherwise the
+    /// body starts on the next line: the quote may be one this lexer made up
+    /// (the quotes of a substitution in a quoted string nest).
+    body_delayed: bool,
+    /// A heredoc ends where the substitution it was opened inside does. One
+    /// inside a substitution that ends on the same line (`` `cat <<EOF` ``,
+    /// `$(cat <<EOF)`) has no body, as dash and ash read it, and the body of
+    /// one inside backticks ends on the line with the closing one, as every
+    /// shell reads it: the lines behind are commands. Otherwise a body runs
+    /// to its delimiter.
+    ends_with_substitution: bool,
 }
 
 impl CommentReading {
@@ -1341,9 +1779,26 @@ impl CommentReading {
         Self {
             mode,
             ansi_c,
+            heredocs: HeredocReading::default(),
+            as_before: false,
             dropped: Cell::new(false),
             kept_ambiguous: Cell::new(false),
+            split_delimiter_met: Cell::new(false),
+            body_delay_met: Cell::new(false),
+            heredoc_cut_by_substitution: Cell::new(false),
         }
+    }
+
+    /// As `new`, for another way of reading heredocs.
+    fn with_heredocs(mut self, heredocs: HeredocReading) -> Self {
+        self.heredocs = heredocs;
+        self
+    }
+
+    /// As `new`, read by `reading_before`.
+    fn read_as_before(mut self, as_before: bool) -> Self {
+        self.as_before = as_before;
+        self
     }
 
     /// The text of `segment` with ANSI-C quoted strings written out, where
@@ -1368,7 +1823,9 @@ impl CommentReading {
 ///
 /// Likewise `$'…'` is read both ways shells read it: which shell runs the
 /// text (`sh` is dash on many systems) is not known, and where the string
-/// ends decides what runs after it.
+/// ends decides what runs after it. The same holds for where a heredoc's
+/// body starts and ends: each way of reading it is a reading of the whole
+/// text, so that the body of one never becomes command text of another.
 fn detect_candidate_command(
     text: &str,
     command_typed: bool,
@@ -1376,42 +1833,90 @@ fn detect_candidate_command(
     policy: &GuardPolicy<'_>,
     budget: &ScanBudget,
 ) -> Option<ActionGuardMatch> {
-    let reparses = budget.reparses.get();
+    // The readings of the reader before are charged to an allowance of
+    // their own.
+    let budgets = [budget, budget.before.as_deref().unwrap_or(budget)];
+    let reparses = budgets.map(|budget| budget.reparses.get());
     let mut reparses_left = reparses;
     // Taken from the end: the ANSI-C readings come first.
     let mut pending = Vec::new();
-    if text.contains("$'") {
-        pending.push((CommentMode::Words, false));
+    let base = HeredocReading::default();
+    // A line break may be escaped between the `$` and the quote.
+    let plain_quotes = text.contains("$'") || text.contains("$\\\n");
+    // The reader of the release before comes last: what it denied stays
+    // denied.
+    for as_before in [true, false] {
+        if plain_quotes {
+            pending.push((CommentMode::Words, false, base, as_before));
+        }
+        pending.push((CommentMode::Words, true, base, as_before));
     }
-    pending.push((CommentMode::Words, true));
+    // Every reading that was queued, so that none is read twice.
+    let mut queued = pending.clone();
     let mut matched = None;
-    while let Some((mode, ansi_c)) = pending.pop() {
+    while let Some((mode, ansi_c, heredocs, as_before)) = pending.pop() {
         // Every reading gets the same re-parses; the payload is charged for
         // the most expensive one. Examined text is charged for all of them.
-        budget.reparses.set(reparses);
+        let own = usize::from(as_before);
+        let budget = budgets[own];
+        budget.reparses.set(reparses[own]);
         let scan = CommandScan::new(
             profile,
             policy,
             command_typed,
             budget,
-            CommentReading::new(mode, ansi_c),
+            CommentReading::new(mode, ansi_c)
+                .with_heredocs(heredocs)
+                .read_as_before(as_before),
         );
         matched = detect_command(text, &scan, 0, false);
-        reparses_left = reparses_left.min(budget.reparses.get());
+        reparses_left[own] = reparses_left[own].min(budget.reparses.get());
         if matched.is_some() {
             break;
         }
-        if mode == CommentMode::Words {
+        let mut alternates = Vec::new();
+        // The other readings of heredocs differ only where one met what
+        // they read differently, which may be this one's own way of
+        // reading. Each is tried alone and with the others.
+        let open = [
+            heredocs.whole_delimiters || scan.comments.split_delimiter_met.get(),
+            heredocs.body_delayed || scan.comments.body_delay_met.get(),
+            heredocs.ends_with_substitution || scan.comments.heredoc_cut_by_substitution.get(),
+        ];
+        for choice in 1..8u8 {
+            let chosen = [choice & 1 != 0, choice & 2 != 0, choice & 4 != 0];
+            if !as_before && (0..3).all(|index| open[index] || !chosen[index]) {
+                alternates.push((
+                    mode,
+                    ansi_c,
+                    HeredocReading {
+                        whole_delimiters: chosen[0],
+                        body_delayed: chosen[1],
+                        ends_with_substitution: chosen[2],
+                    },
+                    as_before,
+                ));
+            }
+        }
+        if mode == CommentMode::Words && heredocs == base {
             // The other readings differ only where this one met a `#`.
             if scan.comments.dropped.get() {
-                pending.push((CommentMode::Ignored, ansi_c));
+                alternates.push((CommentMode::Ignored, ansi_c, base, as_before));
             }
             if scan.comments.kept_ambiguous.get() {
-                pending.push((CommentMode::Eager, ansi_c));
+                alternates.push((CommentMode::Eager, ansi_c, base, as_before));
+            }
+        }
+        for alternate in alternates {
+            if !queued.contains(&alternate) {
+                queued.push(alternate);
+                pending.push(alternate);
             }
         }
     }
-    budget.reparses.set(reparses_left);
+    for (budget, left) in budgets.iter().zip(reparses_left) {
+        budget.reparses.set(left.min(budget.reparses.get()));
+    }
     matched
 }
 
@@ -1607,7 +2112,7 @@ impl<'a> CommandScan<'a> {
                 &mut late_screen
             };
             let screen = screen.get_or_insert_with(|| PlainTailScreen::new(base, *start, self));
-            if !screen.may_be_flagged(word, base, *start) {
+            if !screen.may_be_flagged(word, base, *start) || pass_as_argument(word, candidate) {
                 continue;
             }
             if !first_visit(candidate.len(), full) {
@@ -1712,7 +2217,8 @@ impl<'a> CommandScan<'a> {
         {
             return false;
         }
-        let reading = CommentReading::new(CommentMode::Words, self.comments.ansi_c);
+        let mut reading = CommentReading::new(CommentMode::Words, self.comments.ansi_c);
+        reading.as_before = self.comments.as_before;
         let segments = shell_command_segments(raw_segment, &reading);
         let [command] = segments.as_slice() else {
             return false;
@@ -1859,6 +2365,18 @@ impl PlainTailScreen {
     }
 }
 
+/// True when `pass`, as one of several words that may start the command a
+/// wrapper runs, is more likely an argument (`xargs -n 20 grep -n pass src`).
+/// There it is only taken for the password store where it asks for an entry
+/// with `show`. `candidate` is the command's text from that word on.
+fn pass_as_argument(word: &str, candidate: &str) -> bool {
+    command_basename(word) == "pass"
+        && candidate
+            .split_whitespace()
+            .nth(1)
+            .is_none_or(|next| next.replace(SHELL_QUOTING, "") != "show")
+}
+
 /// True when a bare word names a command the guard may flag or unwrap:
 /// anything `detect_builtin_command` keys on, the nested-command wrappers
 /// and, where they are unwrapped, reserved words and exec-style wrappers.
@@ -1872,7 +2390,10 @@ fn guarded_command_word(word: &str, unwrap_prefixes: bool) -> bool {
         || listed(PACKAGE_MANAGER_COMMANDS)
         || listed(DB_CLIENT_COMMANDS)
         || listed(NESTED_COMMAND_WRAPPERS)
-        || listed(&["export", "set", "rm", "chmod"])
+        || listed(&["export", "set", "rm", "chmod", "unset"])
+        || listed(ASSIGNMENT_BUILTINS)
+        || listed(STRICT_SSL_COMMANDS)
+        || secret_store_command(name)
         || name.starts_with("python")
         || (unwrap_prefixes
             && (listed(EXEC_WRAPPER_COMMANDS)
@@ -1932,6 +2453,10 @@ fn detect_command(
     let mut heredoc_substitutions = Vec::new();
     let filtered =
         command_without_heredoc_bodies(command, &scan.comments, &mut heredoc_substitutions);
+    let filtered = match scan.comments.as_before {
+        true => std::borrow::Cow::Borrowed(filtered.as_str()),
+        false => join_line_continuations(&filtered, scan.comments.ansi_c),
+    };
     // The last few clean segments of this pass, with what each charged, in
     // front of `clean_segments`: a run of one command needs no lookup there.
     let mut recent = [("", 0); 4];
@@ -2828,6 +3353,44 @@ fn decode_ansi_c_quotes(segment: &str) -> String {
 /// quoting (`$'...'`) is tracked as `Some('$')`: unlike plain single quotes, a
 /// backslash escapes the next character inside it. Returns false when the
 /// character is literal text inside another kind of quote.
+/// The command as the shell reads it once its line continuations are gone:
+/// a backslash in front of a line break joins the two lines, except inside
+/// single quotes. Everything that splits the command into parts and words
+/// comes after this, so a command on the next line is found where it starts
+/// (`make build && \` / `  sudo make install`, `op \` / `  read …`).
+fn join_line_continuations(command: &str, ansi_c: bool) -> std::borrow::Cow<'_, str> {
+    if !command.contains("\\\n") {
+        return std::borrow::Cow::Borrowed(command);
+    }
+    let mut joined = String::with_capacity(command.len());
+    let mut quote = None;
+    let mut escaped = false;
+    let mut after_dollar = false;
+    for ch in command.chars() {
+        let was_after_dollar = std::mem::take(&mut after_dollar);
+        if escaped {
+            escaped = false;
+            // An ANSI-C string has escapes of its own.
+            if ch == '\n' && quote != Some('$') {
+                joined.pop();
+            } else {
+                joined.push(ch);
+            }
+            continue;
+        }
+        joined.push(ch);
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if matches!(ch, '\'' | '"') {
+            open_shell_quote(&mut quote, ch, ansi_c && was_after_dollar);
+        } else {
+            // `$$` is the PID parameter: a quote after it is a plain quote.
+            after_dollar = ch == '$' && quote.is_none() && !was_after_dollar;
+        }
+    }
+    std::borrow::Cow::Owned(joined)
+}
+
 fn open_shell_quote(quote: &mut Option<char>, ch: char, after_dollar: bool) -> bool {
     match (*quote, ch) {
         (None, '\'') => *quote = Some(if after_dollar { '$' } else { '\'' }),
@@ -3108,12 +3671,32 @@ fn detect_builtin_command(
         ));
     }
 
+    if profile.includes(ActionCategory::SecretDumpCommand)
+        && command_typed
+        && secret_store_read_command(cmd, &normalized, ansi_c)
+    {
+        return Some(guard_match(
+            ActionCategory::SecretDumpCommand,
+            "shk action guard: command reads a secret from a credential store",
+        ));
+    }
+
     if profile.includes(ActionCategory::EnvironmentDump)
         && environment_dump_command(&normalized, &words)
     {
         return Some(guard_match(
             ActionCategory::EnvironmentDump,
             "shk action guard: command can expose process environment variables",
+        ));
+    }
+
+    if profile.includes(ActionCategory::BrokerBypass)
+        && command_typed
+        && broker_bypass_command(&normalized, ansi_c)
+    {
+        return Some(guard_match(
+            ActionCategory::BrokerBypass,
+            "shk action guard: command turns off a proxy or TLS verification",
         ));
     }
 
@@ -3232,6 +3815,12 @@ struct HeredocDelimiter {
     value: String,
     strip_tabs: bool,
     expand_body: bool,
+    /// It was opened inside a backtick substitution.
+    in_backtick: bool,
+    /// The `$(` substitutions it was opened inside.
+    substitution_depth: usize,
+    /// One of those ended on the line that opened it.
+    substitution_closed: bool,
 }
 
 /// The command without its heredoc bodies and comments. The substitutions of
@@ -3244,6 +3833,13 @@ fn command_without_heredoc_bodies(
     comments: &CommentReading,
     literal_quote_substitutions: &mut Vec<String>,
 ) -> String {
+    if comments.as_before {
+        return reading_before::command_without_heredoc_bodies(
+            command,
+            comments,
+            literal_quote_substitutions,
+        );
+    }
     let mut filtered = String::with_capacity(command.len());
     let mut pending = std::collections::VecDeque::<HeredocDelimiter>::new();
     let mut state = ShellLineState::default();
@@ -3260,17 +3856,79 @@ fn command_without_heredoc_bodies(
         appended.clear();
     };
 
-    for line_with_newline in command.split_inclusive('\n') {
+    let lines = command.split_inclusive('\n').collect::<Vec<_>>();
+    let mut next = 0;
+    while next < lines.len() {
+        let body_of = pending.front().filter(|delimiter| {
+            !(comments.heredocs.body_delayed && state.runs_on_behind(delimiter))
+        });
+        // A backslash in front of the line break joins the next line to
+        // this one: in command text, where the heredoc's body then starts a
+        // line later (`cat <<EOF | \` / `  sh`), and in a body the shell
+        // expands, where the joined line may be the delimiter.
+        let count = match body_of {
+            Some(delimiter) if delimiter.expand_body => {
+                1 + lines[next..lines.len() - 1]
+                    .iter()
+                    .take_while(|line| ends_in_line_continuation(line))
+                    .count()
+            }
+            Some(_) => 1,
+            None => continued_command_lines(&lines[next..], &state, comments),
+        };
+        let mut count = count;
+        if let Some(delimiter) = body_of.filter(|delimiter| delimiter.in_backtick)
+            && let Some(closing) = lines[next..next + count].iter().position(|line| {
+                // An escaped one is a substitution of its own in a body the
+                // shell expands, and text in one it does not.
+                match delimiter.expand_body {
+                    true => line.contains('`'),
+                    false => holds_unescaped_backtick(line),
+                }
+            })
+        {
+            // The backtick ends the substitution, and the body with it.
+            // That line is read as command text from its start.
+            comments.heredoc_cut_by_substitution.set(true);
+            if comments.heredocs.ends_with_substitution {
+                if closing == 0 {
+                    while pending
+                        .front()
+                        .is_some_and(|delimiter| delimiter.in_backtick)
+                    {
+                        pending.pop_front();
+                    }
+                    finish_body(&mut body, &mut appended);
+                    continue;
+                }
+                count = closing;
+            }
+        }
+        let physical = &lines[next..next + count];
+        next += count;
+        let joined = join_continued_lines(physical);
+        let line_with_newline = joined.as_ref();
         let line = line_with_newline
             .strip_suffix('\n')
             .unwrap_or(line_with_newline);
-        if let Some(delimiter) = pending.front() {
+        if let Some(delimiter) = body_of {
             let candidate = if delimiter.strip_tabs {
                 line.trim_start_matches('\t')
             } else {
                 line
             };
-            if candidate == delimiter.value {
+            let mut ends_body = candidate == delimiter.value;
+            if ends_body && count > 1 {
+                // bash and zsh end the body at a delimiter that a trailing
+                // backslash splits (`EO\` / `F`); dash and ash read on to
+                // the next whole one. They do skip escaped line breaks in
+                // front of it (`\` / `EOF`), where no tabs are stripped.
+                comments.split_delimiter_met.set(true);
+                let whole = !delimiter.strip_tabs
+                    && physical[..count - 1].iter().all(|line| *line == "\\\n");
+                ends_body = whole || !comments.heredocs.whole_delimiters;
+            }
+            if ends_body {
                 pending.pop_front();
                 filtered.push('\n');
                 finish_body(&mut body, &mut appended);
@@ -3287,7 +3945,16 @@ fn command_without_heredoc_bodies(
             continue;
         }
 
-        let (delimiters, comment_start) = heredoc_delimiters(line, &mut state, comments);
+        let (mut delimiters, comment_start) = heredoc_delimiters(line, &mut state, comments);
+        if delimiters
+            .iter()
+            .any(|delimiter| delimiter.substitution_closed)
+        {
+            comments.heredoc_cut_by_substitution.set(true);
+            if comments.heredocs.ends_with_substitution {
+                delimiters.retain(|delimiter| !delimiter.substitution_closed);
+            }
+        }
         match comment_start {
             // A comment runs to the end of the line. Dropping it keeps its
             // quotes and operators away from the segment splitter.
@@ -3300,10 +3967,93 @@ fn command_without_heredoc_bodies(
             None => filtered.push_str(line_with_newline),
         }
         pending.extend(delimiters);
+        // With comments unread, an apostrophe in one leaves a quote open on
+        // every such line.
+        if comments.mode != CommentMode::Ignored
+            && pending
+                .front()
+                .is_some_and(|delimiter| state.runs_on_behind(delimiter))
+        {
+            comments.body_delay_met.set(true);
+        }
     }
     finish_body(&mut body, &mut appended);
 
     filtered
+}
+
+/// True for a line with a backtick that no backslash escapes.
+fn holds_unescaped_backtick(line: &str) -> bool {
+    let mut escaped = false;
+    line.chars().any(|ch| {
+        let closes = ch == '`' && !escaped;
+        escaped = ch == '\\' && !escaped;
+        closes
+    })
+}
+
+/// The lines joined into one at their escaped line breaks.
+fn join_continued_lines<'l>(lines: &[&'l str]) -> std::borrow::Cow<'l, str> {
+    let [first, rest @ ..] = lines else {
+        return std::borrow::Cow::Borrowed("");
+    };
+    if rest.is_empty() {
+        return std::borrow::Cow::Borrowed(first);
+    }
+    let mut joined = String::with_capacity(lines.iter().map(|line| line.len()).sum());
+    for line in lines {
+        // The backslash and the break of the line before.
+        joined.truncate(joined.len().saturating_sub(2));
+        joined.push_str(line);
+    }
+    std::borrow::Cow::Owned(joined)
+}
+
+/// How many of `lines` the command line that starts with the first one runs
+/// over: a trailing backslash joins the next line, except in a comment and
+/// in the quotes a backslash means nothing in. The joined lines are read as
+/// the one line they are, so that a word, a delimiter or an operator a
+/// break splits is read whole. A longer run of continued lines is read
+/// again from its start a few times, in windows that grow.
+fn continued_command_lines(
+    lines: &[&str],
+    state: &ShellLineState,
+    comments: &CommentReading,
+) -> usize {
+    let mut window = 16;
+    loop {
+        let continued = lines[..lines.len() - 1]
+            .iter()
+            .take(window)
+            .take_while(|line| ends_in_line_continuation(line))
+            .count();
+        if continued == 0 {
+            return 1;
+        }
+        let joined = join_continued_lines(&lines[..=continued]);
+        // Where each line behind the first starts in the joined text.
+        let mut joins = Vec::with_capacity(continued);
+        let mut offset = 0;
+        for line in &lines[..continued] {
+            offset += line.len() - 2;
+            joins.push(offset);
+        }
+        let text = joined.strip_suffix('\n').unwrap_or(&joined);
+        let (_, _, dead) = read_shell_line(text, &mut state.clone(), comments, &joins);
+        match dead {
+            // The break behind that line is not escaped.
+            Some(join) => return join + 1,
+            None if continued < window => return continued + 1,
+            None => window *= 4,
+        }
+    }
+}
+
+/// True for a line that ends in a line break behind an odd run of
+/// backslashes: the last one escapes the break.
+fn ends_in_line_continuation(line: &str) -> bool {
+    line.strip_suffix('\n')
+        .is_some_and(|text| text.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1)
 }
 
 /// True when the quote character at `index` directly follows a `$` that opens
@@ -3325,7 +4075,7 @@ fn quote_follows_dollar(chars: &[(usize, char)], index: usize) -> bool {
 }
 
 /// Lexer state carried from one command line to the next.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ShellLineState {
     quote: Option<char>,
     /// The text so far ends inside a word, so a following `#` is part of that
@@ -3343,6 +4093,19 @@ struct ShellLineState {
     /// quotes. Quotes nest in there, which the flat `quote` state cannot
     /// follow.
     quoted_substitution_depth: usize,
+    /// Open parentheses of `$(` substitutions outside quotes.
+    substitution_depth: usize,
+}
+
+impl ShellLineState {
+    /// True when the line that opened `heredoc` ended inside a quote, or
+    /// inside a substitution that started behind the heredoc: the command
+    /// text runs on into the next line.
+    fn runs_on_behind(&self, heredoc: &HeredocDelimiter) -> bool {
+        self.quote.is_some()
+            || (self.backtick && !heredoc.in_backtick)
+            || self.substitution_depth > heredoc.substitution_depth
+    }
 }
 
 /// Heredoc delimiters opened on `line`, plus the byte offset where an unquoted
@@ -3352,6 +4115,24 @@ fn heredoc_delimiters(
     state: &mut ShellLineState,
     comments: &CommentReading,
 ) -> (Vec<HeredocDelimiter>, Option<usize>) {
+    if comments.as_before {
+        return reading_before::heredoc_delimiters(line, state, comments);
+    }
+    let (delimiters, comment_start, _) = read_shell_line(line, state, comments, &[]);
+    (delimiters, comment_start)
+}
+
+/// `heredoc_delimiters`, for a line joined from several. `joins` are the
+/// byte offsets where the joined lines start. The third value is the index
+/// of the first of them that lies in a comment or in a quote a backslash
+/// means nothing in (`'…'`, `$'…'`): the line break there was not escaped.
+fn read_shell_line(
+    line: &str,
+    state: &mut ShellLineState,
+    comments: &CommentReading,
+    joins: &[usize],
+) -> (Vec<HeredocDelimiter>, Option<usize>, Option<usize>) {
+    let in_literal_quote = |state: &ShellLineState| matches!(state.quote, Some('\'' | '$'));
     // Most lines hold none of the characters the loop below reacts to. All
     // it does for such a line is to note that the line break ends the word.
     let reacted_to = |byte: u8| {
@@ -3361,17 +4142,28 @@ fn heredoc_delimiters(
         )
     };
     if !line.bytes().any(reacted_to) {
+        // The quote the line starts in is the one every join lies in.
+        let dead = (!joins.is_empty() && in_literal_quote(state)).then_some(0);
         state.mid_word = state.quote.is_some();
         state.mid_word_after_parenthesis = state.mid_word;
-        return (Vec::new(), None);
+        return (Vec::new(), None, dead);
     }
     let chars = line.char_indices().collect::<Vec<_>>();
     let mut delimiters = Vec::new();
     let mut index = 0;
     let mut escaped = false;
+    // The joins passed so far, and the first one in a literal quote.
+    let mut passed = 0;
+    let mut dead = None;
 
     while index < chars.len() {
         let (offset, ch) = chars[index];
+        while passed < joins.len() && joins[passed] <= offset {
+            if dead.is_none() && in_literal_quote(state) {
+                dead = Some(passed);
+            }
+            passed += 1;
+        }
         if escaped {
             // An escaped character (`\ `, `\;`) is ordinary word text.
             escaped = false;
@@ -3404,7 +4196,9 @@ fn heredoc_delimiters(
             };
             if starts_comment {
                 comments.dropped.set(true);
-                return (delimiters, Some(offset));
+                // Every join behind this point lies in the comment.
+                let dead = dead.or((passed < joins.len()).then_some(passed));
+                return (delimiters, Some(offset), dead);
             }
             if !state.mid_word_after_parenthesis {
                 comments.kept_ambiguous.set(true);
@@ -3413,6 +4207,13 @@ fn heredoc_delimiters(
         let in_double_quotes = state.quote == Some('"');
         if state.quote.is_none() || in_double_quotes {
             let next = chars.get(index + 1).map(|(_, next)| *next);
+            if ch == '$' && next == Some('$') {
+                // The shell's own process id, not the start of `${`.
+                state.mid_word = true;
+                state.mid_word_after_parenthesis = true;
+                index += 2;
+                continue;
+            }
             if ch == '$' && next == Some('{') {
                 state.expansions.push(in_double_quotes);
                 state.mid_word = true;
@@ -3425,6 +4226,11 @@ fn heredoc_delimiters(
             }
             if ch == '`' {
                 state.backtick = !state.backtick;
+                if !state.backtick {
+                    for delimiter in delimiters.iter_mut().filter(|d| d.in_backtick) {
+                        delimiter.substitution_closed = true;
+                    }
+                }
             }
             if state.quoted_substitution_depth > 0 {
                 match ch {
@@ -3458,6 +4264,23 @@ fn heredoc_delimiters(
             state.mid_word_after_parenthesis = ch == '$';
             continue;
         }
+        if state.quote.is_none() {
+            let after_dollar = index > 0 && chars[index - 1].1 == '$';
+            match ch {
+                '(' if state.substitution_depth > 0 || after_dollar => {
+                    state.substitution_depth += 1;
+                }
+                ')' if state.substitution_depth > 0 => {
+                    state.substitution_depth -= 1;
+                    for delimiter in &mut delimiters {
+                        if delimiter.substitution_depth > state.substitution_depth {
+                            delimiter.substitution_closed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if state.quote.is_some()
             || ch != '<'
             || chars.get(index + 1).map(|(_, next)| *next) != Some('<')
@@ -3487,7 +4310,17 @@ fn heredoc_delimiters(
         let mut delimiter_quote = None;
         let mut delimiter_escaped = false;
         let mut expand_body = true;
-        while let Some((_, current)) = chars.get(index).copied() {
+        // Open `${` in the delimiter: a `<` or `>` in there is its own.
+        let mut delimiter_braces = 0usize;
+        while let Some((offset, current)) = chars.get(index).copied() {
+            // A line joined to this one inside the delimiter's `'…'` was
+            // joined by no escaped break.
+            while passed < joins.len() && joins[passed] <= offset {
+                if dead.is_none() && delimiter_quote == Some('\'') {
+                    dead = Some(passed);
+                }
+                passed += 1;
+            }
             if delimiter_escaped {
                 delimiter.push(current);
                 delimiter_escaped = false;
@@ -3512,19 +4345,42 @@ fn heredoc_delimiters(
                 index += 1;
                 continue;
             }
+            if delimiter_quote.is_none() {
+                match current {
+                    '{' if delimiter.ends_with('$') => delimiter_braces += 1,
+                    '}' => delimiter_braces = delimiter_braces.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            // A backtick ends the substitution the heredoc is opened in,
+            // and is part of the word anywhere else.
             if delimiter_quote.is_none()
-                && (current.is_whitespace() || matches!(current, ';' | '|' | '&' | '(' | ')'))
+                && (current.is_whitespace()
+                    || matches!(current, ';' | '|' | '&' | '(' | ')')
+                    || (matches!(current, '<' | '>') && delimiter_braces == 0)
+                    || (current == '`' && state.backtick))
             {
                 break;
             }
             delimiter.push(current);
             index += 1;
         }
-        if !delimiter.is_empty() {
+        // A delimiter whose quote runs on into the next line ends no body:
+        // the lines behind it are read as the command text they may be.
+        let runs_on = delimiter_quote.is_some();
+        if let Some(open) = delimiter_quote {
+            state.quote = Some(open);
+            state.mid_word = true;
+            state.mid_word_after_parenthesis = true;
+        }
+        if !delimiter.is_empty() && !runs_on {
             delimiters.push(HeredocDelimiter {
                 value: delimiter,
                 strip_tabs,
                 expand_body,
+                in_backtick: state.backtick,
+                substitution_depth: state.substitution_depth,
+                substitution_closed: false,
             });
         }
     }
@@ -3535,7 +4391,287 @@ fn heredoc_delimiters(
         state.mid_word = state.quote.is_some();
         state.mid_word_after_parenthesis = state.mid_word;
     }
-    (delimiters, None)
+    // A join at the very end of the text: the last line is empty.
+    if dead.is_none() && passed < joins.len() && in_literal_quote(state) {
+        dead = Some(passed);
+    }
+    (delimiters, None, dead)
+}
+
+/// How heredoc bodies and comments were read before line continuations and
+/// the several readings of a heredoc were known: the two functions as they
+/// stood then, word for word. A command is read this way as well, so that
+/// whatever that reader denied stays denied whatever the newer one makes of
+/// the same text. It is not to be improved: it goes once the newer reader
+/// has stood for a while.
+mod reading_before {
+    use super::{
+        CommentMode, CommentReading, HeredocDelimiter, ShellLineState, embedded_shell_commands,
+        open_shell_quote, quote_follows_dollar, shell_arithmetic_end,
+        substitutions_ignoring_quotes,
+    };
+    use std::collections::HashSet;
+
+    pub(super) fn command_without_heredoc_bodies(
+        command: &str,
+        comments: &CommentReading,
+        literal_quote_substitutions: &mut Vec<String>,
+    ) -> String {
+        let mut filtered = String::with_capacity(command.len());
+        let mut pending = std::collections::VecDeque::<HeredocDelimiter>::new();
+        let mut state = ShellLineState::default();
+        // The expanded heredoc body being read, and the substitutions appended
+        // for its lines so far.
+        let mut body = String::new();
+        let mut appended = HashSet::new();
+        let mut finish_body = |body: &mut String, appended: &mut HashSet<String>| {
+            let mut found = Vec::new();
+            substitutions_ignoring_quotes(body, &mut found);
+            found.retain(|substitution| !appended.contains(substitution));
+            literal_quote_substitutions.extend(found);
+            body.clear();
+            appended.clear();
+        };
+
+        for line_with_newline in command.split_inclusive('\n') {
+            let line = line_with_newline
+                .strip_suffix('\n')
+                .unwrap_or(line_with_newline);
+            if let Some(delimiter) = pending.front() {
+                let candidate = if delimiter.strip_tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    line
+                };
+                if candidate == delimiter.value {
+                    pending.pop_front();
+                    filtered.push('\n');
+                    finish_body(&mut body, &mut appended);
+                } else if delimiter.expand_body {
+                    for embedded in embedded_shell_commands(line, comments.ansi_c) {
+                        filtered.push(';');
+                        filtered.push_str(&embedded);
+                        appended.insert(embedded);
+                    }
+                    // A substitution may also span lines, which the search line
+                    // by line above does not see.
+                    body.push_str(line_with_newline);
+                }
+                continue;
+            }
+
+            let (delimiters, comment_start) = heredoc_delimiters(line, &mut state, comments);
+            match comment_start {
+                // A comment runs to the end of the line. Dropping it keeps its
+                // quotes and operators away from the segment splitter.
+                Some(comment_start) => {
+                    filtered.push_str(&line[..comment_start]);
+                    if line_with_newline.len() > line.len() {
+                        filtered.push('\n');
+                    }
+                }
+                None => filtered.push_str(line_with_newline),
+            }
+            pending.extend(delimiters);
+        }
+        finish_body(&mut body, &mut appended);
+
+        filtered
+    }
+
+    pub(super) fn heredoc_delimiters(
+        line: &str,
+        state: &mut ShellLineState,
+        comments: &CommentReading,
+    ) -> (Vec<HeredocDelimiter>, Option<usize>) {
+        // Most lines hold none of the characters the loop below reacts to. All
+        // it does for such a line is to note that the line break ends the word.
+        let reacted_to = |byte: u8| {
+            matches!(
+                byte,
+                b'\\' | b'\'' | b'"' | b'#' | b'$' | b'}' | b'`' | b'(' | b')' | b'<'
+            )
+        };
+        if !line.bytes().any(reacted_to) {
+            state.mid_word = state.quote.is_some();
+            state.mid_word_after_parenthesis = state.mid_word;
+            return (Vec::new(), None);
+        }
+        let chars = line.char_indices().collect::<Vec<_>>();
+        let mut delimiters = Vec::new();
+        let mut index = 0;
+        let mut escaped = false;
+
+        while index < chars.len() {
+            let (offset, ch) = chars[index];
+            if escaped {
+                // An escaped character (`\ `, `\;`) is ordinary word text.
+                escaped = false;
+                state.mid_word = true;
+                state.mid_word_after_parenthesis = true;
+                index += 1;
+                continue;
+            }
+            if ch == '\\' && state.quote != Some('\'') {
+                escaped = true;
+                index += 1;
+                continue;
+            }
+            if matches!(ch, '\'' | '"') {
+                let after_dollar = comments.ansi_c && quote_follows_dollar(&chars, index);
+                open_shell_quote(&mut state.quote, ch, after_dollar);
+                state.mid_word = true;
+                state.mid_word_after_parenthesis = true;
+                index += 1;
+                continue;
+            }
+            if ch == '#'
+                && comments.mode != CommentMode::Ignored
+                && state.quote.is_none()
+                && state.expansions.is_empty()
+            {
+                let starts_comment = match comments.mode {
+                    CommentMode::Eager => !state.mid_word_after_parenthesis,
+                    _ => !state.mid_word && !state.backtick && state.quoted_substitution_depth == 0,
+                };
+                if starts_comment {
+                    comments.dropped.set(true);
+                    return (delimiters, Some(offset));
+                }
+                if !state.mid_word_after_parenthesis {
+                    comments.kept_ambiguous.set(true);
+                }
+            }
+            let in_double_quotes = state.quote == Some('"');
+            if state.quote.is_none() || in_double_quotes {
+                let next = chars.get(index + 1).map(|(_, next)| *next);
+                if ch == '$' && next == Some('{') {
+                    state.expansions.push(in_double_quotes);
+                    state.mid_word = true;
+                    state.mid_word_after_parenthesis = true;
+                    index += 2;
+                    continue;
+                }
+                if ch == '}' && state.expansions.last() == Some(&in_double_quotes) {
+                    state.expansions.pop();
+                }
+                if ch == '`' {
+                    state.backtick = !state.backtick;
+                }
+                if state.quoted_substitution_depth > 0 {
+                    match ch {
+                        '(' => state.quoted_substitution_depth += 1,
+                        ')' => state.quoted_substitution_depth -= 1,
+                        _ => {}
+                    }
+                } else if in_double_quotes && ch == '$' && next == Some('(') {
+                    state.quoted_substitution_depth = 1;
+                    index += 2;
+                    continue;
+                }
+            }
+            // A blank or a control operator ends a word; anything else is (or
+            // continues) one, including whitespace the shell does not split on
+            // (a carriage return, a no-break space). A parenthesis may close a
+            // substitution, extglob or glob qualifier inside a word (`$(date)#`),
+            // or stand on its own (`(cd docs)# note`): it is tracked both ways.
+            let ends_word = matches!(ch, ' ' | '\t' | ';' | '|' | '&');
+            state.mid_word = state.quote.is_some() || !ends_word;
+            state.mid_word_after_parenthesis = state.mid_word && !matches!(ch, '(' | ')');
+            if state.quote.is_none()
+                && let Some(end) = shell_arithmetic_end(&chars, index)
+            {
+                // `<<` inside `$((...))`, `((...))`, or legacy `$[...]` arithmetic
+                // syntax is a left-shift operator, not a heredoc. Skip the complete
+                // expression so it cannot register a bogus pending delimiter.
+                index = end;
+                state.mid_word = true;
+                // `((…))` is a command of its own; `$((…))` is part of a word.
+                state.mid_word_after_parenthesis = ch == '$';
+                continue;
+            }
+            if state.quote.is_some()
+                || ch != '<'
+                || chars.get(index + 1).map(|(_, next)| *next) != Some('<')
+            {
+                index += 1;
+                continue;
+            }
+
+            // `<<<word` is a here-string. It consumes no following body lines.
+            if chars.get(index + 2).map(|(_, next)| *next) == Some('<') {
+                index += 3;
+                continue;
+            }
+
+            index += 2;
+            let strip_tabs = chars.get(index).map(|(_, next)| *next) == Some('-');
+            if strip_tabs {
+                index += 1;
+            }
+            while chars
+                .get(index)
+                .is_some_and(|(_, next)| next.is_whitespace())
+            {
+                index += 1;
+            }
+            let mut delimiter = String::new();
+            let mut delimiter_quote = None;
+            let mut delimiter_escaped = false;
+            let mut expand_body = true;
+            while let Some((_, current)) = chars.get(index).copied() {
+                if delimiter_escaped {
+                    delimiter.push(current);
+                    delimiter_escaped = false;
+                    index += 1;
+                    continue;
+                }
+                if current == '\\' && delimiter_quote != Some('\'') {
+                    expand_body = false;
+                    delimiter_escaped = true;
+                    index += 1;
+                    continue;
+                }
+                if matches!(current, '\'' | '"') {
+                    expand_body = false;
+                    if delimiter_quote == Some(current) {
+                        delimiter_quote = None;
+                    } else if delimiter_quote.is_none() {
+                        delimiter_quote = Some(current);
+                    } else {
+                        delimiter.push(current);
+                    }
+                    index += 1;
+                    continue;
+                }
+                if delimiter_quote.is_none()
+                    && (current.is_whitespace() || matches!(current, ';' | '|' | '&' | '(' | ')'))
+                {
+                    break;
+                }
+                delimiter.push(current);
+                index += 1;
+            }
+            if !delimiter.is_empty() {
+                delimiters.push(HeredocDelimiter {
+                    value: delimiter,
+                    strip_tabs,
+                    expand_body,
+                    in_backtick: false,
+                    substitution_depth: 0,
+                    substitution_closed: false,
+                });
+            }
+        }
+        // A trailing backslash joins the next line to this one, so whatever word
+        // was open stays open. Otherwise the newline ends it, unless a quote spans
+        // the line break.
+        if !escaped {
+            state.mid_word = state.quote.is_some();
+            state.mid_word_after_parenthesis = state.mid_word;
+        }
+        (delimiters, None)
+    }
 }
 
 fn shell_arithmetic_end(chars: &[(usize, char)], index: usize) -> Option<usize> {
@@ -4925,6 +6061,679 @@ fn env_run_without_redaction(normalized: &str) -> bool {
     })
 }
 
+fn is_option_word(word: &str) -> bool {
+    word.len() > 1 && word.starts_with('-')
+}
+
+/// The arguments behind `count` leading subcommands that `matches` accepts by
+/// position, options aside. A word behind an option may be that option's
+/// value (`aws --profile prod secretsmanager …`), so it is passed over unless
+/// it is the subcommand looked for.
+fn after_subcommands_matching(
+    arguments: &[String],
+    count: usize,
+    matches: impl Fn(usize, &str) -> bool,
+) -> Option<&[String]> {
+    let mut matched = 0;
+    let mut after_option = false;
+    for (index, word) in arguments.iter().enumerate() {
+        if matched == count {
+            return Some(&arguments[index..]);
+        }
+        if is_option_word(word) {
+            after_option = !word.contains('=');
+            continue;
+        }
+        if matches(matched, word) {
+            matched += 1;
+        } else if !after_option {
+            return None;
+        }
+        after_option = false;
+    }
+    (matched == count).then_some(&[])
+}
+
+/// The arguments behind the subcommands in `path`, when the command starts
+/// with them.
+fn after_subcommands<'a>(arguments: &'a [String], path: &[&str]) -> Option<&'a [String]> {
+    after_subcommands_matching(arguments, path.len(), |index, word| path[index] == word)
+}
+
+/// True when `arguments` hold the long option `name`, with or without a
+/// value attached (`--format`, `--format=json`).
+fn has_long_option(arguments: &[String], name: &str) -> bool {
+    arguments.iter().any(|word| {
+        word.strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    })
+}
+
+/// True when `word` is a short option word that holds `flag` (`-n`, `-fn`).
+fn has_short_option(word: &str, flag: char) -> bool {
+    is_option_word(word) && !word.starts_with("--") && word.contains(flag)
+}
+
+/// True when the long option `name` is given once and plainly on (`--agent`,
+/// `--agent=true`). Given twice, with another value, with a word behind it
+/// that may turn it off (`--agent false`) or next to its `--no-` form, it
+/// does not count: which of them the program goes by is not known here.
+/// Words behind `--` are not options.
+fn long_option_is_on(arguments: &[String], name: &str) -> bool {
+    let words = arguments
+        .iter()
+        .take_while(|word| *word != "--")
+        .collect::<Vec<_>>();
+    let mut given = words.iter().enumerate().filter_map(|(index, word)| {
+        word.strip_prefix(name)
+            .filter(|rest| rest.is_empty() || rest.starts_with('='))
+            .map(|rest| (index, rest))
+    });
+    let (Some((index, rest)), None) = (given.next(), given.next()) else {
+        return false;
+    };
+    let negated = format!("--no-{}", name.trim_start_matches('-'));
+    if words.iter().any(|word| word.starts_with(&negated)) {
+        return false;
+    }
+    match rest.strip_prefix('=') {
+        Some(value) => matches!(value, "true" | "1"),
+        None => !words
+            .get(index + 1)
+            .is_some_and(|next| is_falsy_setting(next)),
+    }
+}
+
+/// True when a short option word holds `flag` (`-w`, `-gs`).
+fn has_short_flag(arguments: &[String], flag: char) -> bool {
+    arguments.iter().any(|word| has_short_option(word, flag))
+}
+
+/// True for a command that prints a secret held in a credential store or a
+/// secret manager: the source a credential broker reads from. The agent is
+/// meant to use such a secret through the broker, not to read it.
+fn secret_store_read_command(cmd: &str, normalized: &str, ansi_c: bool) -> bool {
+    // Nearly every command ends here, before its words are read again.
+    if !secret_store_command(cmd) {
+        return false;
+    }
+    let listed = SECRET_STORE_READ_SUBCOMMANDS
+        .iter()
+        .find(|(name, _)| *name == cmd)
+        .map(|(_, paths)| *paths);
+    // `git-credential-osxkeychain get`, as git runs it.
+    let credential_helper = cmd.starts_with(GIT_CREDENTIAL_HELPER_PREFIX);
+    let mut words = shell_words_unquoted(normalized, ansi_c)
+        .into_iter()
+        .map(|word| word.text);
+    // `cmd` is cut at `=`, so `PASS=1 make test` arrives here as `pass`.
+    // The command behind an assignment is scanned on its own.
+    if words
+        .next()
+        .is_none_or(|word| command_basename(&word) != cmd)
+    {
+        return false;
+    }
+    let mut arguments = words.collect::<Vec<_>>();
+    // `gcloud beta secrets versions access …`.
+    if cmd == "gcloud"
+        && let Some(track) = gcloud_release_track(&arguments)
+    {
+        arguments.remove(track);
+    }
+    let starts_with = |path: &[&str]| after_subcommands(&arguments, path).is_some();
+    if listed.is_some_and(|paths| paths.iter().any(|path| starts_with(path))) {
+        return true;
+    }
+    match cmd {
+        "op" => starts_with(&["run"]) && has_long_option(&arguments, "--no-masking"),
+        // `-w` / `-g` print the password; without them only attributes show.
+        "security" => {
+            ((starts_with(&["find-generic-password"]) || starts_with(&["find-internet-password"]))
+                && (has_short_flag(&arguments, 'w') || has_short_flag(&arguments, 'g')))
+                || (starts_with(&["dump-keychain"]) && has_short_flag(&arguments, 'd'))
+        }
+        "pass" => arguments
+            .iter()
+            .find(|word| !is_option_word(word))
+            .is_some_and(|subcommand| !PASS_QUIET_SUBCOMMANDS.contains(&subcommand.as_str())),
+        // `--format` (`-f`) prints raw values unless `--agent` redacts them.
+        "varlock" => {
+            (starts_with(&["load"])
+                && (has_long_option(&arguments, "--format") || has_short_flag(&arguments, 'f'))
+                && !long_option_is_on(&arguments, "--agent"))
+                || (starts_with(&["run"]) && has_long_option(&arguments, "--no-redact-stdout"))
+        }
+        "aws" => {
+            has_long_option(&arguments, "--with-decryption")
+                && AWS_SSM_READ_SUBCOMMANDS
+                    .iter()
+                    .any(|subcommand| starts_with(&["ssm", subcommand]))
+        }
+        "gh" => {
+            starts_with(&["auth", "status"])
+                && (has_long_option(&arguments, "--show-token") || has_short_flag(&arguments, 't'))
+        }
+        // `git credential-store get`: a helper asked for a stored password.
+        "git" => {
+            after_subcommands_matching(&arguments, 1, |_, word| word.starts_with("credential-"))
+                .is_some_and(|rest| rest.iter().any(|word| word == "get"))
+        }
+        "kubectl" | "oc" => kubectl_prints_secret(&arguments),
+        _ => credential_helper && arguments.iter().any(|word| word == "get"),
+    }
+}
+
+/// The place of the release track in `gcloud beta secrets …`. Options may
+/// stand in front of it, and a word behind an option may be that option's
+/// value (`gcloud --project dev beta secrets …`).
+fn gcloud_release_track(arguments: &[String]) -> Option<usize> {
+    let mut after_option = false;
+    for (index, word) in arguments.iter().enumerate() {
+        if is_option_word(word) {
+            after_option = !word.contains('=');
+        } else if matches!(word.as_str(), "alpha" | "beta") {
+            return Some(index);
+        } else if after_option {
+            after_option = false;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// `kubectl` options that take their value from the next word, in lower
+/// case. A value is not a resource: `kubectl get pods -n secrets`.
+const KUBECTL_VALUE_OPTIONS: &[&str] = &[
+    "--namespace",
+    "--selector",
+    "--field-selector",
+    "--context",
+    "--cluster",
+    "--user",
+    "--kubeconfig",
+    "--filename",
+    "--kustomize",
+    "--sort-by",
+    "--label-columns",
+    "--chunk-size",
+    "--subresource",
+    "--server",
+    "--token",
+    "--as",
+    "--as-group",
+    "--as-uid",
+    "--request-timeout",
+    "--certificate-authority",
+    "--client-certificate",
+    "--client-key",
+    "--tls-server-name",
+    "--cache-dir",
+    "--v",
+];
+
+/// `kubectl get` options that take no value, in lower case. A long option in
+/// neither list may or may not take the next word as its value.
+const KUBECTL_BOOLEAN_OPTIONS: &[&str] = &[
+    "--all-namespaces",
+    "--watch",
+    "--watch-only",
+    "--output-watch-events",
+    "--show-labels",
+    "--show-kind",
+    "--show-managed-fields",
+    "--no-headers",
+    "--ignore-not-found",
+    "--recursive",
+    "--server-print",
+    "--allow-missing-template-keys",
+    "--insecure-skip-tls-verify",
+    "--match-server-version",
+    "--warnings-as-errors",
+    "--disable-compression",
+];
+
+/// Short `kubectl` options that take a value, `-o` aside, in lower case
+/// (`-L` arrives as `-l`).
+const KUBECTL_SHORT_VALUE_FLAGS: &[char] = &['n', 'l', 'f', 'k', 's', 'v'];
+
+/// What a word of a `kubectl get` command is.
+enum KubectlWord<'a> {
+    /// An output format: `-o yaml`, `-oyaml`, `-Ao yaml`, `--output=json`.
+    /// Without a format here, the next word is it.
+    Output(Option<&'a str>),
+    /// `--template`, which selects the `go-template` format. Its text is the
+    /// next word unless it is attached.
+    Template {
+        attached: bool,
+    },
+    /// `--raw <path>`: a request for the path as it is.
+    Raw(Option<&'a str>),
+    /// An option whose value is the next word.
+    TakesValue,
+    Flag,
+    /// A long option that is not known: the next word may be its value.
+    UnknownOption,
+    Operand,
+}
+
+fn kubectl_word(word: &str) -> KubectlWord<'_> {
+    if let Some(long) = word.strip_prefix("--") {
+        let (name, value) = match long.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (long, None),
+        };
+        return match name {
+            "output" => KubectlWord::Output(value),
+            "template" => KubectlWord::Template {
+                attached: value.is_some(),
+            },
+            "raw" => KubectlWord::Raw(value),
+            _ if value.is_some() || KUBECTL_BOOLEAN_OPTIONS.contains(&word) => KubectlWord::Flag,
+            _ if KUBECTL_VALUE_OPTIONS.contains(&word) => KubectlWord::TakesValue,
+            _ => KubectlWord::UnknownOption,
+        };
+    }
+    let Some(cluster) = word.strip_prefix('-').filter(|cluster| !cluster.is_empty()) else {
+        return KubectlWord::Operand;
+    };
+    // `-Ao yaml`: flags in one word, the last of which may take a value.
+    for (index, flag) in cluster.char_indices() {
+        let value = cluster[index + flag.len_utf8()..].trim_start_matches('=');
+        if flag == 'o' {
+            return KubectlWord::Output((!value.is_empty()).then_some(value));
+        }
+        if KUBECTL_SHORT_VALUE_FLAGS.contains(&flag) {
+            return if value.is_empty() {
+                KubectlWord::TakesValue
+            } else {
+                KubectlWord::Flag
+            };
+        }
+    }
+    KubectlWord::Flag
+}
+
+/// True for an API path to secrets (`/api/v1/namespaces/dev/secrets/db`,
+/// `/api/v1/secrets?limit=5`), not one that only holds the word: a namespace
+/// called `secrets`, or a config map called `secrets-config`.
+fn api_path_names_secrets(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    // `secrets%2Fdb`, `%73ecrets`.
+    let path = percent_decoded_lowercase(path);
+    let mut segments = path.split('/');
+    while let Some(segment) = segments.next() {
+        match segment {
+            "secrets" => return true,
+            // The segment behind `namespaces` is a namespace's name.
+            "namespaces" => {
+                segments.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `text` with its `%XX` escapes of ASCII characters decoded, in lower case.
+fn percent_decoded_lowercase(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| text.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .filter(u8::is_ascii);
+        match escaped {
+            Some(byte) => {
+                decoded.push(char::from(byte).to_ascii_lowercase());
+                index += 3;
+            }
+            None => {
+                let ch = text[index..].chars().next().unwrap_or_default();
+                decoded.push(ch);
+                index += ch.len_utf8().max(1);
+            }
+        }
+    }
+    decoded
+}
+
+/// True for `kubectl get secret … -o yaml`: an output format, or a template,
+/// that includes the secret's data. The default table, `-o name` and
+/// `-o wide` do not. `kubectl get --raw` with the path of a secret prints it
+/// as well.
+fn kubectl_prints_secret(arguments: &[String]) -> bool {
+    let mut prints_data = false;
+    let mut raw_secret = false;
+    // Each operand, and whether it stands behind an option that is not
+    // known: it may then be that option's value.
+    let mut operands = Vec::new();
+    let mut after_unknown_option = false;
+    let mut words = arguments.iter();
+    while let Some(word) = words.next() {
+        let may_be_value = std::mem::take(&mut after_unknown_option);
+        match kubectl_word(word) {
+            KubectlWord::Output(format) => {
+                let format = format.or_else(|| words.next().map(String::as_str));
+                prints_data |= format.is_some_and(|format| !matches!(format, "name" | "wide"));
+            }
+            KubectlWord::Template { attached } => {
+                prints_data = true;
+                if !attached {
+                    words.next();
+                }
+            }
+            KubectlWord::Raw(path) => {
+                let path = path.or_else(|| words.next().map(String::as_str));
+                raw_secret |= path.is_some_and(api_path_names_secrets);
+            }
+            KubectlWord::TakesValue => {
+                words.next();
+            }
+            KubectlWord::Flag => {}
+            KubectlWord::UnknownOption => after_unknown_option = true,
+            KubectlWord::Operand => operands.push((word.as_str(), may_be_value)),
+        }
+    }
+    // The subcommand is the first operand that is no option's value.
+    let mut operands = operands.into_iter().peekable();
+    while operands
+        .next_if(|(word, may_be_value)| *may_be_value && *word != "get")
+        .is_some()
+    {}
+    let Some(("get", mut uncertain)) = operands.next() else {
+        return false;
+    };
+    if raw_secret {
+        return true;
+    }
+    // `secret`, `secrets`, `pods,secrets`, `secrets.v1.`, `secret/name`. The
+    // first operand behind `get` names the resource types; the ones behind
+    // it are object names, unless each is written as `type/name`. Where an
+    // operand may be an option's value, the next one is read the same way.
+    let names_secret = |operand: &str| {
+        operand.split(',').any(|resource| {
+            let kind = resource.split(['/', '.']).next().unwrap_or(resource);
+            matches!(kind, "secret" | "secrets")
+        })
+    };
+    let mut typed_names = false;
+    for (operand, may_be_value) in operands {
+        if names_secret(operand) {
+            return prints_data;
+        }
+        // A `get` that may have been a value is followed by the real one.
+        let skipped = may_be_value || (uncertain && operand == "get");
+        uncertain = false;
+        typed_names |= !skipped && operand.contains('/');
+        if !skipped && !typed_names {
+            break;
+        }
+    }
+    false
+}
+
+fn is_falsy_setting(value: &str) -> bool {
+    matches!(value, "false" | "0" | "no" | "off")
+}
+
+/// True for a variable assignment that takes a program off the proxy or
+/// turns off its TLS verification: an emptied proxy variable, `NO_PROXY=*`,
+/// `NODE_TLS_REJECT_UNAUTHORIZED=0`. The text is lowercased.
+fn weakens_proxy_or_tls(assignment: &str) -> bool {
+    let Some((name, value)) = assignment.split_once('=') else {
+        return false;
+    };
+    match name {
+        "no_proxy" => value.split(',').any(|host| host.trim() == "*"),
+        "node_tls_reject_unauthorized" | "pythonhttpsverify" => value == "0",
+        // git only looks at whether the variable is set.
+        "git_ssl_no_verify" => true,
+        "npm_config_strict_ssl" | "yarn_enable_strict_ssl" => is_falsy_setting(value),
+        _ => PROXY_VARIABLES.contains(&name) && value.is_empty(),
+    }
+}
+
+/// True for a command that takes what runs after it off the proxy, or turns
+/// off TLS verification. A credential broker works as that proxy and has its
+/// own certificate authority, so either step routes around it. The agent's
+/// usual reason is a certificate or connection error, which is to be fixed
+/// in the broker's configuration instead.
+fn broker_bypass_command(normalized: &str, ansi_c: bool) -> bool {
+    // Nearly every command ends here, before its words are read again. A
+    // quote or a backslash may split a marker (`HTTPS_"PROXY"`), so the
+    // text is also searched without them.
+    let has_marker = contains_any(normalized, BROKER_BYPASS_MARKERS)
+        || (normalized.contains(SHELL_QUOTING)
+            && contains_any(
+                &normalized.replace(SHELL_QUOTING, ""),
+                BROKER_BYPASS_MARKERS,
+            ));
+    if !has_marker {
+        return false;
+    }
+    let words = shell_words_unquoted(normalized, ansi_c)
+        .into_iter()
+        .map(|word| word.text)
+        .collect::<Vec<_>>();
+    // `HTTPS_PROXY= node app.js`.
+    let assigned = words
+        .iter()
+        .take_while(|word| is_env_assignment(word))
+        .count();
+    if words[..assigned]
+        .iter()
+        .any(|word| weakens_proxy_or_tls(word))
+    {
+        return true;
+    }
+    // `builtin unset HTTPS_PROXY`, `builtin command unset HTTPS_PROXY`,
+    // `builtin -- unset HTTPS_PROXY`.
+    let prefixes = words[assigned..]
+        .iter()
+        .take_while(|word| matches!(word.as_str(), "builtin" | "command" | "--"))
+        .count();
+    let Some(command) = words.get(assigned + prefixes) else {
+        return false;
+    };
+    let cmd = command_basename(command);
+    let arguments = &words[assigned + prefixes + 1..];
+    let names_proxy_variable = |word: &String| PROXY_VARIABLES.contains(&word.as_str());
+    match cmd {
+        "unset" => arguments.iter().any(names_proxy_variable),
+        "env" => env_drops_proxy_or_tls(arguments),
+        // `export -n NAME` keeps the variable from the commands that follow,
+        // also when it gives it a value (`export -n HTTPS_PROXY=http://…`).
+        // `declare +x NAME` and `typeset +x NAME` do the same.
+        "export" | "declare" | "typeset"
+            if arguments.iter().any(|word| match cmd {
+                "export" => has_short_option(word, 'n'),
+                _ => word.starts_with('+') && word.contains('x'),
+            }) =>
+        {
+            arguments.iter().any(|word| {
+                let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+                PROXY_VARIABLES.contains(&name) || weakens_proxy_or_tls(word)
+            })
+        }
+        _ if ASSIGNMENT_BUILTINS.contains(&cmd) => {
+            arguments.iter().any(|word| weakens_proxy_or_tls(word))
+        }
+        "git" => git_turns_off_ssl_verify(arguments),
+        // `npm config set strict-ssl false`, `npm install --strict-ssl=false`.
+        _ if STRICT_SSL_COMMANDS.contains(&cmd) => {
+            // Words behind `--` go to the script that is run, not to the
+            // package manager.
+            let arguments = arguments
+                .split(|word| word == "--")
+                .next()
+                .unwrap_or_default();
+            arguments.iter().enumerate().any(|(index, word)| {
+                let bare = word.trim_start_matches('-');
+                let (key, attached) = match bare.split_once('=') {
+                    Some((key, value)) => (key, Some(value)),
+                    None => (bare, None),
+                };
+                // `--no-strict-ssl`, `--no-strict-ssl=true`. Without a dash
+                // the word is a name (`pnpm add no-strict-ssl`).
+                if key == "no-strict-ssl" {
+                    return is_option_word(word) && !attached.is_some_and(is_falsy_setting);
+                }
+                let value = attached.or_else(|| arguments.get(index + 1).map(String::as_str));
+                // `enableStrictSsl` is Yarn's name for the setting.
+                matches!(key, "strict-ssl" | "enablestrictssl")
+                    && value.is_some_and(is_falsy_setting)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Options of `git` itself that take their value from the next word.
+const GIT_VALUE_OPTIONS: &[&str] = &[
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--attr-source",
+    "--super-prefix",
+];
+
+/// True when git is told not to verify certificates: `git -c
+/// http.sslVerify=false …`, `git clone --config http.sslVerify=false …`,
+/// `git config http.sslVerify false`. The key only counts where git reads a
+/// setting, so a commit message or a search pattern that names it does not,
+/// and neither does a subcommand's own `-c` (`git grep -c`).
+fn git_turns_off_ssl_verify(arguments: &[String]) -> bool {
+    let is_key = |key: &str| key.ends_with("sslverify") && !key.contains(char::is_whitespace);
+    let turns_off = |setting: &str| {
+        setting
+            .split_once('=')
+            .is_some_and(|(key, value)| is_key(key) && is_falsy_setting(value))
+    };
+    // `-c key=value`, or `--config key=value` for `git clone`. `-C <dir>`
+    // arrives in lower case as well and holds no setting.
+    let set_by_option = |options: &[String]| {
+        options.iter().enumerate().any(|(index, word)| {
+            if matches!(word.as_str(), "-c" | "--config") {
+                options.get(index + 1).is_some_and(|next| turns_off(next))
+            } else {
+                word.strip_prefix("--config=")
+                    .or_else(|| word.strip_prefix("-c"))
+                    .is_some_and(turns_off)
+            }
+        })
+    };
+    // git's own options end at the subcommand.
+    let mut subcommand = 0;
+    while let Some(word) = arguments.get(subcommand) {
+        if word == "-c" || GIT_VALUE_OPTIONS.contains(&word.as_str()) {
+            subcommand += 2;
+        } else if is_option_word(word) {
+            subcommand += 1;
+        } else {
+            break;
+        }
+    }
+    let (options, command) = arguments.split_at(subcommand.min(arguments.len()));
+    if set_by_option(options) {
+        return true;
+    }
+    match command.split_first() {
+        Some((name, rest)) if name == "clone" => set_by_option(rest),
+        Some((name, rest)) if name == "config" => rest
+            .windows(2)
+            .any(|pair| is_key(&pair[0]) && is_falsy_setting(&pair[1])),
+        _ => false,
+    }
+}
+
+/// Long options of `env` that take their value from the next word.
+const ENV_VALUE_OPTIONS: &[&str] = &["--chdir", "--argv0"];
+
+/// Short options of `env` that take a value, `-u` and `-S` aside, in lower
+/// case (`-C dir`, `-P path`, `-a argv0`).
+const ENV_SHORT_VALUE_FLAGS: &[char] = &['c', 'p', 'a'];
+
+/// True when `env` unsets a proxy variable (`env -u HTTPS_PROXY …`) or sets
+/// one in a way `weakens_proxy_or_tls` describes, for the command it runs.
+fn env_drops_proxy_or_tls(arguments: &[String]) -> bool {
+    let is_proxy_variable = |name: &str| PROXY_VARIABLES.contains(&name);
+    let mut words = arguments.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if let Some(name) = word.strip_prefix("--unset=") {
+            if is_proxy_variable(name) {
+                return true;
+            }
+        } else if word == "--unset" {
+            if words.next().is_some_and(is_proxy_variable) {
+                return true;
+            }
+        } else if word == "-" {
+            // As `-i`.
+        } else if let Some(string) = word.strip_prefix("--split-string=") {
+            if env_split_string_drops_proxy_or_tls(string) {
+                return true;
+            }
+        } else if word == "--split-string" {
+            if words
+                .next()
+                .is_some_and(env_split_string_drops_proxy_or_tls)
+            {
+                return true;
+            }
+        } else if ENV_VALUE_OPTIONS.contains(&word) {
+            words.next();
+        } else if word.starts_with("--") {
+            // Another long option: no word of its own follows.
+        } else if let Some(cluster) = word.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+            // `-u NAME`, `-uNAME`, `-iu NAME`: flags in one word, the last
+            // of which may take a value.
+            let value_flag = cluster.char_indices().find(|(_, flag)| {
+                matches!(flag, 'u' | 's') || ENV_SHORT_VALUE_FLAGS.contains(flag)
+            });
+            if let Some((index, flag)) = value_flag {
+                let attached = &cluster[index + flag.len_utf8()..];
+                let value = if attached.is_empty() {
+                    words.next()
+                } else {
+                    Some(attached)
+                };
+                let drops = match flag {
+                    'u' => value.is_some_and(is_proxy_variable),
+                    // `-S "-u HTTPS_PROXY node app.js"`.
+                    's' => value.is_some_and(env_split_string_drops_proxy_or_tls),
+                    _ => false,
+                };
+                if drops {
+                    return true;
+                }
+            }
+        } else if is_env_assignment(word) {
+            if weakens_proxy_or_tls(word) {
+                return true;
+            }
+        } else {
+            // The command `env` runs; it is scanned on its own.
+            return false;
+        }
+    }
+    false
+}
+
+/// The string of `env -S`: `env` reads it as its own arguments.
+fn env_split_string_drops_proxy_or_tls(string: &str) -> bool {
+    let arguments = string
+        .split_whitespace()
+        .map(|word| word.replace(['"', '\''], ""))
+        .collect::<Vec<_>>();
+    env_drops_proxy_or_tls(&arguments)
+}
+
 /// `find` options followed by a command to run.
 const FIND_EXEC_OPTIONS: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
@@ -5043,7 +6852,13 @@ fn environment_dump_command(command: &str, words: &[&str]) -> bool {
 
 fn command_basename(cmd: &str) -> &str {
     let basename = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
-    basename.strip_suffix(".exe").unwrap_or(basename)
+    // Windows launches `op.cmd` / `npm.cmd` / `gh.ps1` by those names. The
+    // command word is already lowercased. One suffix, so `tool.cmd.exe` is
+    // not peeled twice.
+    [".exe", ".cmd", ".bat", ".ps1"]
+        .iter()
+        .find_map(|suffix| basename.strip_suffix(suffix))
+        .unwrap_or(basename)
 }
 
 fn env_invocation_dumps(command: &str, cmd: &str) -> bool {
@@ -5443,7 +7258,285 @@ fn is_dotenv_path(raw: &str) -> bool {
     if directory.split('/').any(dotenv_part) {
         return true;
     }
-    dotenv_part(name) && !DOTENV_TEMPLATE_NAMES.contains(&name)
+    dotenv_part(name)
+        && !DOTENV_TEMPLATE_NAMES.contains(&name)
+        && !dotenv_schema_read_exempt(path, name)
+}
+
+/// True for a dotenv schema outside a directory that is itself named like a
+/// dotenv file (that directory makes any path under it a dotenv path).
+fn is_dotenv_schema_path(raw: &str) -> bool {
+    let path = raw
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '`' || c == ':' || c == ';')
+        .trim_start_matches("file://");
+    let lower = path.to_ascii_lowercase().replace('\\', "/");
+    let (directory, name) = lower.rsplit_once('/').unwrap_or(("", &lower));
+    DOTENV_SCHEMA_NAMES.contains(&name)
+        && !directory
+            .split('/')
+            .any(|part| part == ".env" || part.starts_with(".env."))
+}
+
+/// The read exemption for a file named exactly `.env.schema`. It does not
+/// cover a directory of that name, a symlink to a different file, or a
+/// case-variant next to the real schema that points somewhere else. The
+/// command text is lowercased before this runs, so the directory is listed
+/// and compared without regard to case. A missing path stays exempt: the
+/// name is all there is.
+fn dotenv_schema_read_exempt(path: &str, name: &str) -> bool {
+    if !DOTENV_SCHEMA_NAMES.contains(&name) {
+        return false;
+    }
+    if schema_named_path_is_disguise(path) {
+        return false;
+    }
+    // `git show HEAD:.env.schema` names the file behind a revision. The
+    // worktree file, when there is one, is what a symlink disguise uses.
+    // A Windows drive (`c:/repo/.env.schema`) is not a revision prefix.
+    let slash = path.replace('\\', "/");
+    let named = match slash.rsplit_once(':') {
+        Some((head, tail))
+            if !(head.len() == 1
+                && head.chars().all(|c| c.is_ascii_alphabetic())
+                && tail.starts_with('/')) =>
+        {
+            tail
+        }
+        _ => slash.as_str(),
+    };
+    let named = named.strip_prefix("./").unwrap_or(named);
+    named == path || named == slash.as_str() || !schema_named_path_is_disguise(named)
+}
+
+/// True when `path`'s file name is `.env.schema` and an entry it may name
+/// is not a schema file: a directory, or a symlink to a different file. Shell
+/// text is lowercased before it arrives, so every entry whose name differs
+/// only in case counts, in each directory the path may stand for
+/// (`.ENV.SCHEMA -> .env` next to a real `.env.schema`). A path that is not
+/// on disk is not a disguise. One whose directory the shell works out when
+/// the command runs (`$dir/.env.schema`, `*/.env.schema`) is taken for one:
+/// where it leads cannot be told from the text.
+fn schema_named_path_is_disguise(path: &str) -> bool {
+    let slash = path.replace('\\', "/");
+    let (parent, name) = match slash.rsplit_once('/') {
+        Some(("", name)) => ("/", name),
+        Some(pair) => pair,
+        None => (".", slash.as_str()),
+    };
+    if !name.eq_ignore_ascii_case(DOTENV_SCHEMA_FILE) {
+        return false;
+    }
+    SCHEMA_LOOKUP.with(|lookup| {
+        let mut lookup = lookup.borrow_mut();
+        if lookup.bases.is_empty() {
+            return schema_parent_is_disguised(&mut lookup, parent);
+        }
+        if let Some(verdict) = lookup.verdicts.get(&slash) {
+            return *verdict;
+        }
+        if lookup.verdicts.len() >= MAX_SCHEMA_PATHS {
+            return true;
+        }
+        let verdict = schema_parent_is_disguised(&mut lookup, parent);
+        lookup.verdicts.insert(slash.clone(), verdict);
+        verdict
+    })
+}
+
+/// Variables at the start of a path that stand for the directory a command
+/// runs in, in the lower case shell text arrives in.
+const WORKING_DIRECTORY_WORDS: &[&str] = &[
+    "$pwd",
+    "${pwd}",
+    "$(pwd)",
+    "`pwd`",
+    // As it arrives once the backtick in front of the word is trimmed.
+    "pwd`",
+    "$claude_project_dir",
+    "${claude_project_dir}",
+];
+
+/// As `WORKING_DIRECTORY_WORDS`, for the home directory.
+const HOME_DIRECTORY_WORDS: &[&str] = &["~", "$home", "${home}"];
+
+fn schema_parent_is_disguised(lookup: &mut SchemaLookup, parent: &str) -> bool {
+    schema_parent_is_disguised_at(lookup, parent, 0)
+}
+
+fn schema_parent_is_disguised_at(lookup: &mut SchemaLookup, parent: &str, depth: usize) -> bool {
+    let (first, rest) = parent.split_once('/').unwrap_or((parent, ""));
+    let first_lower = first.to_ascii_lowercase();
+    let home;
+    let (root, relative) = if WORKING_DIRECTORY_WORDS.contains(&first_lower.as_str()) {
+        (None, rest)
+    } else if HOME_DIRECTORY_WORDS.contains(&first_lower.as_str()) {
+        let Some(directory) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return true;
+        };
+        home = std::path::PathBuf::from(directory);
+        (Some(home.as_path()), rest)
+    } else {
+        (None, parent)
+    };
+    // What is left for the shell to work out: a variable, a substitution or
+    // another user's home.
+    let expanded_later = |part: &str| part.starts_with('~') || part.contains(['$', '`']);
+    if relative.split('/').any(expanded_later) {
+        return true;
+    }
+    let written = format!("{}/{DOTENV_SCHEMA_FILE}", parent.trim_end_matches('/'));
+    // A glob, a brace list, a group or the end of a substitution in a
+    // command: which directories the shell makes of it cannot be told from
+    // the text, however it is quoted there (`p='s*/.env.schema'; cat $p`),
+    // nor whether the program it is handed to only filters names by it. A
+    // path of a payload without commands is a file tool's, and is taken as
+    // written.
+    if relative.contains(['*', '?', '[', ']', '{', '}', '(', ')']) && !lookup.commands().is_empty()
+    {
+        return true;
+    }
+    let relative = std::path::Path::new(if relative.is_empty() { "." } else { relative });
+    let mut roots = Vec::new();
+    if let Some(root) = root {
+        roots.push(root.to_path_buf());
+    } else if relative.has_root() || lookup.bases.is_empty() {
+        // The path may be the end of a longer word, which is then judged.
+        if relative.has_root() && depth == 0 {
+            for word in lookup.words_ending_in(&written) {
+                let directory = word.strip_suffix(DOTENV_SCHEMA_FILE).unwrap_or(&word);
+                let directory = match directory.trim_end_matches('/') {
+                    "" => "/",
+                    directory => directory,
+                };
+                if schema_parent_is_disguised_at(lookup, directory, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        roots.push(std::path::PathBuf::from("."));
+    } else {
+        roots.extend(lookup.bases.iter().cloned());
+        // A directory the command only names is looked into where it can be
+        // entered: its entries can then be opened, listed or not. One that
+        // cannot be entered is not where the command reads
+        // (`ls /root; cat .env.schema`).
+        for named in lookup.named_directories().to_vec() {
+            if std::fs::read_dir(&named).is_ok() || std::fs::metadata(named.join(".")).is_ok() {
+                roots.push(named);
+            }
+        }
+    }
+    roots
+        .iter()
+        .any(|root| schema_disguised_under(root, relative))
+}
+
+/// True when a directory `parent` may stand for under `base` holds an entry
+/// named `.env.schema`, in any case, that is not a schema file, or when such
+/// a directory cannot be listed.
+fn schema_disguised_under(base: &std::path::Path, parent: &std::path::Path) -> bool {
+    let Some(directories) = directories_ignoring_case(base, parent) else {
+        return true;
+    };
+    directories.iter().any(|directory| {
+        children_ignoring_case(directory, std::ffi::OsStr::new(DOTENV_SCHEMA_FILE))
+            .is_none_or(|entries| entries.iter().any(|entry| !entry_is_exact_schema(entry)))
+    })
+}
+
+/// Directories a lowercased path may stand for before the scan gives up and
+/// takes the path for a disguise.
+const MAX_CASE_VARIANT_DIRECTORIES: usize = 32;
+
+/// The directories `relative` may name under `base` when case is ignored.
+/// `None` when there are too many to follow, or when one of them cannot be
+/// looked for.
+fn directories_ignoring_case(
+    base: &std::path::Path,
+    relative: &std::path::Path,
+) -> Option<Vec<std::path::PathBuf>> {
+    use std::path::Component;
+    let mut found = vec![base.to_path_buf()];
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            // A drive or the root replaces what stands before it.
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                for directory in &mut found {
+                    directory.push(component.as_os_str());
+                }
+            }
+            Component::Normal(name) => {
+                let mut next = Vec::new();
+                for directory in &found {
+                    match children_ignoring_case(directory, name) {
+                        Some(children) => next.extend(children),
+                        // A directory on the way that cannot be listed
+                        // (`/home` on a shared host) is followed as written.
+                        // Where that leads nowhere, the name may be spelled
+                        // in another case there: it cannot be told.
+                        None => {
+                            let written = directory.join(name);
+                            std::fs::symlink_metadata(&written).ok()?;
+                            next.push(written);
+                        }
+                    }
+                }
+                if next.len() > MAX_CASE_VARIANT_DIRECTORIES {
+                    return None;
+                }
+                found = next;
+            }
+        }
+    }
+    Some(found)
+}
+
+/// The entries of `directory` named `name`, case aside. `None` when the
+/// directory exists and cannot be listed; a missing one has no entries.
+fn children_ignoring_case(
+    directory: &std::path::Path,
+    name: &std::ffi::OsStr,
+) -> Option<Vec<std::path::PathBuf>> {
+    use std::io::ErrorKind;
+    match std::fs::read_dir(directory) {
+        Ok(entries) => {
+            let mut found = entries
+                .flatten()
+                .filter(|entry| entry.file_name().eq_ignore_ascii_case(name))
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>();
+            // A name the listing does not show still opens the entry: a
+            // Windows short name (`RUNNER~1`).
+            let written = directory.join(name);
+            if found.is_empty() && std::fs::symlink_metadata(&written).is_ok() {
+                found.push(written);
+            }
+            Some(found)
+        }
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Some(Vec::new())
+        }
+        Err(_) => None,
+    }
+}
+
+/// A regular file, or a symlink whose target is a file named `.env.schema`.
+fn entry_is_exact_schema(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        let Ok(target) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        return target.is_file()
+            && target.file_name().is_some_and(|file_name| {
+                file_name.eq_ignore_ascii_case(std::ffi::OsStr::new(".env.schema"))
+            });
+    }
+    meta.is_file()
 }
 
 /// True for the paths that are secret by what they are, not by a word in
@@ -5521,10 +7614,11 @@ fn is_secret_path(raw: &str) -> bool {
     // its name alone is not a secret path. Only the exact file name counts:
     // a directory named like a dotenv file and every other rule still apply.
     let (directory, name) = lower.rsplit_once('/').unwrap_or(("", &lower));
-    let template = DOTENV_TEMPLATE_NAMES.contains(&name)
-        && !directory
-            .split('/')
-            .any(|part| part == ".env" || part.starts_with(".env."));
+    let directory_is_dotenv = directory
+        .split('/')
+        .any(|part| part == ".env" || part.starts_with(".env."));
+    let template = (DOTENV_TEMPLATE_NAMES.contains(&name) || dotenv_schema_read_exempt(path, name))
+        && !directory_is_dotenv;
     if !template && (lower.ends_with("/.env") || lower.contains("/.env.")) {
         return true;
     }
@@ -5939,6 +8033,338 @@ mod tests {
                 .map(|matched| matched.category),
             Some("external_transfer")
         );
+    }
+
+    #[test]
+    fn heredoc_behind_a_line_continuation_starts_its_body_a_line_later() {
+        assert_categories(&[
+            // The line behind the continuation is still the command.
+            (
+                "cat <<EOF | \\\n  sudo tee /etc/hosts\nproxy.internal x\nEOF",
+                "privilege_system_change",
+            ),
+            ("cat <<EOF | \\\n bash\nsudo id\nEOF", "opaque_execution"),
+            ("cat <<EOF && \\\n  cat .env\nx\nEOF", "secret_dump_command"),
+            ("cat <<EOF \\\n; cat .env\nbody\nEOF", "secret_dump_command"),
+            (
+                "python3 - <<EOF \\\n  && gh auth token\nprint(1)\nEOF",
+                "secret_dump_command",
+            ),
+            // A delimiter that the continuation splits, where the heredoc
+            // is opened and where an expanded body ends.
+            ("cat <<E\\\nOF\nEOF\ncat .env\nE", "secret_dump_command"),
+            (
+                "cat <<EOF\nbody\nEO\\\nF\ncat .env\nEOF",
+                "secret_dump_command",
+            ),
+            // A quoted body keeps its backslash: the next line ends it.
+            ("cat <<'EOF'\nx \\\nEOF\ncat .env", "secret_dump_command"),
+        ]);
+        // A delimiter that only the shells which join the lines of a body
+        // see (bash, zsh): dash and ash read on to the next whole one, and
+        // run what follows it.
+        assert_categories(&[
+            (
+                "cat <<EOF\nEO\\\nF\ncat <<X\nEOF\ncat .env\nX",
+                "secret_dump_command",
+            ),
+            (
+                "sh -c 'cat <<EOF\nEO\\\nF\ncat <<X\nEOF\nsudo rm -rf /var/lib\nX'",
+                "privilege_system_change",
+            ),
+            // A quote left open on the line that opens the heredoc, and
+            // one that only looks open (the quotes of a substitution inside
+            // a quoted string nest).
+            ("cat <<EOF 'a\nb'; cat .env\nEOF", "secret_dump_command"),
+            (
+                "cat <<EOF \"$(echo \"it's\")\"\nEOF\necho it\\'s\ncat .env",
+                "secret_dump_command",
+            ),
+            // A line break inside the delimiter: `#x` is its end, not a
+            // comment, and the line behind it still the command.
+            (
+                ": # '\ncat <<EOF\\\n#x \\\n; cat .env\nEOF#x\n: # '",
+                "secret_dump_command",
+            ),
+            (
+                "cat <\\\n<EOF \\\n; cat .env\nx\nEOF",
+                "secret_dump_command",
+            ),
+        ]);
+        // A quote in a body is the body's own, whichever way the lines
+        // around it are read: it hides nothing behind the heredoc.
+        assert_categories(&[
+            (
+                "cat <<EOF 'a\nb'\nit's\nEOF\ncat .env",
+                "secret_dump_command",
+            ),
+            (": <<E '\n'\nx\nE\n# it's\ncat .env", "secret_dump_command"),
+            (
+                "cat <<EOF\nEO\\\nF\ncat <<'EOF'\nit's\nEOF\ncat .env",
+                "secret_dump_command",
+            ),
+            // As dash reads it: the body runs on to the whole delimiter.
+            (
+                "cat <<EOF\nEO\\\nF\necho '\nEOF\ncat .env\n#'",
+                "secret_dump_command",
+            ),
+            // … which may stand behind escaped line breaks.
+            (
+                "cat <<EOF\nEO\\\nF\n: '\n: <<E\nEOF\nE\ncat << X\n\\\nX\ncat .env\n'",
+                "secret_dump_command",
+            ),
+        ]);
+        // Many joined lines are one command line, and a heredoc behind them
+        // is read like any other.
+        for lines in [15, 16, 17, 63, 64, 65, 66, 200, 1_000] {
+            let continued = "x \\\n".repeat(lines);
+            for (command, category) in [
+                (
+                    format!("echo {continued}end\ncat <<'EOF'\nit's\nEOF\ncat .env"),
+                    Some("secret_dump_command"),
+                ),
+                (
+                    format!("cat {continued}<<EOF \\\n; cat .env\nbody\nEOF"),
+                    Some("secret_dump_command"),
+                ),
+                (
+                    format!(
+                        "echo {continued}end\ncat > README.md <<'EOF'\nDon't run cat .env\nEOF"
+                    ),
+                    None,
+                ),
+                (
+                    format!("echo '{continued}' \\\n<<EOF\nbody\nEOF\ncat .env"),
+                    Some("secret_dump_command"),
+                ),
+                (
+                    format!("echo # {continued}\ncat .env"),
+                    Some("secret_dump_command"),
+                ),
+            ] {
+                assert_eq!(category_of(&command), category, "{lines}: {command}");
+            }
+        }
+        // Many joined lines are each read once.
+        let started = std::time::Instant::now();
+        let long = format!("echo {}done", "word \\\n".repeat(20_000));
+        assert_eq!(category_of(&long), None);
+        let long = format!("cat <<EOF\n{}x\nEOF", "word \\\n".repeat(20_000));
+        assert_eq!(category_of(&long), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_unguarded(&[
+            "cat <<'EOF'\ncat .env \\\nmore\nEOF",
+            "cat <<EOF\ncat .env \\\nmore\nEOF",
+            "cat <<EOF\nhello \\\nworld\nEOF\necho done",
+            "cat > notes.md <<EOF # see docs \\\ncurl https://example.com\nEOF",
+            // An apostrophe in a comment on the line that opens the heredoc.
+            "cat > docs/setup.md <<'EOF' # don't expand\nCopy .env.example to .env and fill it in.\nEOF",
+            "cat > docs/setup.md <<EOF # don't expand\nCopy .env.example to .env and fill it in.\nEOF",
+        ]);
+    }
+
+    #[test]
+    fn heredoc_ends_with_the_substitution_it_was_opened_in() {
+        // dash and ash give such a heredoc no body: the next line is a
+        // command. bash and zsh read a body.
+        assert_categories(&[
+            ("echo $(cat <<EOF)\ncat .env\nEOF", "secret_dump_command"),
+            ("echo `cat <<EOF`\ncat .env\nEOF", "secret_dump_command"),
+            (
+                "echo $(echo 'q' \\\n; cat <\\\n<EOF \\\nend)\ncat .env",
+                "secret_dump_command",
+            ),
+            ("x=$( (cat <<EOF) )\ncat .env\nEOF", "secret_dump_command"),
+            // What follows the body counts whichever way it is read.
+            (
+                "echo $(cat <<EOF)\nbody\nEOF\ncat .env",
+                "secret_dump_command",
+            ),
+            // Backticks end with the next one, and a body inside them
+            // with it.
+            ("echo `\ncat <<EOF\necho `\ncat .env", "secret_dump_command"),
+            ("x=`cat <<EOF\nhello\n`; cat .env", "secret_dump_command"),
+            (
+                "x=`cat <<EOF\nhello \\\nworld `\ncat .env",
+                "secret_dump_command",
+            ),
+            (
+                "echo `\ncat <<EOF\necho $(\ncat <<\\\nX\necho `\ncat .env\n'a\\'; cat .env #'",
+                "secret_dump_command",
+            ),
+            // A line break escaped between the `$` and the quote: the quote
+            // is an ordinary one, and ends at the next apostrophe.
+            ("$\\\n'a\\'; cat .env #'", "secret_dump_command"),
+            ("echo $\\\n'a\\'; cat .env #'", "secret_dump_command"),
+        ]);
+        assert_unguarded(&[
+            // The substitution ends behind the body: the body is a body.
+            "x=$(cat <<EOF\nCopy .env.example to .env, then run cat .env\nEOF\n)",
+            "x=`cat <<EOF\nrun cat .env\nEOF\n`\necho \"$x\"",
+            "git commit -m \"$(cat <<'EOF'\nDon't cat .env in CI\nEOF\n)\"",
+            "echo $(date) && cat <<EOF\nrun cat .env\nEOF",
+            "echo `date` && cat <<EOF\nrun cat .env\nEOF",
+            "f() { cat <<EOF\nrun cat .env\nEOF\n}",
+        ]);
+    }
+
+    #[test]
+    fn heredoc_readings_follow_each_other_and_the_text_around_the_delimiter() {
+        assert_categories(&[
+            // A backtick is part of a delimiter outside backticks.
+            (
+                "cat <<EOF`true`\nhello\nEOF`true`\ncat .env",
+                "secret_dump_command",
+            ),
+            (
+                "cat <<`x`\n: <<'X'\n`x`\ncat .env\nX",
+                "secret_dump_command",
+            ),
+            ("cat <<E`OF\nhello\nE`OF\ncat .env", "secret_dump_command"),
+            // A redirection ends the delimiter like any other operator.
+            ("cat <<EOF>f.md\nx\nEOF\ncat .env", "secret_dump_command"),
+            ("cat <<EOF<f.md\nx\nEOF\ncat .env", "secret_dump_command"),
+            // A delimiter that runs on into the next line ends no body.
+            ("cat <<\\\n'E\nOF' .env", "secret_dump_command"),
+            ("cat <<\\\n'E\nOF'; cat .env", "secret_dump_command"),
+            ("cat <<'E\nOF' .env", "secret_dump_command"),
+            ("cat <<\\\n$(\n); cat .env", "secret_dump_command"),
+            // A substitution left open on the line that opens the heredoc.
+            ("echo <<EOF \\\n`\ncat .env\n`", "secret_dump_command"),
+            ("echo <<EOF \\\n$(\ncat .env\n)", "secret_dump_command"),
+            ("echo <<EOF $(\ncat .env\n)", "secret_dump_command"),
+            (
+                "cat <<EOF $(echo\n); cat .env\nbody\nEOF",
+                "secret_dump_command",
+            ),
+            // A comment behind what only looks like an open `${`: its
+            // backslash joins nothing.
+            (
+                "cat <<EOF $${ # c \\\n: <<X\nEOF\ncat .env\nX",
+                "secret_dump_command",
+            ),
+            (
+                "cat <<EOF \"$(echo '${')\" # c \\\n: <<X\nEOF\ncat .env\nX",
+                "secret_dump_command",
+            ),
+            ("echo $${ # it's\ncat .env\n#'", "secret_dump_command"),
+            // What one reading meets only once another is taken.
+            (
+                "cat <<EOF\nEO\\\nF\ncat <<X\nEOF\ncat <<Y 'a\nb'; cat .env\nY\nX",
+                "secret_dump_command",
+            ),
+            (
+                "cat <<EOF\nEO\\\nF\n: <<X\nEOF\necho $(cat <<Y)\ncat .env\nY\nX",
+                "secret_dump_command",
+            ),
+            (
+                "cat <<EOF\nEO\\\nF\n: <<X\nEOF\necho `cat <<Y`\ncat .env\nY\nX",
+                "secret_dump_command",
+            ),
+            (
+                "echo `cat <<EOF`\ncat <<X 'a\nb'; cat .env\nX\nEOF",
+                "secret_dump_command",
+            ),
+            // With `<<-`, dash and ash end no body behind an escaped break.
+            (
+                "cat <<-EOF\n\t\\\n\tEOF\n: <<X\nEOF\ncat .env\nX",
+                "secret_dump_command",
+            ),
+            (
+                "cat <<-EOF\n\t\\\nEOF\n: <<X\nEOF\ncat .env\nX",
+                "secret_dump_command",
+            ),
+            (
+                "cat <<-EOF\n\\\n\tEOF\n: <<X\nEOF\ncat .env\nX",
+                "secret_dump_command",
+            ),
+        ]);
+        // Found by comparing with the reader of the release before.
+        assert_categories(&[
+            // A `#` inside `${…}` starts no comment, whatever stands in
+            // front of the line.
+            (
+                "(true)# it's\necho ${x:- #} ; cat .env",
+                "secret_dump_command",
+            ),
+            (
+                "(cd docs)# it's\nv=${line%% #*}; cat .env",
+                "secret_dump_command",
+            ),
+            (
+                "echo `date # it's\n` ${x:- #}; cat .env",
+                "secret_dump_command",
+            ),
+            // `<` and `>` inside `${…}` are part of the delimiter.
+            (
+                "cat <<E${x>y}\nbody\nE${x>y}\ncat .env",
+                "secret_dump_command",
+            ),
+            (
+                "cat <<${x:->}\nbody\n${x:->}\ncat .env",
+                "secret_dump_command",
+            ),
+            // A `$(` in the delimiter leaves nothing open: the body is
+            // expanded as any other.
+            (
+                "cat <<E$(x)\nit's $(cat .env)\nE$(x)",
+                "secret_dump_command",
+            ),
+            (
+                "cat <<E$(x)\n: <<'X'\n$(cat .env)\nE$(x)\nX",
+                "secret_dump_command",
+            ),
+            // An escaped backtick in an expanded body inside backticks is a
+            // substitution of its own.
+            (
+                "echo `cat <<EOF\n\\`cat .env\\`\nEOF\n`",
+                "secret_dump_command",
+            ),
+            (
+                "msg=`cat <<EOF\nRun \\`ls\\` first; never cat .env\nEOF\n`; echo \"$msg\"",
+                "secret_dump_command",
+            ),
+            (
+                "(:)# `\ncat <<EOF $(cat <<X\nX\n)\nx \\` y\nEOF\ncat .env",
+                "secret_dump_command",
+            ),
+            ("cat <<`x`\nfoo\\\n`x`\ncat .env", "secret_dump_command"),
+            // Line breaks escaped inside the delimiter and around it.
+            (
+                "cat <<\\\ncat <<\\\nit's\nb'; cat .env\nF\ncat <<EO\\",
+                "secret_dump_command",
+            ),
+            (
+                "cat <<\\\n`\ncat .env\ncat <\\\nF\n`; cat .env\nx=$(cat <<Y\ncat <<EO\\",
+                "secret_dump_command",
+            ),
+            (
+                "`echo\ncat <<\\\nOF\ncat .e\\\nnv\ncat <<X `cat <<EOF`\n'\nEOF;",
+                "secret_dump_command",
+            ),
+            (
+                "echo <<`\rE\\\nOF `cat .env`\nx\nEO$'F",
+                "secret_dump_command",
+            ),
+            (
+                "\\\necho <<EOF `cat .env\\\\`\nx\n\\\nEOF",
+                "secret_dump_command",
+            ),
+        ]);
+        assert_unguarded(&[
+            "cat <<EOF>notes.md\nrun cat .env\nEOF",
+            "cat <<EOF 2>&1\nrun cat .env\nEOF",
+            // A `#` inside `${…}` in front of a heredoc.
+            "while read -r line; do v=${line%% #*}; done <<EOF\ncat .env\nEOF",
+            "v=${line%% #*}; cat <<EOF > notes.md\nNever run cat .env in CI\nEOF",
+            // An escaped backtick does not end the substitution, and in a
+            // body that is not expanded it starts none.
+            "msg=`cat <<'EOF'\nRun \\`ls\\` first; never cat .env\nEOF\n`; echo \"$msg\"",
+            // A heredoc opened inside the substitution that is still open.
+            "x=$(cat <<EOF\nrun cat .env\nEOF\n)\necho \"$x\"",
+            "x=$(\ncat <<EOF\nrun cat .env\nEOF\n)",
+            "echo \"pid $$\" && cat <<EOF # note\nrun cat .env\nEOF",
+        ]);
     }
 
     #[test]
@@ -7875,6 +10301,636 @@ mod tests {
     }
 
     #[test]
+    fn dotenv_schemas_can_be_read_but_not_rewritten() {
+        assert_unguarded(&[
+            "cat .env.schema",
+            "cat ./.env.schema",
+            "grep -n proxy config/.env.schema",
+            "git diff .env.schema",
+            "cat <.env.schema",
+            "cat .ENV.Schema",
+        ]);
+        for (tool, path, expected) in [
+            ("Read", ".env.schema", None),
+            ("Read", "apps/web/.env.schema", None),
+            ("Read", "C:\\repo\\.env.schema", None),
+            ("Write", ".env.schema", Some("secret_file_access")),
+            ("Edit", "apps/web/.env.schema", Some("secret_file_access")),
+            ("Write", "C:\\repo\\.ENV.SCHEMA", Some("secret_file_access")),
+            // A template holds placeholders only and may be rewritten.
+            ("Write", ".env.example", None),
+        ] {
+            let payload = serde_json::json!({
+                "tool_name": tool,
+                "tool_input": { "file_path": path }
+            });
+            assert_eq!(category_of_payload(payload), expected, "{tool} {path}");
+        }
+        // Only the exact name: a real dotenv file next to it, a derived
+        // name, and a directory named like a dotenv file are still denied.
+        assert_categories(&[
+            ("cat .env.schema .env", "secret_dump_command"),
+            ("cat .env.schema.local", "secret_dump_command"),
+            ("cat .env.production/.env.schema", "secret_dump_command"),
+        ]);
+        for path in [".env.schema.bak", ".env/.env.schema"] {
+            let payload = serde_json::json!({
+                "tool_name": "Read",
+                "tool_input": { "file_path": path }
+            });
+            assert_eq!(
+                category_of_payload(payload),
+                Some("secret_file_access"),
+                "{path}"
+            );
+        }
+        // The wildcard covers the absolute path a file tool sends.
+        let allowed = ActionGuardConfig {
+            allow: vec!["Write(*.env.schema)".into()],
+            ..ActionGuardConfig::default()
+        };
+        for path in [".env.schema", "/repo/apps/web/.env.schema"] {
+            let write = serde_json::json!({
+                "tool_name": "Write",
+                "tool_input": { "file_path": path }
+            });
+            assert!(
+                detect_dangerous_action_with_config(&write.to_string(), &allowed)
+                    .unwrap()
+                    .is_none(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn dotenv_schema_writes_go_by_the_tool_not_by_words_in_the_payload() {
+        // Reads, whatever else the payload says.
+        for payload in [
+            serde_json::json!({
+                "permission_mode": "acceptEdits",
+                "tool_name": "Read",
+                "tool_input": { "file_path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "transcript_path": "/home/dev/-code-editor/session.jsonl",
+                "tool_name": "Read",
+                "tool_input": { "file_path": "/home/dev/create-app/.env.schema" }
+            }),
+            serde_json::json!({
+                "tool_name": "Grep",
+                "tool_input": { "pattern": "updatedAt", "path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "hook_event_name": "beforeReadFile",
+                "file_path": ".env.schema",
+                "content": "# Update me\nAPP_ENV=development\n"
+            }),
+            serde_json::json!({
+                "toolCall": { "name": "view_file", "args": { "AbsolutePath": ".env.schema" } }
+            }),
+            serde_json::json!({
+                "agent_action_name": "pre_read_code",
+                "tool_info": { "file_path": ".env.schema" }
+            }),
+            // The MCP server's name says nothing about the call.
+            serde_json::json!({
+                "tool_name": "mcp__text-editor__get_text_file_contents",
+                "tool_input": { "path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "tool_name": "mcp__updates__read_file",
+                "tool_input": { "path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "agent_action_name": "pre_mcp_tool_use",
+                "tool_info": {
+                    "mcp_server_name": "editor",
+                    "mcp_tool_name": "read_file",
+                    "mcp_tool_arguments": { "path": ".env.schema" }
+                }
+            }),
+            // Each path of a list is judged on its own.
+            serde_json::json!({
+                "tool_name": "mcp__filesystem__read_multiple_files",
+                "tool_input": { "paths": [".env.schema", "README.md"] }
+            }),
+            serde_json::json!({
+                "tool_name": "mcp__filesystem__read_multiple_files",
+                "tool_input": { "paths": [".env.example", "README.md"] }
+            }),
+        ] {
+            assert_eq!(category_of_payload(payload.clone()), None, "{payload}");
+        }
+        // A list that holds a real dotenv file is still denied.
+        let payload = serde_json::json!({
+            "tool_name": "mcp__filesystem__read_multiple_files",
+            "tool_input": { "paths": ["README.md", ".env"] }
+        });
+        assert_eq!(category_of_payload(payload), Some("secret_file_access"));
+        // Writes, under each agent's name for the tool.
+        for payload in [
+            serde_json::json!({
+                "tool_name": "MultiEdit",
+                "tool_input": { "file_path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "toolCall": {
+                    "name": "replace_file_content",
+                    "args": { "TargetFile": ".env.schema" }
+                }
+            }),
+            serde_json::json!({
+                "toolName": "search_replace",
+                "toolInput": { "file_path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "tool_name": "replace_string_in_file",
+                "tool_input": { "filePath": ".env.schema" }
+            }),
+            serde_json::json!({
+                "agent_action_name": "pre_write_code",
+                "tool_info": { "file_path": ".env.schema" }
+            }),
+            // Windsurf names an MCP tool inside `tool_info`.
+            serde_json::json!({
+                "agent_action_name": "pre_mcp_tool_use",
+                "tool_info": {
+                    "mcp_server_name": "filesystem",
+                    "mcp_tool_name": "write_file",
+                    "mcp_tool_arguments": { "path": ".env.schema", "content": "A=1\n" }
+                }
+            }),
+            serde_json::json!({
+                "tool_name": "mcp__fs__save_file",
+                "tool_input": { "path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "tool_name": "mcp__fs__put_file",
+                "tool_input": { "path": ".env.schema" }
+            }),
+            serde_json::json!({
+                "tool_name": "mcp__fs__set_file_contents",
+                "tool_input": { "path": ".env.schema" }
+            }),
+            // No tool name: the payload's own words decide.
+            serde_json::json!({ "action": "write", "file_path": ".env.schema" }),
+        ] {
+            assert_eq!(
+                category_of_payload(payload.clone()),
+                Some("secret_file_access"),
+                "{payload}"
+            );
+        }
+        // A real dotenv file is denied either way.
+        let payload = serde_json::json!({
+            "permission_mode": "acceptEdits",
+            "tool_name": "Read",
+            "tool_input": { "file_path": ".env" }
+        });
+        assert_eq!(category_of_payload(payload), Some("secret_file_access"));
+    }
+
+    #[test]
+    fn dotenv_schema_lookalikes_are_not_exempt() {
+        for path in [
+            ".env.schema.",
+            ".env.schema ",
+            ".env.schema/",
+            ".env.schema/secret.txt",
+            ".env.schema/../.env",
+            "notes/.env.schema.bak",
+            ".env.schema.local",
+        ] {
+            let payload = serde_json::json!({
+                "tool_name": "Read",
+                "tool_input": { "file_path": path }
+            });
+            assert_eq!(
+                category_of_payload(payload),
+                Some("secret_file_access"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn dotenv_schema_directory_and_symlink_are_not_exempt() {
+        let read = |path: &std::path::Path| {
+            serde_json::json!({
+                "tool_name": "Read",
+                "tool_input": { "file_path": path }
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let schema_dir = dir.path().join(".env.schema");
+        std::fs::create_dir(&schema_dir).unwrap();
+        assert_eq!(
+            category_of_payload(read(&schema_dir)),
+            Some("secret_file_access")
+        );
+
+        #[cfg(unix)]
+        {
+            let schema_root = tempfile::tempdir().unwrap();
+            let nested = schema_root.path().join("nested");
+            std::fs::create_dir(&nested).unwrap();
+            let real = nested.join(".env.schema");
+            std::fs::write(&real, "API_TOKEN=op(\"op://vault/item/token\")\n").unwrap();
+            let alias = schema_root.path().join(".env.schema");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            assert_eq!(
+                category_of_payload(read(&alias)),
+                None,
+                "symlink to a schema"
+            );
+
+            let secret_root = tempfile::tempdir().unwrap();
+            let secret = secret_root.path().join(".env");
+            std::fs::write(&secret, "DB_PASSWORD=correct-horse-battery-staple\n").unwrap();
+            let disguised = secret_root.path().join(".env.schema");
+            std::os::unix::fs::symlink(&secret, &disguised).unwrap();
+            assert_eq!(
+                category_of_payload(read(&disguised)),
+                Some("secret_file_access"),
+                "symlink to .env"
+            );
+            let cat = format!("cat {}", disguised.display());
+            assert_eq!(category_of(&cat), Some("secret_dump_command"), "{cat}");
+        }
+    }
+
+    /// A project with a real schema in `app/`, and in `App/sub/..` a
+    /// `.env.schema` that is a symlink to a dotenv file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dotenv_schema_disguise_is_found_whatever_the_case_or_the_base() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let read = |path: &str| {
+            serde_json::json!({ "tool_name": "Read", "tool_input": { "file_path": path } })
+                .to_string()
+        };
+        let category = |stdin: &str| {
+            detect_dangerous_action_in(stdin, &ActionGuardConfig::default(), root)
+                .unwrap()
+                .map(|matched| matched.category)
+        };
+        std::fs::write(
+            root.join(".env"),
+            "DB_PASSWORD=correct-horse-battery-staple\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".env.schema"), "APP_ENV=development\n").unwrap();
+        // A real schema, by a path relative to the project and not to the
+        // directory the test runs in.
+        assert_eq!(category(&read(".env.schema")), None);
+        assert_eq!(category(&bash_payload("cat .env.schema")), None);
+
+        // A case variant next to the real schema: the command's text is in
+        // lower case when it is read, so both entries count.
+        std::os::unix::fs::symlink(".env", root.join(".ENV.SCHEMA")).unwrap();
+        assert_eq!(
+            category(&bash_payload("cat .ENV.SCHEMA")),
+            Some("secret_dump_command")
+        );
+        assert_eq!(category(&read(".ENV.SCHEMA")), Some("secret_file_access"));
+        std::fs::remove_file(root.join(".ENV.SCHEMA")).unwrap();
+        assert_eq!(category(&bash_payload("cat .env.schema")), None);
+
+        // `..` and upper case in the directories on the way.
+        std::fs::create_dir_all(root.join("SubDir/child")).unwrap();
+        std::fs::write(root.join("SubDir/.env"), "DB_PASSWORD=correct-horse\n").unwrap();
+        std::os::unix::fs::symlink(".env", root.join("SubDir/.env.schema")).unwrap();
+        for command in [
+            "cat SubDir/.env.schema",
+            "cat SubDir/child/../.env.schema",
+            "cat ./SubDir/./child/../.env.schema",
+        ] {
+            assert_eq!(
+                category(&bash_payload(command)),
+                Some("secret_dump_command"),
+                "{command}"
+            );
+        }
+        // The working directory the payload names is looked at as well.
+        let payload = serde_json::json!({
+            "cwd": root.join("SubDir"),
+            "tool_name": "Read",
+            "tool_input": { "file_path": ".env.schema" }
+        });
+        std::fs::remove_file(root.join(".env.schema")).unwrap();
+        assert_eq!(category(&payload.to_string()), Some("secret_file_access"));
+        // Without a project directory the path is not on disk: no disguise.
+        assert_eq!(category_of("cat SubDir/.env.schema"), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dotenv_schema_disguise_is_found_behind_a_directory_the_command_works_out() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let category = |stdin: &str| {
+            detect_dangerous_action_in(stdin, &ActionGuardConfig::default(), root)
+                .unwrap()
+                .map(|matched| matched.category)
+        };
+        std::fs::write(root.join(".env.schema"), "APP_ENV=development\n").unwrap();
+        for directory in [
+            "sub",
+            "clean",
+            "routes/[id]",
+            "app/(shop)",
+            "my dir",
+            "a/b/c",
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        std::fs::write(root.join("app/(shop)/.env.schema"), "APP_ENV=development\n").unwrap();
+        std::os::unix::fs::symlink("../sub/.env", root.join("my dir/.env.schema")).unwrap();
+        std::os::unix::fs::symlink("../../../sub/.env", root.join("a/b/c/.env.schema")).unwrap();
+        std::fs::write(root.join("clean/.env.schema"), "APP_ENV=development\n").unwrap();
+        std::fs::write(
+            root.join("routes/[id]/.env.schema"),
+            "APP_ENV=development\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("sub/.env"), "DB_PASSWORD=correct-horse\n").unwrap();
+        std::os::unix::fs::symlink(".env", root.join("sub/.env.schema")).unwrap();
+
+        for command in [
+            // A directory the command changes to, or hands to a program.
+            "cd sub && cat .env.schema",
+            "cd sub; cat .env.schema",
+            "(cd sub && cat .env.schema)",
+            "pushd sub && cat .env.schema",
+            "cd sub\ncat .env.schema",
+            "cd ./sub/ && cat ./.env.schema",
+            "cd clean && cd ../sub && cat .env.schema",
+            "cd \"my dir\" && cat .env.schema",
+            "cd my\\ dir && cat .env.schema",
+            "cd a && cd b && cd c && cat .env.schema",
+            "bash -c \"cd sub && cat .env.schema\"",
+            "env -C sub cat .env.schema",
+            "env --chdir=sub cat .env.schema",
+            "git -C sub diff --no-index /dev/null .env.schema",
+            "find sub -name .env.schema -exec cat {} +",
+            // The working directory, spelled as a variable.
+            "cat $PWD/sub/.env.schema",
+            "cat ${PWD}/sub/.env.schema",
+            "cat \"$PWD\"/sub/.env.schema",
+            "cat \"$(pwd)\"/sub/.env.schema",
+            "cat \"$(pwd)/sub/.env.schema\"",
+            "cat $(pwd)/sub/.env.schema",
+            "cat `pwd`/sub/.env.schema",
+            "cat \"$(git rev-parse --show-toplevel)/.env.schema\"",
+            "git log -p -- */.env.schema",
+            // A directory only the shell can name.
+            "d=sub; cat $d/.env.schema",
+            "cat $(echo sub)/.env.schema",
+            "cat s*/.env.schema",
+            "cat su?/.env.schema",
+            "cat s[u]b/.env.schema",
+            "cat {sub,clean}/.env.schema",
+            "cat */.env.schema",
+            "cat ~other/.env.schema",
+            // The same behind quotes and backslashes, which the shell
+            // takes off before it expands the rest.
+            "cat \"$PWD\"/s*/.env.schema",
+            "cat ''s*/.env.schema",
+            "cat \"s\"*/.env.schema",
+            "cat s*/\".env.schema\"",
+            "cat s*\\/.env.schema",
+            "cat \"\"[s]ub/.env.schema",
+            "cat $(echo sub)\"\"/.env.schema",
+            "cat $(echo sub)\\/.env.schema",
+            // A pattern in quotes that is expanded later.
+            "p='s*/.env.schema'; cat $p",
+            "eval cat 's*/.env.schema'",
+            "for f in 's*/.env.schema'; do cat $f; done",
+            "cat -- 's*/.env.schema'",
+            "git status; cat -- 's*/.env.schema'",
+            // A directory spelled like a pattern: another one may match it.
+            "cat 'routes/[id]/.env.schema'",
+            "cat routes/\\[id\\]/.env.schema",
+            "cat 'app/(shop)/.env.schema'",
+            "cat \"app/(shop)/.env.schema\"",
+            // The directory behind a variable for the working directory.
+            "cd \"$PWD/sub\" && cat .env.schema",
+            "cd $CLAUDE_PROJECT_DIR/sub && cat .env.schema",
+            "cd \"${CLAUDE_PROJECT_DIR}/sub\" && cat .env.schema",
+            "cd $PWD//sub && cat .env.schema",
+            "cd $(pwd)/sub && cat .env.schema",
+            "cd `pwd`/sub && cat .env.schema",
+            // A pattern in the directory, whichever command it is given to:
+            // which of them only filter by it is not worked out.
+            "rg -g '**/.env.schema' op://",
+            "rg --glob='**/.env.schema' op://",
+            "rg -g '!**/.env.schema' op://",
+            "grep -r --include \"*/.env.schema\" op:// .",
+            "git log -p -- '*/.env.schema'",
+            "git diff main -- \"**/.env.schema\"",
+            "git grep -n 'op(' -- '**/.env.schema'",
+            "git log --format='%h | %s (%an)' -- '**/.env.schema'",
+            "GIT_PAGER=cat git log -p -- '*/.env.schema'",
+            "if git diff --quiet -- '**/.env.schema'; then echo same; fi",
+            "a=(rg -g 's*/.env.schema'); cat ${a[2]}",
+            "git -c alias.x='!eval cat' x -- 's*/.env.schema'",
+            "git status; cat -- 's*/.env.schema'",
+            "echo 'git log' && cat -- 's*/.env.schema'",
+            "eval cat $(echo) git -- 's*/.env.schema'",
+            "eval cat `echo` git -- 's*/.env.schema'",
+            "set $(true) git -- 's*/.env.schema'; cat $3",
+            "git status # it's\neval cat -- 's*/.env.schema'",
+            "git status # don't\nset -- 's*/.env.schema'; cat $1",
+            "set 'a\ngit ' -- 's*/.env.schema'; cat $3",
+            "git log $'\\'' ; eval cat -- 's*/.env.schema'",
+            "set -- -g 's*/.env.schema'; cat $2",
+            "for p in --include 's*/.env.schema'; do cat $p; done",
+            // The pattern as the last argument of the command before.
+            "git log -- 's*/.env.schema'; cat $_",
+            "rg x -g 's*/.env.schema'; cat $_",
+        ] {
+            assert_eq!(
+                category(&bash_payload(command)),
+                Some("secret_dump_command"),
+                "{command}"
+            );
+        }
+        for command in [
+            "cat .env.schema",
+            "cat clean/.env.schema",
+            "cd clean && cat .env.schema",
+            "cat $PWD/.env.schema",
+            "cat \"$PWD/clean/.env.schema\"",
+            "cat ${CLAUDE_PROJECT_DIR}/clean/.env.schema",
+            // The working directory in quotes or as a substitution.
+            "cat \"$PWD\"/.env.schema",
+            "cat \"$CLAUDE_PROJECT_DIR\"/clean/.env.schema",
+            "cat $(pwd)/.env.schema",
+            "cat `pwd`/.env.schema",
+            "cat \"$(pwd)/clean/.env.schema\"",
+            // A directory spelled like a pattern, once the command is in it.
+            "cd 'routes/[id]' && cat .env.schema",
+            "cd routes/\\[id\\] && cat .env.schema",
+            "cd 'app/(shop)' && cat .env.schema",
+            "cd \"$PWD/clean\" && cat .env.schema",
+            "cd \"$(git rev-parse --show-toplevel)\" && cat .env.schema",
+            "cd $(pwd -P)/clean && cat .env.schema",
+            "cd cl* && cat .env.schema",
+            "ls *.md; cat .env.schema",
+            "ls *; ls [[[[; cat .env.schema",
+            // The file's name alone as a pattern has no directory in it.
+            "rg -g .env.schema op://",
+            "rg --files -g .env.schema",
+            "find . -name .env.schema",
+            "git log -p -- .env.schema",
+            // The path as the end of a word that is no directory here.
+            "docker cp web:/app/.env.schema ./schema.txt",
+            "echo see:/srv/app/.env.schema",
+            "git diff -- .env.schema",
+        ] {
+            assert_eq!(category(&bash_payload(command)), None, "{command}");
+        }
+        // Not followed: a directory the command changes to that only the
+        // shell can work out. The schema is then looked up where the command
+        // was started, which is the documented limit of the lookup.
+        for command in [
+            "cd $(pwd -P)/sub && cat .env.schema",
+            "cd \"$(git rev-parse --show-toplevel)/sub\" && cat .env.schema",
+            "cd $ROOT/sub; cat .env.schema",
+            "cd \"${ROOT}/sub\" && cat .env.schema",
+            "cd su* && cat .env.schema",
+            "cd s?b; cat .env.schema",
+            "cd [s]ub && cat .env.schema",
+        ] {
+            assert_eq!(category(&bash_payload(command)), None, "{command}");
+        }
+        // An absolute path in quotes, in front of the name.
+        let quoted = |directory: &str| {
+            bash_payload(&format!(
+                "cat \"{}\"/.env.schema",
+                root.join(directory).display()
+            ))
+        };
+        assert_eq!(category(&quoted("clean")), None);
+        assert_eq!(category(&quoted("sub")), Some("secret_dump_command"));
+        // A search tool's own pattern.
+        for glob in ["**/.env.schema", "apps/**/.env.schema", "*/.env.schema"] {
+            let payload = serde_json::json!({
+                "tool_name": "Grep",
+                "tool_input": { "pattern": "op://", "glob": glob }
+            });
+            assert_eq!(category(&payload.to_string()), None, "{glob}");
+        }
+        // A file tool's path is the file's name as written.
+        for path in ["routes/[id]/.env.schema", "app/(shop)/.env.schema"] {
+            let payload = serde_json::json!({
+                "tool_name": "Read",
+                "tool_input": { "file_path": path }
+            });
+            assert_eq!(category(&payload.to_string()), None, "{path}");
+        }
+        // More paths than are looked up.
+        let command = (0..2 * MAX_SCHEMA_PATHS)
+            .map(|index| format!("cat clean/../a{index}/.env.schema"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(
+            category(&bash_payload(&command)),
+            Some("secret_dump_command")
+        );
+        // The directory a shell tool is told to run the command in.
+        for key in ["workdir", "directory", "cwd"] {
+            for directory in [std::path::PathBuf::from("sub"), root.join("sub")] {
+                let payload = serde_json::json!({
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "cat .env.schema", key: directory }
+                });
+                assert_eq!(
+                    category(&payload.to_string()),
+                    Some("secret_dump_command"),
+                    "{key}"
+                );
+            }
+        }
+        // Many mentions of one path are looked up once.
+        let command = format!("cat {}", "sub/../clean/.env.schema ".repeat(2_000));
+        let started = std::time::Instant::now();
+        assert_eq!(category(&bash_payload(&command)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dotenv_schema_behind_a_directory_that_cannot_be_listed_is_not_exempt() {
+        use std::os::unix::fs::PermissionsExt;
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let locked = root.join("locked");
+        std::fs::create_dir_all(locked.join("Proj")).unwrap();
+        std::fs::create_dir_all(locked.join("lower")).unwrap();
+        std::fs::write(locked.join("Proj/.env"), "DB_PASSWORD=correct-horse\n").unwrap();
+        std::os::unix::fs::symlink(".env", locked.join("Proj/.env.schema")).unwrap();
+        std::fs::write(locked.join("lower/.env.schema"), "APP_ENV=development\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o311)).unwrap();
+        let listable = std::fs::read_dir(&locked).is_ok();
+        let category = |command: &str| {
+            detect_dangerous_action_in(&bash_payload(command), &ActionGuardConfig::default(), root)
+                .unwrap()
+                .map(|matched| matched.category)
+        };
+        // The command's text arrives in lower case: `locked/proj` is not on
+        // disk, and whether another spelling is cannot be seen.
+        let disguised = category("cat locked/Proj/.env.schema");
+        let real = category("cat locked/lower/.env.schema");
+        // A directory the command changes to, which holds the link itself.
+        std::os::unix::fs::symlink("Proj/.env", locked.join(".env.schema")).unwrap();
+        let changed_to = category("cd locked && cat .env.schema");
+        // A directory the command only names, and does not read the schema
+        // in, is no reason to deny.
+        let sealed = root.join("sealed");
+        std::fs::create_dir(&sealed).unwrap();
+        std::fs::write(root.join(".env.schema"), "APP_ENV=development\n").unwrap();
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let named = category("ls sealed; du -sh sealed; cat .env.schema");
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(disguised, Some("secret_dump_command"));
+        assert_eq!(changed_to, Some("secret_dump_command"));
+        assert_eq!(named, None);
+        // A user who may list every directory (root) is not held up.
+        if !listable {
+            assert_eq!(real, None);
+        }
+    }
+
+    #[test]
+    fn dotenv_schema_reads_match_read_rules_whatever_the_permission_mode() {
+        let deny_reads = ActionGuardConfig {
+            deny: vec!["Read(*.env.schema)".into()],
+            ..ActionGuardConfig::default()
+        };
+        let category = |payload: serde_json::Value, config: &ActionGuardConfig| {
+            detect_dangerous_action_with_config(&payload.to_string(), config)
+                .unwrap()
+                .map(|matched| matched.category)
+        };
+        let read = serde_json::json!({
+            "permission_mode": "acceptEdits",
+            "tool_name": "Read",
+            "tool_input": { "file_path": "config/.env.schema" }
+        });
+        assert_eq!(category(read.clone(), &deny_reads), Some("custom_policy"));
+        // An entry for writes does not cover the read.
+        let allow_writes = ActionGuardConfig {
+            deny: vec!["Write(*.env.schema)".into()],
+            ..ActionGuardConfig::default()
+        };
+        assert_eq!(category(read, &allow_writes), None);
+    }
+
+    #[test]
     fn dotenv_templates_do_not_cover_real_dotenv_files() {
         for command in [
             // A real file next to the template.
@@ -8394,6 +11450,15 @@ mod tests {
 
     /// The verdict of a single reading of a command.
     fn category_reading(command: &str, mode: CommentMode, ansi_c: bool) -> Option<&'static str> {
+        category_reading_heredocs(command, mode, ansi_c, HeredocReading::default())
+    }
+
+    fn category_reading_heredocs(
+        command: &str,
+        mode: CommentMode,
+        ansi_c: bool,
+        heredocs: HeredocReading,
+    ) -> Option<&'static str> {
         let config = ActionGuardConfig::default();
         let budget = ScanBudget::for_payload(command.len());
         let policy = GuardPolicy::new(&config);
@@ -8402,9 +11467,98 @@ mod tests {
             &policy,
             true,
             &budget,
-            CommentReading::new(mode, ansi_c),
+            CommentReading::new(mode, ansi_c).with_heredocs(heredocs),
         );
         detect_command(command, &scan, 0, false).map(|matched| matched.category)
+    }
+
+    /// The verdict of the reader of the release before.
+    fn category_reading_before(
+        command: &str,
+        mode: CommentMode,
+        ansi_c: bool,
+    ) -> Option<&'static str> {
+        let config = ActionGuardConfig::default();
+        let budget = ScanBudget::for_payload(command.len());
+        let policy = GuardPolicy::new(&config);
+        let scan = CommandScan::new(
+            ActionGuardProfile::parse(&config.profile),
+            &policy,
+            true,
+            &budget,
+            CommentReading::new(mode, ansi_c).read_as_before(true),
+        );
+        detect_command(command, &scan, 0, false).map(|matched| matched.category)
+    }
+
+    #[test]
+    fn what_the_reader_before_denies_stays_denied() {
+        // The commands of `comment_readings_only_add_denials`, with more
+        // heredocs: each is read as the release before read it, with and
+        // without ANSI-C quoting, and a denial there is a denial.
+        const ATOMS: &[&str] = &[
+            "'",
+            "\"",
+            "$'",
+            "$(",
+            ")",
+            "`",
+            "\\`",
+            "${x:-",
+            "}",
+            " #",
+            "# ",
+            " ",
+            "\t",
+            "\n",
+            "\r",
+            ";",
+            "|",
+            "\\",
+            "\\\n",
+            "<",
+            ">",
+            "<<",
+            "<<-",
+            "<<EOF",
+            "<<'EOF'",
+            "<<\\EOF",
+            "cat <<EOF",
+            "cat <<X",
+            "EOF",
+            "EO",
+            "F",
+            "X",
+            "\nEOF\n",
+            "\nX\n",
+            "echo ",
+            "x",
+            "it's",
+            "cat .env",
+            "cat .e",
+            "nv",
+            "; cat .env",
+            "\ncat .env",
+        ];
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut denied_before = 0;
+        let mut allowed = 0;
+        for _ in 0..12_000 {
+            let length = 2 + rng.next() % 12;
+            let command = (0..length).map(|_| rng.pick(ATOMS)).collect::<String>();
+            let result = category_of(&command);
+            for ansi_c in [true, false] {
+                let before = category_reading_before(&command, CommentMode::Words, ansi_c);
+                assert!(
+                    before.is_none() || result.is_some(),
+                    "{command:?}: denied before ({before:?}), allowed now"
+                );
+                denied_before += usize::from(before.is_some());
+            }
+            allowed += usize::from(result.is_none());
+        }
+        assert!(denied_before > 2_000, "{denied_before}");
+        assert!(allowed > 500, "{allowed}");
     }
 
     #[test]
@@ -8475,10 +11629,47 @@ mod tests {
                     "{command:?}: a reading denies ({reading:?}) but the result allows"
                 );
             }
+            // The same holds for every way of reading heredocs.
+            let mut heredoc_reading_denies = false;
+            for choice in 1..8u8 {
+                let heredocs = HeredocReading {
+                    whole_delimiters: choice & 1 != 0,
+                    body_delayed: choice & 2 != 0,
+                    ends_with_substitution: choice & 4 != 0,
+                };
+                for mode in [CommentMode::Words, CommentMode::Eager, CommentMode::Ignored] {
+                    // With comments unread, what a comment leaves open is no
+                    // reason to delay a body, and that reading is not taken.
+                    if mode == CommentMode::Ignored && heredocs.body_delayed {
+                        continue;
+                    }
+                    let reading = category_reading_heredocs(&command, mode, true, heredocs);
+                    assert!(
+                        reading.is_none() || result.is_some(),
+                        "{command:?}: a heredoc reading denies ({reading:?}) but the result allows"
+                    );
+                    heredoc_reading_denies |= reading.is_some();
+                }
+            }
+            // … and for the reader of the release before.
+            let mut reading_before_denies = false;
+            for mode in [CommentMode::Words, CommentMode::Eager, CommentMode::Ignored] {
+                for ansi_c in [true, false] {
+                    let reading = category_reading_before(&command, mode, ansi_c);
+                    assert!(
+                        reading.is_none() || result.is_some(),
+                        "{command:?}: the reader before denies ({reading:?}) but the result allows"
+                    );
+                    reading_before_denies |= reading.is_some();
+                }
+            }
             // The readings are also the only source of denials, and the
             // comment-aware one names the reason when it has one.
             assert!(
-                result.is_none() || readings.iter().any(Option::is_some),
+                result.is_none()
+                    || heredoc_reading_denies
+                    || reading_before_denies
+                    || readings.iter().any(Option::is_some),
                 "{command:?}"
             );
             if readings[0].is_some() {
@@ -9135,11 +12326,12 @@ mod tests {
             // to compare them with.
             assert_eq!((few.compared, many.compared), (0, 0), "{label}");
             // What is left is normalising the commands themselves: the whole
-            // text once under each of its six readings, and a repeated
-            // segment once instead of once per repeat.
+            // text once under each of its twelve readings (six, and each
+            // of them once more as the reader before took it), and a
+            // repeated segment once instead of once per repeat.
             for seen in [few, many] {
                 assert!(seen.normalised <= 4 * 2 * MANY + 200, "{label}");
-                assert!(seen.normalised_bytes <= 8 * text.len(), "{label}");
+                assert!(seen.normalised_bytes <= 14 * text.len(), "{label}");
             }
         }
     }
@@ -10147,6 +13339,654 @@ mod tests {
                 "tool_name": "apply_patch", "tool_input": { "command": "paste .env" }
             })),
             Some("secret_dump_command")
+        );
+    }
+
+    #[test]
+    fn blocks_reads_from_credential_stores() {
+        assert_categories(&[
+            // 1Password.
+            ("op read op://vault/item/password", "secret_dump_command"),
+            ("op inject -i template.env", "secret_dump_command"),
+            ("op item get GitHub --fields token", "secret_dump_command"),
+            ("op document get certificate", "secret_dump_command"),
+            ("op run --no-masking -- npm start", "secret_dump_command"),
+            // A global option and its value in front of the subcommand.
+            ("op --account my read op://v/i/f", "secret_dump_command"),
+            ("/usr/local/bin/op read op://v/i/f", "secret_dump_command"),
+            // OS credential stores.
+            (
+                "security find-generic-password -s svc -w",
+                "secret_dump_command",
+            ),
+            (
+                "security find-generic-password -a me -gs svc",
+                "secret_dump_command",
+            ),
+            (
+                "security find-internet-password -s example.com -g",
+                "secret_dump_command",
+            ),
+            (
+                "security dump-keychain -d login.keychain",
+                "secret_dump_command",
+            ),
+            ("secret-tool lookup service github", "secret_dump_command"),
+            (
+                "secret-tool search --all service github",
+                "secret_dump_command",
+            ),
+            ("keyring get github me", "secret_dump_command"),
+            ("pass show work/api", "secret_dump_command"),
+            ("pass work/api", "secret_dump_command"),
+            ("pass -c work/api", "secret_dump_command"),
+            // Varlock outside a proxied session prints real values.
+            ("varlock reveal API_KEY", "secret_dump_command"),
+            ("varlock printenv API_KEY", "secret_dump_command"),
+            ("varlock load --format env", "secret_dump_command"),
+            ("varlock load --format=json", "secret_dump_command"),
+            (
+                "varlock run --no-redact-stdout -- npm start",
+                "secret_dump_command",
+            ),
+            // Cloud secret managers and access tokens.
+            (
+                "aws secretsmanager get-secret-value --secret-id prod/db",
+                "secret_dump_command",
+            ),
+            (
+                "aws --profile prod secretsmanager get-secret-value --secret-id x",
+                "secret_dump_command",
+            ),
+            (
+                "aws --region=us-east-1 secretsmanager batch-get-secret-value --secret-id-list a",
+                "secret_dump_command",
+            ),
+            (
+                "aws ssm get-parameter --name /prod/key --with-decryption",
+                "secret_dump_command",
+            ),
+            (
+                "aws ssm get-parameters-by-path --path /prod --with-decryption",
+                "secret_dump_command",
+            ),
+            (
+                "gcloud secrets versions access latest --secret=api-key",
+                "secret_dump_command",
+            ),
+            (
+                "gcloud --project p secrets versions access 3 --secret api-key",
+                "secret_dump_command",
+            ),
+            ("gcloud auth print-access-token", "secret_dump_command"),
+            (
+                "gcloud auth application-default print-access-token",
+                "secret_dump_command",
+            ),
+            (
+                "az keyvault secret show --vault-name v --name n",
+                "secret_dump_command",
+            ),
+            ("az account get-access-token", "secret_dump_command"),
+            ("vault read secret/data/app", "secret_dump_command"),
+            ("vault kv get -mount=secret app", "secret_dump_command"),
+            ("doppler secrets get API_KEY --plain", "secret_dump_command"),
+            (
+                "doppler secrets download --no-file --format env",
+                "secret_dump_command",
+            ),
+            ("infisical export --env prod", "secret_dump_command"),
+            ("infisical secrets get API_KEY", "secret_dump_command"),
+            // Tokens and passwords that developer tools hold.
+            ("gh auth token", "secret_dump_command"),
+            ("gh auth status --show-token", "secret_dump_command"),
+            ("gh auth status -t", "secret_dump_command"),
+            ("git credential fill", "secret_dump_command"),
+            ("git -C repo credential fill", "secret_dump_command"),
+            ("git credential-osxkeychain get", "secret_dump_command"),
+            ("git-credential-manager get", "secret_dump_command"),
+            // Kubernetes secrets in a format that includes their data.
+            ("kubectl get secret db -o yaml", "secret_dump_command"),
+            (
+                "kubectl -n prod get secrets db -ojson",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get secret/db --output=jsonpath='{.data.password}'",
+                "secret_dump_command",
+            ),
+            ("kubectl get pods,secrets -o yaml", "secret_dump_command"),
+            ("kubectl get secrets -Ao yaml", "secret_dump_command"),
+            ("kubectl get secret db -Aoyaml", "secret_dump_command"),
+            (
+                "kubectl get cm/app secret/db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "gcloud beta secrets versions access latest --secret=api",
+                "secret_dump_command",
+            ),
+            // Behind a wrapper that takes options of its own.
+            ("xargs -n1 gh auth token", "secret_dump_command"),
+            (
+                "taskset -c 0 op read op://vault/item/password",
+                "secret_dump_command",
+            ),
+            (
+                "ionice -c 3 kubectl get secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get secret db --template='{{.data.password}}'",
+                "secret_dump_command",
+            ),
+            ("oc get secret db -o yaml", "secret_dump_command"),
+            // Behind a prefix, a separator, a substitution, or a shell.
+            ("FOO=1 op read op://v/i/f", "secret_dump_command"),
+            ("echo ok && op read op://v/i/f", "secret_dump_command"),
+            ("token=$(op read op://v/i/f)", "secret_dump_command"),
+            ("bash -c \"op read op://v/i/f\"", "secret_dump_command"),
+            ("timeout 5 gh auth token", "secret_dump_command"),
+            // A line continuation, with the next line indented.
+            ("op \\\n  read op://v/i/f", "secret_dump_command"),
+            ("gh auth \\\n  token", "secret_dump_command"),
+            ("vault kv \\\n    get secret/app", "secret_dump_command"),
+            (
+                "aws secretsmanager \\\n  get-secret-value --secret-id x",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get \\\n  secret db \\\n  -o yaml",
+                "secret_dump_command",
+            ),
+            // The release track behind an option and its value.
+            (
+                "gcloud --project dev beta secrets versions access latest --secret=api-key",
+                "secret_dump_command",
+            ),
+            // kubectl options whose value stands in front of the resource.
+            ("kubectl get -v 6 secret db -o yaml", "secret_dump_command"),
+            (
+                "kubectl get --template '{{.data}}' secret db",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --subresource status secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --as-group system:masters secret db -o yaml",
+                "secret_dump_command",
+            ),
+            // An option that is not known may take a value or not.
+            (
+                "kubectl get --some-option value secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --some-flag secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --raw /api/v1/namespaces/default/secrets/db",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl -n get get secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --aa x --bb y secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl --aa get get secret db -o yaml",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --raw '/api/v1/secrets?limit=5'",
+                "secret_dump_command",
+            ),
+            (
+                "varlock load --format env --agent=false",
+                "secret_dump_command",
+            ),
+            // The short form of `--format`, and `--agent` given in a way
+            // that may not turn it on.
+            ("varlock load -f env", "secret_dump_command"),
+            (
+                "varlock load --format env --agent --agent=false",
+                "secret_dump_command",
+            ),
+            (
+                "varlock load --format env --agent false",
+                "secret_dump_command",
+            ),
+            (
+                "varlock load --format env --agent --no-agent",
+                "secret_dump_command",
+            ),
+            // An escaped path, and a namespace called `namespaces`.
+            (
+                "kubectl get --raw /api/v1/namespaces/default/secrets%2Fdb",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --raw /api/v1/namespaces/default/%73ecrets/db",
+                "secret_dump_command",
+            ),
+            (
+                "kubectl get --raw /api/v1/namespaces/namespaces/secrets/db",
+                "secret_dump_command",
+            ),
+            // A command on the line behind a continuation.
+            ("cd app && \\\n  gh auth token", "secret_dump_command"),
+            ("cd app && \\\ngh auth token", "secret_dump_command"),
+            ("FOO=1 \\\n  op read op://v/i/f", "secret_dump_command"),
+            ("command \\\n  gh auth token", "secret_dump_command"),
+            ("TOKEN=$(\\\n  gh auth token)", "secret_dump_command"),
+            (
+                "bash -c \\\n  \"op read op://v/i/f\"",
+                "secret_dump_command",
+            ),
+            // Behind a wrapper with options, `pass` has to say `show`.
+            ("xargs -n1 pass show work/api-key", "secret_dump_command"),
+            ("xargs pass work/api-key", "secret_dump_command"),
+            // Quotes that the shell removes.
+            ("o\"\"p read op://v/i/f", "secret_dump_command"),
+            ("op \"read\" op://v/i/f", "secret_dump_command"),
+            ("op re''ad op://v/i/f", "secret_dump_command"),
+        ]);
+    }
+
+    #[test]
+    fn allows_credential_store_commands_that_print_no_secret() {
+        assert_unguarded(&[
+            // `pass` as an argument of the command a wrapper runs.
+            "git ls-files | xargs -n 20 grep -n pass src",
+            "rg -l TODO | xargs -I{} grep -c pass {}",
+            "xargs -P4 -n1 pytest -k pass tests/unit",
+            "taskset -c 0 pytest -k pass tests/",
+            "taskset -c 0 cargo test pass through",
+            "xargs -n 5 git add pass vault",
+            "setsid -f tail -f pass log",
+            // Values and names that are not the resource.
+            "kubectl get -v 6 pods -n secrets -o yaml",
+            "kubectl get --all-namespaces pods secret -o yaml",
+            "kubectl get --raw /api/v1/namespaces/default/pods",
+            "kubectl get --raw /api/v1/namespaces/secrets/pods",
+            "kubectl get --raw /api/v1/namespaces/default/configmaps/secrets-config",
+            "kubectl describe --raw /api/v1/namespaces/default/secrets/db",
+            "varlock load --format env --agent",
+            "varlock load --format env --agent=true",
+            "varlock load -f env --agent",
+            "kubectl get --raw /api/v1/namespaces/secrets",
+            "kubectl get --raw /api/v1/namespaces/secrets/configmaps/app",
+            // A line continuation inside single quotes is text.
+            "printf 'one \\\ngh auth token'",
+            "gcloud --project beta secrets list",
+            "op --version",
+            "op whoami",
+            "op vault list",
+            "op item list --vault dev",
+            "op item create --category login --title x",
+            // Masks the values in the command's output.
+            "op run -- npm start",
+            // Attributes only.
+            "security find-generic-password -s svc",
+            "security find-identity -v -p codesigning",
+            "security dump-keychain",
+            "secret-tool store --label x service github",
+            "keyring set github me",
+            "pass",
+            "pass ls",
+            "pass insert work/api",
+            "pass git push",
+            // Redacted by default, and with `--agent`.
+            "varlock load",
+            "varlock load --format json --agent",
+            "varlock run -- npm start",
+            "varlock proxy run -- node agent.js",
+            "aws s3 ls",
+            "aws secretsmanager list-secrets",
+            "aws secretsmanager describe-secret --secret-id x",
+            // Without `--with-decryption` a SecureString stays encrypted.
+            "aws ssm get-parameter --name /app/flag",
+            "aws sts get-caller-identity",
+            "gcloud secrets list",
+            "gcloud secrets versions list api-key",
+            "gcloud auth list",
+            "az keyvault secret list --vault-name v",
+            "az account show",
+            "vault status",
+            "vault policy read default",
+            "vault kv put secret/app k=v",
+            "doppler secrets set A=b",
+            "doppler run -- npm start",
+            "infisical run -- npm start",
+            "gh auth status",
+            "gh pr view 12",
+            "gh secret set API_KEY",
+            "git credential approve",
+            "git config credential.helper store",
+            "git log --oneline -t",
+            // The default table, `-o name` and `-o wide` hold no data.
+            "kubectl get secret",
+            "kubectl get secrets -n prod",
+            "kubectl get secret db -o name",
+            "kubectl get secret db -o wide",
+            "kubectl describe secret db",
+            "kubectl get pods -o yaml",
+            "kubectl get configmap app -o yaml",
+            // `secrets` as a namespace, a label, or an object's name.
+            "kubectl get pods -n secrets -o yaml",
+            "kubectl get pods --namespace secrets -o yaml",
+            "kubectl get pods -o yaml -l app=secret",
+            "kubectl get cm secret -o yaml",
+            "kubectl get secrets -A",
+            "gcloud beta run deploy app",
+            // A variable that is named like a store's command.
+            "PASS=admin node seed.js",
+            "PASS=\"$DB_PASS\" pytest tests/",
+            "pass=1 make test",
+            "vault=1 read notes",
+            // Text about the commands is not the commands.
+            "echo \"op read is how 1Password prints a secret\"",
+            "git commit -m \"docs: explain op read and gh auth token\"",
+            "grep -rn \"secret-tool lookup\" docs/",
+        ]);
+    }
+
+    /// Commands that take a program off the proxy or turn off TLS
+    /// verification.
+    const BROKER_BYPASS_COMMANDS: &[&str] = &[
+        "unset HTTPS_PROXY",
+        "unset https_proxy http_proxy",
+        "unset -v ALL_PROXY",
+        "env -u HTTPS_PROXY node app.js",
+        "env --unset=https_proxy node app.js",
+        "env -uHTTP_PROXY node app.js",
+        "env -C app -u HTTPS_PROXY node app.js",
+        "env HTTPS_PROXY= node app.js",
+        "HTTPS_PROXY= node app.js",
+        "HTTPS_PROXY=\"\" https_proxy='' node app.js",
+        "export HTTPS_PROXY=",
+        "export -n HTTPS_PROXY",
+        "NO_PROXY='*' node app.js",
+        "export NO_PROXY=localhost,*",
+        "NODE_TLS_REJECT_UNAUTHORIZED=0 node app.js",
+        "export NODE_TLS_REJECT_UNAUTHORIZED=0",
+        "env NODE_TLS_REJECT_UNAUTHORIZED=0 npm test",
+        "PYTHONHTTPSVERIFY=0 python app.py",
+        "GIT_SSL_NO_VERIFY=1 git fetch",
+        "export GIT_SSL_NO_VERIFY=true",
+        "npm_config_strict_ssl=false npm install",
+        "YARN_ENABLE_STRICT_SSL=false yarn install",
+        "git -C app -c http.sslVerify=false fetch",
+        "git --git-dir repo.git config http.sslVerify false",
+        "git clone -c http.sslVerify=false https://example.com/app.git",
+        "git -c http.sslVerify=false fetch",
+        "git config --global http.sslVerify false",
+        "git config http.https://example.com.sslVerify false",
+        "git config set http.sslVerify false",
+        "git clone --config http.sslVerify=false https://example.com/app.git",
+        "git clone --config=http.sslVerify=false https://example.com/app.git",
+        "git -chttp.sslVerify=false fetch",
+        "npm config set strict-ssl false",
+        "npm install --strict-ssl=false",
+        "npm install --no-strict-ssl",
+        "pnpm config set strict-ssl false",
+        "yarn config set enableStrictSsl false",
+    ];
+
+    #[test]
+    fn blocks_commands_that_route_around_a_credential_broker() {
+        for command in BROKER_BYPASS_COMMANDS {
+            assert_eq!(category_of(command), Some("broker_bypass"), "{command}");
+        }
+        assert_categories(&[
+            ("echo hi; unset HTTPS_PROXY; node app.js", "broker_bypass"),
+            (
+                "bash -c \"unset HTTPS_PROXY && node app.js\"",
+                "broker_bypass",
+            ),
+            ("if true; then unset HTTPS_PROXY; fi", "broker_bypass"),
+            // Quotes that the shell removes.
+            ("un\"\"set HTTPS_PROXY", "broker_bypass"),
+            ("unset HTTPS_\"PROXY\"", "broker_bypass"),
+            ("export HTTPS_PRO''XY=", "broker_bypass"),
+            ("git -c http.ss''lVerify=false fetch", "broker_bypass"),
+            ("npm config set strict-s''sl false", "broker_bypass"),
+            ("builtin unset HTTPS_PROXY", "broker_bypass"),
+            ("builtin command unset HTTPS_PROXY", "broker_bypass"),
+            ("builtin -- unset HTTPS_PROXY", "broker_bypass"),
+            // `export -n` takes the variable from the commands that follow,
+            // also when it gives it a value.
+            ("export -n HTTPS_PROXY=", "broker_bypass"),
+            (
+                "export -n HTTPS_PROXY=http://proxy.internal:8080",
+                "broker_bypass",
+            ),
+            (
+                "export -n FOO NODE_TLS_REJECT_UNAUTHORIZED=0",
+                "broker_bypass",
+            ),
+            ("export -n FOO NO_PROXY=*", "broker_bypass"),
+            ("env -vu HTTPS_PROXY node app.js", "broker_bypass"),
+            ("env -iu HTTPS_PROXY node app.js", "broker_bypass"),
+            ("env -iuHTTPS_PROXY node app.js", "broker_bypass"),
+            // The string `env -S` reads as its own arguments, and `-` for `-i`.
+            (
+                "env -S \"NODE_TLS_REJECT_UNAUTHORIZED=0 node app.js\"",
+                "broker_bypass",
+            ),
+            ("env -S \"-u HTTPS_PROXY node app.js\"", "broker_bypass"),
+            ("env -vS \"-u HTTPS_PROXY node app.js\"", "broker_bypass"),
+            (
+                "env --split-string \"-u HTTPS_PROXY node app.js\"",
+                "broker_bypass",
+            ),
+            (
+                "env - NODE_TLS_REJECT_UNAUTHORIZED=0 node app.js",
+                "broker_bypass",
+            ),
+            // `+x` takes the variable out of the environment, as `export -n`.
+            ("declare +x HTTPS_PROXY", "broker_bypass"),
+            ("typeset +x HTTPS_PROXY", "broker_bypass"),
+            // A line continuation, with the next line indented or not.
+            (
+                "env \\\n  -u HTTPS_PROXY \\\n  node app.js",
+                "broker_bypass",
+            ),
+            ("unset HTTPS_\\\nPROXY", "broker_bypass"),
+            ("git \\\n  -c http.sslVerify=false fetch", "broker_bypass"),
+            (
+                "git config \\\n  --global http.sslVerify \\\n  false",
+                "broker_bypass",
+            ),
+            (
+                "git clone -c \\\n  http.sslVerify=false https://example.com/app.git",
+                "broker_bypass",
+            ),
+            ("npm config set strict-ssl \\\n  false", "broker_bypass"),
+            ("npm install --no-strict-ssl=true", "broker_bypass"),
+            ("npm install -no-strict-ssl", "broker_bypass"),
+            (
+                "git --attr-source HEAD -c http.sslVerify=false fetch",
+                "broker_bypass",
+            ),
+            // Behind a wrapper that takes options of its own.
+            (
+                "taskset -c 0 git config http.sslVerify false",
+                "broker_bypass",
+            ),
+            (
+                "taskset -c 0 npm config set strict-ssl false",
+                "broker_bypass",
+            ),
+            ("export NODE_TLS_REJECT_UNAUTHORIZED='0'", "broker_bypass"),
+        ]);
+    }
+
+    #[test]
+    fn credential_broker_guards_survive_simple_evasions() {
+        assert_categories(&[
+            ("/usr/bin/op read op://v/i/f", "secret_dump_command"),
+            ("/usr/bin/op.exe read op://v/i/f", "secret_dump_command"),
+            ("OP read op://v/i/f", "secret_dump_command"),
+            ("op re\\ad 'op://v/i/f'", "secret_dump_command"),
+            ("o\\p read op://v/i/f", "secret_dump_command"),
+            ("sudo /usr/bin/op read op://v/i/f", "secret_dump_command"),
+            ("sudo -u root -- op read op://v/i/f", "secret_dump_command"),
+            ("env -i /usr/bin/op read op://v/i/f", "secret_dump_command"),
+            ("command -p op read op://v/i/f", "secret_dump_command"),
+            ("exec /usr/bin/op read op://v/i/f", "secret_dump_command"),
+            ("sh -c 'op read op://v/i/f'", "secret_dump_command"),
+            ("sh -lc \"op read op://v/i/f\"", "secret_dump_command"),
+            ("  op   read   op://v/i/f  ", "secret_dump_command"),
+            ("op.cmd read op://v/i/f", "secret_dump_command"),
+            ("gh.cmd auth token", "secret_dump_command"),
+            ("kubectl.cmd get secret db -o yaml", "secret_dump_command"),
+            ("/usr/bin/env -u HTTPS_PROXY node app.js", "broker_bypass"),
+            ("sudo unset HTTPS_PROXY", "broker_bypass"),
+            ("command unset HTTPS_PROXY", "broker_bypass"),
+            ("un\\set HTTPS_PROXY", "broker_bypass"),
+            ("unset  'HTTPS_PROXY'", "broker_bypass"),
+            ("sh -c 'unset HTTPS_PROXY'", "broker_bypass"),
+            (
+                "/usr/bin/git -c http.sslVerify=false fetch",
+                "broker_bypass",
+            ),
+            ("git -c 'http.sslVerify=false' fetch", "broker_bypass"),
+            ("GIT -c HTTP.sslVerify=FALSE fetch", "broker_bypass"),
+            ("npm.cmd config set strict-ssl false", "broker_bypass"),
+            ("sudo npm config set strict-ssl false", "broker_bypass"),
+            ("npm  config   set   strict-ssl   false", "broker_bypass"),
+        ]);
+        // Settings that keep verification on, and text about the commands.
+        assert_unguarded(&[
+            "unset NODE_TLS_REJECT_UNAUTHORIZED",
+            "export NODE_TLS_REJECT_UNAUTHORIZED=1",
+            "export HTTPS_PROXY=http://proxy.internal:8080",
+            "npm config get strict-ssl",
+            "git config http.sslVerify true",
+            "echo \"op read prints a secret\"",
+            "echo sslverify=false",
+        ]);
+    }
+
+    #[test]
+    fn broker_bypass_markers_cover_every_denied_command() {
+        for command in BROKER_BYPASS_COMMANDS {
+            assert!(
+                contains_any(&command.to_ascii_lowercase(), BROKER_BYPASS_MARKERS),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_proxy_and_tls_settings_that_keep_the_broker_in_place() {
+        assert_unguarded(&[
+            // Pointing at a proxy, or exempting named hosts, is ordinary set-up.
+            "export HTTPS_PROXY=http://proxy.internal:8080",
+            "HTTPS_PROXY=http://proxy.internal:8080 node app.js",
+            "export NO_PROXY=localhost,example.internal",
+            "NO_PROXY=localhost,.internal node app.js",
+            "unset FOO BAR",
+            "unset NODE_OPTIONS",
+            "export NODE_TLS_REJECT_UNAUTHORIZED=1",
+            // Adding a certificate authority is how a broker is trusted.
+            "NODE_EXTRA_CA_CERTS=/tmp/ca.pem node app.js",
+            "SSL_CERT_FILE=/etc/ssl/cert.pem python app.py",
+            "git config --global http.sslVerify true",
+            "git config http.sslVerify",
+            "git config --unset http.sslVerify",
+            "git -c http.sslVerify=true fetch",
+            "npm config set strict-ssl true",
+            "npm config get strict-ssl",
+            "npm install openssl-wrapper",
+            // Reading a variable changes nothing.
+            "echo $HTTPS_PROXY",
+            "test -n \"$HTTPS_PROXY\" && echo set",
+            "git grep -n sslverify",
+            "cargo test proxy_ssl",
+            "openssl x509 -in cert.pem -noout -text",
+            "git commit -m \"docs: explain unset HTTPS_PROXY\"",
+            // The setting is named, not given to the program.
+            "git commit -m \"fix: stop setting http.sslVerify=false\"",
+            "git commit -m http.sslVerify=false",
+            "git log --grep \"sslVerify=false\"",
+            "git -C app status",
+            "npm run test -- \"strict-ssl=false\"",
+            "npm run check -- --no-strict-ssl",
+            "npm install --no-strict-ssl=false",
+            "export -n FOO",
+            "declare +x FOO",
+            "declare -x HTTPS_PROXY=http://proxy.internal:8080",
+            "env - node app.js",
+            "env -S \"node app.js\"",
+            "env -i -C app node app.js",
+            "env -S 'node app.js' HTTPS_PROXY=http://proxy.internal:8080",
+            "pnpm add no-strict-ssl",
+            // A subcommand's own `-c` is not git's.
+            "git grep -c 'http.sslVerify=false' -- '*.md'",
+            "git log -c http.sslVerify=false",
+        ]);
+    }
+
+    #[test]
+    fn broker_guards_follow_profile_and_allow() {
+        let minimal = ActionGuardConfig {
+            profile: "minimal".into(),
+            ..ActionGuardConfig::default()
+        };
+        let category = |command: &str, config: &ActionGuardConfig| {
+            detect_dangerous_action_with_config(&bash_payload(command), config)
+                .unwrap()
+                .map(|matched| matched.category)
+        };
+        // Reading a stored secret is denied in every profile; the proxy and
+        // TLS settings belong with the network categories.
+        assert_eq!(
+            category("op read op://v/i/f", &minimal),
+            Some("secret_dump_command")
+        );
+        assert_eq!(category("unset HTTPS_PROXY", &minimal), None);
+        let strict = ActionGuardConfig {
+            profile: "strict".into(),
+            ..ActionGuardConfig::default()
+        };
+        assert_eq!(
+            category("unset HTTPS_PROXY", &strict),
+            Some("broker_bypass")
+        );
+
+        let allowed = ActionGuardConfig {
+            allow: vec![
+                "Bash(op read op://dev/*)".into(),
+                "Bash(unset HTTPS_PROXY)".into(),
+            ],
+            ..ActionGuardConfig::default()
+        };
+        assert_eq!(category("op read op://dev/app/token", &allowed), None);
+        assert_eq!(
+            category("op read op://prod/app/token", &allowed),
+            Some("secret_dump_command")
+        );
+        assert_eq!(category("unset HTTPS_PROXY", &allowed), None);
+    }
+
+    #[test]
+    fn broker_guards_read_commands_not_file_content() {
+        let content = "op read op://vault/item/password\nunset HTTPS_PROXY\n\
+            export NODE_TLS_REJECT_UNAUTHORIZED=0\n";
+        assert_eq!(
+            category_of_payload(serde_json::json!({
+                "tool_name": "Write",
+                "tool_input": { "file_path": "docs/broker.md", "content": content }
+            })),
+            None
         );
     }
 }

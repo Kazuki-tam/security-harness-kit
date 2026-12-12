@@ -227,6 +227,7 @@ describe("formatActionCategory", () => {
       "external_transfer",
       "system_install",
       "opaque_execution",
+      "broker_bypass",
       "custom_policy",
     ];
 

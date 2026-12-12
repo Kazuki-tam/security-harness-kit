@@ -25,16 +25,30 @@ pub fn hook_phase_name(event: HookEvent) -> &'static str {
     }
 }
 
+/// The findings a blocked hook scan was blocked for: those at or over the
+/// threshold, and a secret in a dotenv schema at any severity.
 pub fn blocking_findings(res: &ScanResult) -> Vec<&Finding> {
     let threshold = res.exit_threshold;
     res.findings
         .iter()
         .filter(|f| {
-            Severity::parse(&f.severity)
-                .map(|s| s.meets_threshold(threshold))
-                .unwrap_or(false)
+            is_schema_secret_finding(f)
+                || Severity::parse(&f.severity)
+                    .map(|s| s.meets_threshold(threshold))
+                    .unwrap_or(false)
         })
         .collect()
+}
+
+/// A `secret` or `env` finding in a file named `.env.schema`. A blocking pre
+/// hook denies the read of such a schema at every `--fail-on` level.
+pub fn is_schema_secret_finding(finding: &Finding) -> bool {
+    let name = finding
+        .file
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(finding.file.as_str());
+    name.eq_ignore_ascii_case(".env.schema") && matches!(finding.kind.as_str(), "secret" | "env")
 }
 
 pub fn unique_sorted(items: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
@@ -246,6 +260,28 @@ mod tests {
         let blocking = blocking_findings(&res);
         assert_eq!(blocking.len(), 1);
         assert_eq!(blocking[0].rule_id, "secret.high");
+    }
+
+    #[test]
+    fn blocking_findings_include_a_schema_secret_under_the_threshold() {
+        let mut in_schema = sample_finding("env.sensitive_assignment", "medium", "env");
+        in_schema.file = "apps/web/.env.schema".to_string();
+        let mut pii_in_schema = sample_finding("pii.low", "low", "pii");
+        pii_in_schema.file = ".env.schema".to_string();
+        let res = scan_result(
+            vec![
+                in_schema,
+                pii_in_schema,
+                sample_finding("env.sensitive_assignment", "medium", "env"),
+            ],
+            Severity::High,
+        );
+        let blocking = blocking_findings(&res);
+        assert_eq!(blocking.len(), 1);
+        assert_eq!(blocking[0].file, "apps/web/.env.schema");
+        let payload = blocked_scan_payload(AiTool::ClaudeCode, HookEvent::PreToolUse, "x", &res);
+        assert_eq!(payload["finding_count"], 1);
+        assert_eq!(payload["max_severity"], "medium");
     }
 
     #[test]

@@ -698,9 +698,10 @@ fn deny_dangerous_hook_action(
         if !action_guard_config.enabled {
             continue;
         }
-        let guard_match = match shk_integrations::detect_dangerous_action_with_config(
+        let guard_match = match shk_integrations::detect_dangerous_action_in(
             stdin_trim,
             &action_guard_config,
+            &resolve_hook_content_cwd(cwd, scan.repo_root),
         )? {
             None if scan.tool == AiTool::Opencode => {
                 shk_integrations::detect_opencode_code_mode_egress(
@@ -757,7 +758,12 @@ fn emit_hook_scan_decision(
         return Ok(());
     }
 
-    if res.should_fail() {
+    // `.env.schema` is readable by path, so a secret or env finding in it has
+    // to block the read even when it sits below `--fail-on`. Otherwise a
+    // medium passphrase would reach the model at the default high threshold.
+    // `shk scan` itself still follows the threshold. Audit and post hooks
+    // returned above and stay non-blocking.
+    if res.should_fail() || schema_file_has_secret_finding(res) {
         return deny_hook_with_log(
             scan.repo_root,
             scan.log_blocked,
@@ -1054,6 +1060,15 @@ fn user_prompt_deny_reason(findings: &[shk_core::finding::Finding]) -> String {
     }
     msg.push_str("\nRemove or redact the value(s) and resubmit the prompt.");
     msg
+}
+
+/// A `.env.schema` segment that still holds a secret or env finding. The
+/// path exemption lets the file through the action guard; this is what keeps
+/// the value out of the model at every `--fail-on` level.
+fn schema_file_has_secret_finding(res: &ScanResult) -> bool {
+    res.findings
+        .iter()
+        .any(hook_audit_log::is_schema_secret_finding)
 }
 
 fn hook_scan_options(fail_on: Option<SeverityArg>, use_pre_commit_threshold: bool) -> ScanOptions {
