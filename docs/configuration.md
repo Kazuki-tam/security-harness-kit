@@ -77,6 +77,9 @@ pii_languages = ["en", "ja"]
 env = true
 internal_terms = false
 ai_context = true
+# .env.schema resolvers whose arguments are entry names, not values.
+# Case-sensitive. Empty reports pass("…"), exec("…"), awsSecret("…").
+trusted_resolvers = []
 
 [thresholds]
 default_fail_on = "high"
@@ -158,6 +161,9 @@ Supported document formats (`.docx`, `.xlsx`, `.pptx`, and text-layer `.pdf`) ar
 | `env` | `true` | Enables env-related rules such as `env.sensitive_assignment` (dotenv-style assignments of sensitive variable names with non-placeholder values). Env rules only apply to dotenv-style files (`.env`, `.env.local`, `dev.env`, ...); `.env.example` and `.env.sample` files are always skipped. |
 | `internal_terms` | `false` | Enables custom rules with `kind = "internal"`. |
 | `ai_context` | `true` | Enables high-signal AI context safety rules for Unicode controls and unsafe URI schemes. |
+| `trusted_resolvers` | `[]` | Names of resolvers in a file named `.env.schema` whose arguments are entry names, commands or settings, not the value (`pass("work/smtp")`, `exec(…)`, `awsSecret("prod/db")`). Empty means none of those calls are exempt: each one under a sensitive name is `env.sensitive_assignment`. Names are case-sensitive; surrounding whitespace is removed. An empty entry, a duplicate, a name that is not an identifier (an ASCII letter or `_`, then letters, digits or `_`, at most 64 characters), and the built-in calls that already follow reference rules (`op`, `env`, `ref`, `varlock`, `fallback`, `concat`, `if`, `remap`, `cache`, `generateOtp`) are ignored. Each ignored entry is a low `policy.trusted_resolver` finding and does not fail policy load. Shaped references (`op("op://…")`, `env("VAR")`, `varlock("local:…")`, a call with no arguments) do not use this list. See [Dotenv schemas](detection-model.md#dotenv-schemas) and [Registered Varlock resolvers](migration/deny-by-default.md#4-registered-varlock-resolvers). |
+
+Unknown keys under `[rules]` are ignored, the same way as under `[scan]`, `[thresholds]`, `[mask]`, and `[action_guard]`, so `trusted_resolvers` has to be spelled exactly. A misspelling such as `trusted_resolver` leaves the list empty and the calls stay findings. A policy that failed to load would make every blocking hook deny. `[env]` and `[pseudonymize]` reject unknown keys instead. `trusted_resolvers = []` is the same as omitting the key. A value that is not an array of strings fails policy load. Listing `exec` does not turn off format rules inside the command (`Bearer`, `ghp_`, `sk_live_`); a passphrase with no format is not reported. Prefer store resolvers such as `awsSecret` and `pass`. See [Dotenv schemas](detection-model.md#dotenv-schemas).
 
 ## Thresholds
 

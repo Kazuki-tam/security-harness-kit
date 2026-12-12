@@ -314,6 +314,38 @@ fn prepend_policy_warnings(head: Vec<Finding>, tail: Vec<Finding>) -> Vec<Findin
     v
 }
 
+/// Allowlist warnings plus `[rules] trusted_resolvers` entries that were
+/// dropped. Low, like the other policy warnings, and below the default
+/// `high` threshold. Loading the policy still succeeds.
+fn policy_config_warnings(policy: &Policy) -> Vec<Finding> {
+    let mut warnings = suppression::expired_allowlist_warnings(&policy.allowlist);
+    warnings.extend(trusted_resolver_warning_findings(
+        &policy.rules.trusted_resolvers,
+    ));
+    warnings
+}
+
+fn trusted_resolver_warning_findings(entries: &[String]) -> Vec<Finding> {
+    crate::policy::normalize_trusted_resolvers(entries)
+        .warnings
+        .into_iter()
+        .map(|message| Finding {
+            rule_id: "policy.trusted_resolver".into(),
+            severity: "low".into(),
+            kind: "ignore".into(),
+            file: "shk.toml".into(),
+            line: 1,
+            column: 1,
+            message,
+            redacted_value: "[REDACTED]".into(),
+            value_hash: None,
+            confidence: 1.0,
+            context_before: vec![],
+            context_after: vec![],
+        })
+        .collect()
+}
+
 fn apply_scan_flag_overrides(policy: &mut Policy, opts: &ScanOptions) {
     if opts.include_binary {
         policy.scan.include_binary = true;
@@ -1099,7 +1131,7 @@ pub fn scan_parts(root: &Path, parts: &[ScanPart<'_>], opts: ScanOptions) -> Res
             .unwrap_or_else(|| policy.scan_fail_on())
     };
 
-    let expired = suppression::expired_allowlist_warnings(&policy.allowlist);
+    let expired = policy_config_warnings(&policy);
     let prepared = PreparedScan::new(&policy)?;
     let mut findings = Vec::new();
     let mut suppressed = 0;
@@ -1197,7 +1229,7 @@ fn scan_git_rel_paths(
     apply_scan_flag_overrides(&mut policy, opts);
     let filters = PathFilters::from_policy(&policy)?;
     let include_context = opts.include_context || opts.json;
-    let mut findings = suppression::expired_allowlist_warnings(&policy.allowlist);
+    let mut findings = policy_config_warnings(&policy);
     let prepared = PreparedScan::new(&policy)?;
     let filtered_paths: Vec<PathBuf> = paths
         .into_iter()
@@ -1252,7 +1284,7 @@ pub fn scan_git_history(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
             .unwrap_or_else(|| selection.policy.scan_fail_on())
     };
 
-    let mut findings = suppression::expired_allowlist_warnings(&selection.policy.allowlist);
+    let mut findings = policy_config_warnings(&selection.policy);
     let prepared = PreparedScan::new(&selection.policy)?;
     let scanned: Vec<String> = selection
         .filtered_blobs
@@ -1658,7 +1690,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
     let mut suppressed_total = 0u64;
     let mut deduplicated_total = 0u64;
     let mut expired = flag_warnings;
-    expired.extend(suppression::expired_allowlist_warnings(&policy.allowlist));
+    expired.extend(policy_config_warnings(&policy));
     let prepared = PreparedScan::with_suppressions(&policy, !opts.sensitive_check)?.for_mode(&opts);
 
     if target.is_file() {

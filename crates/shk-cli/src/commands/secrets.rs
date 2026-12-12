@@ -451,6 +451,7 @@ fn run_pii_scan(source_label: &str, payload: &SecretPayload) -> Result<()> {
         env: false,
         internal_terms: false,
         ai_context: false,
+        trusted_resolvers: Vec::new(),
     };
     let findings: Vec<_> = shk_rules::scan_content(&text, source_label, &cfg)
         .into_iter()

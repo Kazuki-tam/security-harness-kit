@@ -237,6 +237,8 @@ pii = true
 pii_languages = ["en", "ja"]
 env = true
 internal_terms = false
+# .env.schema resolvers whose arguments are entry names, not values. Empty by default.
+# trusted_resolvers = ["awsSecret", "pass", "exec"]
 
 [thresholds]
 default_fail_on = "high"

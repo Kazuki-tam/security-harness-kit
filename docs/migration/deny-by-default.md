@@ -4,7 +4,7 @@ Blocking pre-hooks from [PR #550](https://github.com/Kazuki-tam/security-harness
 
 A credential broker is a proxy that adds the real credential to a request, so the agent only holds a placeholder (Varlock's `varlock proxy`, the network secrets of a cloud agent environment). `shk` does not broker credentials. The action guard, the scan, and doctor now work alongside one.
 
-`[action_guard]` still has only `enabled`, `profile`, `allow`, and `deny`. There is no resolver-trust key in this release. The follow-up in [Registered Varlock resolvers](#4-registered-varlock-resolvers) is a design choice, not a setting you can turn on today.
+`[action_guard]` still has only `enabled`, `profile`, `allow`, and `deny`. Resolver trust is not an action-guard key. It is the scan setting `[rules] trusted_resolvers`, which is implemented and defaults to empty. See [Registered Varlock resolvers](#4-registered-varlock-resolvers).
 
 ## 1. Deny-by-default command categories
 
@@ -160,44 +160,47 @@ shk scan .env.schema --fail-on medium    # exit 1
 
 A blocking pre-hook `Read` of that file is denied at each of those levels. The deny uses the tool's usual hook exit (exit `2` for Claude Code `PreToolUse`; Copilot's pre-tool deny is the stdout JSON on exit `0`). A key-format `secret` finding at `high` or `critical` fails both the default scan and the pre-hook.
 
-Use the split as follows. Run `shk scan .env.schema` (add `--json` to read rule ids) until the `secret` and `env` findings you intend to keep are gone or suppressed with `# shk-ignore-next-line <rule_id>`. Confirm `shk doctor --json` shows `"findingCount": 0`. The schema check then allows the read. Any other finding still follows the hook threshold. A placeholder or a resolver reference that the schema rules already skip does not need an ignore marker; see [Dotenv schemas](../detection-model.md#dotenv-schemas).
+Use the split as follows. Run `shk scan .env.schema` (add `--json` to read rule ids) until the `secret` and `env` findings you intend to keep are gone or suppressed with `# shk-ignore-next-line <rule_id>`. Confirm `shk doctor --json` shows `"findingCount": 0`. The schema check then allows the read. Any other finding still follows the hook threshold. A filler `@placeholder=` value, or a shaped reference such as `op("op://…")`, `env("VAR")`, or `plugin()`, does not need an ignore marker. A plugin or lookup call such as `pass("…")`, `exec("…")`, or `awsSecret("…")` is a finding until its name is listed; see [Registered Varlock resolvers](#4-registered-varlock-resolvers) and [Dotenv schemas](../detection-model.md#dotenv-schemas).
 
 `cat .env.schema` is different. The post hook scans command output, does not block, and does not know the output came from a schema, so a filler `@placeholder=` value printed that way can still be reported. A file tool that writes the schema is still denied as `secret_file_access`.
 
 ## 4. Registered Varlock resolvers
 
-This section is a choice for a later change. Neither option is implemented. Today `SCHEMA_LOOKUP_RESOLVERS` in `crates/shk-rules/src/lib.rs` is a fixed list (`awsSecret`, `exec`, `pass`, `gsm`, `vaultSecret`, `randomHex`, and the other names in that constant). `lookup_arg_is_reference` treats a quoted argument, or any argument with no `(`, as a reference, so `pass("actual-password")` and `exec("echo secret")` produce no `env.sensitive_assignment`. `op("literal")`, `env("not-a-name")`, and an unlisted name such as `someOtherPlugin("…")` still produce that rule (severity `medium`, kind `env`). Key-format rules still scan the line.
+Option (a), an explicit allowlist, is implemented. `[rules] trusted_resolvers` defaults to `[]`. There is no built-in list of plugin or lookup resolvers. Option (b), a separate lower-severity rule that would not block a pre-hook read, is not implemented. `env.sensitive_assignment` is unchanged for every other dotenv file.
 
-`[action_guard]` is the wrong table. `ActionGuardSection` only has `enabled`, `profile`, `allow`, and `deny`, and it drives command and path denial. The resolver exemption is a scan rule. The fitting key is `[rules] trusted_resolvers` on `RulesSection`, copied by `Policy::rule_engine_config()` into `RuleEngineConfig`.
+**Breaking for hooked projects.** A schema that calls `awsSecret(...)`, `pass(...)`, `exec(...)`, or any other plugin or lookup resolver now has an `env.sensitive_assignment` finding on that line until the name is listed. `shk scan` still exits 0 at the default `high` threshold. A blocking pre-hook `Read` of the file is denied at every `--fail-on`, including `critical`: the deny uses the finding kind, not the threshold. `shk doctor --strict` exits 1 while `findingCount` is not zero. Name the resolvers the project uses before upgrading:
 
-Default `shk scan` fails at `high`. A `medium` finding does not fail that command. A pre-hook read of `.env.schema` does not use that threshold: `is_schema_secret_finding` is true for every finding of kind `secret` or `env` on a file named `.env.schema`, and the blocking pre-hook denies the read at every `--fail-on`, including `critical`. `collect_env_schema_status` counts those same kinds into `envSchema.findingCount` and one advisory warning (`shk doctor --strict` then exits `1`). The desktop doctor panel does not show that warning.
+```toml
+[rules]
+trusted_resolvers = ["awsSecret", "pass"]
+```
 
-### Option (a): explicit trusted resolver config
+`[action_guard]` does not carry this list. Resolver calls are a scan rule. `shk scan`, `shk mask`, `shk doctor`, the pre-commit hook, and AI hooks all read it through `Policy::rule_engine_config()`, so one `shk.toml` covers every one of them.
 
-Add `trusted_resolvers: Vec<String>` to `RulesSection` and to `RuleEngineConfig`. In `resolver_call_is_reference`, use that list instead of the unconditional `SCHEMA_LOOKUP_RESOLVERS` membership test. Shaped references stay as they are (`op://` with a slash, one `env` / `ref` name, an encoded `local:` handle, `$VAR`, an empty call, and the settings already recognized). A name is trusted only when it is in the config list. An empty list trusts no plugin resolver.
+A schema that only names entries lists those resolvers:
 
-`shk scan`, `shk mask`, the pre-commit hook, and AI hooks all call `Policy::rule_engine_config()` from the scanner or masker, so they share the list. With an empty default, `DB_PASSWORD=awsSecret("prod/db-password")` and `exec("echo secret")` become `env.sensitive_assignment` again: `shk scan` still exits `0` at the default `high` threshold, and a pre-hook read blocks because the finding kind is `env`. Doctor `findingCount` goes up by those findings. The desktop app is unchanged. This is a behavior change for every schema that uses a listed resolver. It is not a change for unknown calls or for `op("literal")`, which are already findings. Keeping the current names as the default would preserve today's behavior and only let a project delete names. That does not meet "explicit".
+```toml
+[rules]
+trusted_resolvers = ["awsSecret", "pass", "exec", "infisical"]
+```
 
-Tests to update:
+With that list, `DB_PASSWORD=awsSecret("prod/db-password")` and `DB_PASSWORD=pass("work/smtp")` are not `env.sensitive_assignment`. `DB_PASSWORD=gsm("api-key")` still is, because `gsm` is not named. `DB_PASSWORD=Pass("work/smtp")` still is: matching is case-sensitive. Surrounding whitespace on an entry is removed, so `" pass "` is `pass`.
 
-- `varlock_schema()` and `dotenv_schema_placeholders_and_resolver_calls_are_not_findings` expect zero findings and include `awsSecret`, `exec`, `pass`, `gsm`, `vaultSecret`, `jsonKey`, `randomHex`, `cache`, and `generateOtp`. An empty default makes that test fail. Split it into shaped references (still empty) and listed resolvers (findings unless the test config names them).
-- `dotenv_schema_literal_inside_a_call_stays_a_finding` stays.
-- Add a policy parse test next to `action_guard_defaults_and_overrides_parse`.
-- Add a scan test that a name in `trusted_resolvers` is quiet while the same call with another name is `env.sensitive_assignment`.
+Omitting the key, or setting `trusted_resolvers = []`, makes those calls findings again (severity `medium`, kind `env`):
 
-### Option (b): keep detection at warning level
+```bash
+shk scan .env.schema                     # exit 0 at the default high threshold
+shk scan .env.schema --fail-on medium    # exit 1
+```
 
-Do not change the severity of `env.sensitive_assignment`. That rule is `medium` and applies to every dotenv file, not only schema resolvers. Add a separate rule, for example `env.schema_resolver_argument`, severity `low` (or `info`), emitted only for an argument of a name in `SCHEMA_LOOKUP_RESOLVERS` that is not itself a nested reference. Shaped references and unknown calls stay as they are.
+A blocking pre-hook read of the same file is denied at every `--fail-on`, including `critical`, because the finding kind is `env`. `shk doctor` counts it in `envSchema.findingCount`, and `shk doctor --strict` exits `1` when that count is not zero. The desktop doctor panel does not show that warning. `shk scan .env.schema` lists the lines.
 
-Lowering severity does not by itself avoid a hard fail on read. `is_schema_secret_finding` ignores severity and `--fail-on`. If the new finding's kind is `env` or `secret`, the pre-hook still blocks and doctor still counts it. To stay visible and not hard-fail, exclude that rule id from `is_schema_secret_finding`. If the doctor warning should stay quiet for these lines, exclude the same id from the kind filter in `collect_env_schema_status`, or count it in a separate field. The desktop panel does not read `envSchema` today, so it changes only if that panel is wired up later.
+These do not consult the allowlist:
 
-At the default `high` threshold, `shk scan` exits `0` for a `low` finding and exits `1` under `--fail-on low` (or `info`). A pre-hook read of a schema whose only hit is this new rule allows the read once the rule is excluded from `is_schema_secret_finding`. A real `env.sensitive_assignment` or a key-format `secret` finding still blocks at every `--fail-on`. Exit codes at the default threshold stay compatible. New JSON findings appear in `shk scan` output. That is a new rule id, not a change to `env.sensitive_assignment`.
+- Shaped references: `op("op://…")` (also `op(dev, op://…)`), one `env("VAR")` or `ref("VAR")`, an encoded `varlock("local:…")` handle, `$VAR`, `varlock(prompt)`, a call with no arguments (`plugin()`, `pass()`), and settings that already count as references (`allowMissing=true`, `ttl="1h"`, `generateOtp($SEED, digits=8)`).
+- A literal passed to `op`, `env`, `ref`, `varlock`, `fallback`, `concat`, `if`, `remap`, `cache`, or `generateOtp`. Listing one of those names does not hide the literal. The entry is dropped.
+- An unknown function (`DB_PASSWORD=x("…")`, `someOtherPlugin("…")`) and any resolver that is not named.
 
-Tests to update:
+An empty entry, a duplicate, a name that is not an identifier (an ASCII letter or `_`, then letters, digits, or `_`, at most 64 characters), and one of the built-in names above are ignored. Each dropped entry is a low `policy.trusted_resolver` finding on `shk.toml` when `shk scan` runs, including a hook scan. Policy load still succeeds. A value that is not an array of strings fails policy load. A misspelled key such as `trusted_resolver` is ignored, like any other unknown key under `[rules]`, `[scan]`, `[thresholds]`, `[mask]`, and `[action_guard]`. The list stays empty, so the calls stay findings. A policy that failed to load would make every blocking hook deny, which is why those tables do not reject unknown keys. `[env]` and `[pseudonymize]` do reject them: a mistake there fails only the command that reads that table.
 
-- `dotenv_schema_placeholders_and_resolver_calls_are_not_findings` expects an empty result for `varlock_schema()`, which contains listed resolvers. It would need to expect `env.schema_resolver_argument` on those lines and still no `env.sensitive_assignment` on shaped references (`op("op://…")`, `env("A_KEY")`, filler placeholders).
-- `dotenv_schema_literal_inside_a_call_stays_a_finding` stays on `env.sensitive_assignment`.
-- Add a hook test: a schema whose only line is `DB_PASSWORD=pass("actual-password")` is allowed on read at `--fail-on high` and at `--fail-on critical`, and a schema with `DB_PASSWORD=correct-horse-battery-staple` is still denied at both.
-- Adjust `collect_env_schema_status` tests only if the new finding is included in `findingCount`.
-
-Pick one option in a follow-up change. `RulesSection` has no `trusted_resolvers` field and does not reject unknown keys, so a `trusted_resolvers` line in `shk.toml` is ignored today and the fixed list in `SCHEMA_LOOKUP_RESOLVERS` stays in effect.
+What a named resolver is given is not judged as the item's own value, so `env.sensitive_assignment` stays quiet. Format rules do not. `exec("curl -H 'Authorization: Bearer …'")`, a `ghp_…` token, or an `sk_live_…` key inside a trusted call is still a `secret` finding, and a pre-hook read still blocks on it at every `--fail-on`. A passphrase that matches no format rule (`exec("echo correct-horse-battery-staple")`) is not reported once `exec` is listed. That is the difference between `exec`, whose argument is a command, and a store resolver such as `awsSecret` or `pass`, whose argument is an entry name. List `exec` only when that command cannot carry a secret with no format rule. A literal that `fallback` or `concat` hands on beside a trusted call stays a finding (`fallback(awsSecret("prod/db"), "literal")`).

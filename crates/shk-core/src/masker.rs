@@ -432,6 +432,34 @@ mod tests {
     }
 
     #[test]
+    fn mask_schema_honors_trusted_resolvers() {
+        // not real credentials: synthetic detector fixture value only
+        let line = "DB_PASSWORD=pass(\"actual-password\")\n";
+        let (masked, hits) = mask_from_policy(line, &Policy::default(), ".env.schema").unwrap();
+        assert!(
+            hits.iter()
+                .any(|hit| hit.rule_id == "env.sensitive_assignment"),
+            "{hits:?}"
+        );
+        assert!(masked.contains("[REDACTED]"), "{masked}");
+
+        let mut policy = Policy::default();
+        // Surrounding whitespace is removed by rule_engine_config.
+        policy.rules.trusted_resolvers = vec![" pass ".into()];
+        let (kept, hits) = mask_from_policy(line, &policy, ".env.schema").unwrap();
+        assert_eq!(kept, line);
+        assert!(hits.is_empty(), "{hits:?}");
+        // Outside a schema the allowlist does not apply.
+        let (masked, hits) = mask_from_policy(line, &policy, ".env").unwrap();
+        assert!(
+            hits.iter()
+                .any(|hit| hit.rule_id == "env.sensitive_assignment"),
+            "{hits:?}"
+        );
+        assert!(masked.contains("[REDACTED]"), "{masked}");
+    }
+
+    #[test]
     fn mask_preserves_crlf_line_endings() {
         let cfg = RuleEngineConfig::default();
         let (out, hits) = mask_text(

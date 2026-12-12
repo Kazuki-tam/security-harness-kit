@@ -275,6 +275,66 @@ expires = "2099/12/31"
 }
 
 #[test]
+fn scan_trusted_resolvers_allow_named_calls_and_warn_on_bad_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    write_policy(
+        dir.path(),
+        r#"
+[rules]
+trusted_resolvers = [" pass ", "", "aws-secret", "op", "pass", "exec"]
+"#,
+    );
+    // not real credentials: resolver names and a synthetic passphrase
+    let schema = "\
+DB_PASSWORD=pass(\"work/smtp\")
+DB_PASSWORD=exec(\"echo secret\")
+DB_PASSWORD=awsSecret(\"prod/db-password\")
+DB_PASSWORD=op(\"correct-horse-battery-staple\")
+APP_ENV=pass(\"work/smtp\")
+";
+    fs::write(dir.path().join(".env.schema"), schema).unwrap();
+
+    let res = scan_path(dir.path(), default_scan_options()).expect("scan schema");
+    let env_lines: Vec<_> = res
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "env.sensitive_assignment" && f.file == ".env.schema")
+        .map(|f| f.line)
+        .collect();
+    // pass and exec are named. awsSecret is not. op stays a finding.
+    // APP_ENV is not a sensitive name.
+    assert_eq!(env_lines, vec![3, 4], "{:?}", res.findings);
+
+    let warnings: Vec<_> = res
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "policy.trusted_resolver")
+        .collect();
+    assert_eq!(warnings.len(), 4, "{:?}", warnings);
+    for warning in &warnings {
+        assert_eq!(warning.severity, "low");
+        assert_eq!(warning.kind, "ignore");
+        assert_eq!(warning.file, "shk.toml");
+    }
+    assert!(warnings[0].message.contains("empty"));
+    assert!(warnings[1].message.contains("`aws-secret`"));
+    assert!(warnings[2].message.contains("`op`"));
+    assert!(warnings[3].message.contains("repeats"));
+
+    let via_string =
+        shk_core::scanner::scan_string(dir.path(), ".env.schema", schema, default_scan_options())
+            .expect("scan string");
+    assert_eq!(
+        via_string
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "policy.trusted_resolver")
+            .count(),
+        4
+    );
+}
+
+#[test]
 fn scan_allows_office_entry_path_suppression() {
     let dir = tempfile::tempdir().unwrap();
     write_policy(
