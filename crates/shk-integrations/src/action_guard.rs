@@ -5945,8 +5945,29 @@ fn read_shell_line(
 /// the several readings of a heredoc were known: the two functions as they
 /// stood then, word for word. A command is read this way as well, so that
 /// whatever that reader denied stays denied whatever the newer one makes of
-/// the same text. It is not to be improved: it goes once the newer reader
-/// has stood for a while.
+/// the same text. It is not to be improved.
+///
+/// Kept, because a denial still rests on it alone. With the readings that
+/// use it left out, 60,000 generated commands were compared with the
+/// release before: 31 of them were denied there and allowed without these
+/// readings, and one of the 31 runs its denied part in a real shell
+/// (BusyBox `sh` 1.36.1). It
+/// is a heredoc whose delimiter holds a backtick substitution and whose
+/// body has a line that ends in a backslash in front of the closing line:
+///
+/// ```text
+/// echo hi <<E`x`
+/// x\
+/// E`x`
+/// <a denied command>
+/// ```
+///
+/// BusyBox ends the body at the third line and runs the fourth; bash, dash
+/// and zsh do not run it. None of the newer readings ends the body there
+/// (`reader_before_still_carries_a_heredoc_form`). The module can go once a
+/// reading of its own covers that form and the same comparison finds no
+/// command a shell runs that depends on it. `ScanBudget.before` and
+/// `what_the_reader_before_denies_stays_denied` go with it.
 mod reading_before {
     use super::{
         CommentMode, CommentReading, HeredocDelimiter, ShellLineState, embedded_shell_commands,
@@ -14381,6 +14402,26 @@ mod tests {
             CommentReading::new(mode, ansi_c).read_as_before(true),
         );
         detect_command(command, &scan, 0, false).map(|matched| matched.category)
+    }
+
+    #[test]
+    fn reader_before_still_carries_a_heredoc_form() {
+        // BusyBox `sh` ends this body at the `E`x`` line and runs the line
+        // behind it. The reader of the release before denies it; the note
+        // on `reading_before` says why that reader is kept for it.
+        let command = "echo hi <<E`x`\nx\\\nE`x`\ncat .env\n";
+        assert_eq!(category_of(command), Some("secret_dump_command"));
+        assert_eq!(
+            category_reading_before(command, CommentMode::Words, false),
+            Some("secret_dump_command")
+        );
+        // The same heredoc with harmless text behind it, and a body that
+        // only mentions the file.
+        assert_unguarded(&[
+            "echo hi <<E`x`\nx\\\nE`x`\necho done\n",
+            "cat > notes.md <<E`x`\nnever cat .env\nx\\\nE`x`\necho done\n",
+            "cat > notes.md <<EOF\nnever cat .env\nx\\\nEOF\necho done\n",
+        ]);
     }
 
     /// The verdict of the shell readings alone (`shell_reading`).
