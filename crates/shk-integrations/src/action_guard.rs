@@ -3877,8 +3877,10 @@ fn detect_command(
     }
     // Pairing every backtick in a long run is several full readings of the
     // text. Past this many, the command is not read to the bottom. An allow
-    // entry for the whole command has already been applied.
-    if command.len() > 65_536
+    // entry for the whole command has already been applied. Only shell
+    // commands are subject to this limit; prose and patch bodies are not.
+    if scan.unwrap_prefixes
+        && command.len() > 65_536
         && command.contains('`')
         && command.bytes().filter(|byte| *byte == b'`').count() > 4_096
     {
@@ -3898,23 +3900,24 @@ fn detect_command(
     // front of `clean_segments`: a run of one command needs no lookup there.
     let mut recent = [("", 0); 4];
     let mut next_recent = 0;
-    // Segments whose scan changed the fan-out memo are not stored in
-    // `clean_segments`, so a quote the splitter misreads would examine the
-    // same fragment once per copy. A clean fragment stays clean.
-    let mut repeated_clean: HashSet<&str> = HashSet::new();
+    // Segments whose scan changed the fan-out memo (or exceeded the short
+    // cache limit) are not stored in `clean_segments`, so a quote the splitter
+    // misreads would examine the same fragment once per copy. A clean fragment
+    // stays clean and is charged what scanning it charged.
+    let mut repeated_clean: HashMap<&str, usize> = HashMap::new();
     for raw_segment in split_command_segments(&filtered, &scan.comments) {
-        if repeated_clean.contains(raw_segment) {
-            if !scan.budget.charge_examined(raw_segment.len()) {
-                return Some(too_many_words_after_wrapper());
-            }
-            continue;
-        }
         if scan.unwrap_prefixes
             && scan.profile.includes(ActionCategory::OpaqueExecution)
             && bare_shell_segment(raw_segment, &scan.comments)
             && follows_a_pipe(&filtered, raw_segment)
         {
             return Some(shell_reads_unseen_script());
+        }
+        if let Some(&charge) = repeated_clean.get(raw_segment) {
+            if !scan.budget.charge_examined(charge) {
+                return Some(too_many_words_after_wrapper());
+            }
+            continue;
         }
         let short = raw_segment.len() <= MAX_REMEMBERED_SEGMENT_BYTES;
         let remembered = recent
@@ -3956,11 +3959,11 @@ fn detect_command(
                         if let Some(matched) = detect_segment(raw_segment, scan, depth, shallow) {
                             return Some(matched);
                         }
+                        let examined = left - scan.budget.examined_bytes.get();
                         if !short || scan.fan_outs.get() != fan_outs {
-                            repeated_clean.insert(raw_segment);
+                            repeated_clean.insert(raw_segment, examined.max(raw_segment.len()));
                             continue;
                         }
-                        let examined = left - scan.budget.examined_bytes.get();
                         if let Some(shared) = shared {
                             shared
                                 .borrow_mut()
@@ -6400,12 +6403,14 @@ mod reading_before {
 /// as the plain words it looks like.
 ///
 /// A command is handed back without the bodies of the substitutions in it
-/// (`echo "$(…)" done` as `echo "$()" done`): each body is a script of its
-/// own, whose commands are handed back on their own. So a character is
-/// handed back at most twice however deep the text nests, and no quote
-/// inside a body is left to confuse whoever reads the command around it.
-/// Only a short body on one line with no substitution of its own stays in
-/// (`ls "$(pwd)/src"`): what it is may decide what the command does.
+/// (`echo "$(…)" done` as `echo "$?" done`): each body is a script of its
+/// own, whose commands are handed back on their own. Replacing a left-out
+/// command substitution with `$?` rather than empty `$()` / `` `` `` keeps
+/// later expansion passes from treating a non-empty body as empty. So a
+/// character is handed back at most twice however deep the text nests, and
+/// no quote inside a body is left to confuse whoever reads the command
+/// around it. Only a short body on one line with no substitution of its own
+/// stays in (`ls "$(pwd)/src"`): what it is may decide what the command does.
 mod shell_reading {
     use super::push_ansi_c_escape;
     use std::cell::OnceCell;
@@ -6707,8 +6712,10 @@ mod shell_reading {
         /// substitution in the delimiter of a heredoc).
         muted: usize,
         /// The bodies of the substitutions in the command being read, as
-        /// byte ranges of its source: they are left out of its text.
-        holes: Vec<(usize, usize)>,
+        /// byte ranges of its source and the placeholder put in their place:
+        /// command substitutions whose body is left out become `$?` so later
+        /// expansion passes do not read them as empty `$()` / `` `` ``.
+        holes: Vec<(usize, usize, &'static str)>,
         /// The word being read belongs to an `eval` command.
         eval_word: bool,
     }
@@ -6721,10 +6728,12 @@ mod shell_reading {
         }
 
         /// Reads the body of a substitution that starts at `start` and
-        /// returns the position behind its `)`.
+        /// returns the position behind its `)`. `dollar` is the `$` position
+        /// of a command substitution (`None` for process substitutions).
         fn substitution(
             &mut self,
             source: &Source<'_>,
+            dollar: Option<usize>,
             start: usize,
             outer: &mut Vec<Pending>,
         ) -> usize {
@@ -6732,7 +6741,10 @@ mod shell_reading {
             let closed = end > start && source.at(end - 1) == Some(b')');
             let body_end = end - usize::from(closed);
             if left_out(source.slice(start, body_end)) {
-                self.holes.push((start, body_end));
+                match dollar {
+                    Some(pos) => self.holes.push((pos, end, "$?")),
+                    None => self.holes.push((start, body_end, "")),
+                }
             }
             end
         }
@@ -6753,9 +6765,10 @@ mod shell_reading {
             };
             let mut text = String::new();
             let mut from = start;
-            for (hole_start, hole_end) in self.holes.drain(..) {
+            for (hole_start, hole_end, replacement) in self.holes.drain(..) {
                 if hole_start >= from && hole_start < end {
                     text.push_str(source.slice(from, hole_start));
+                    text.push_str(replacement);
                     from = hole_end.min(end);
                 }
             }
@@ -6921,7 +6934,7 @@ mod shell_reading {
                             };
                         } else if source.at(next) == Some(b'(') {
                             // A process substitution.
-                            pos = self.substitution(source, next + 1, &mut inherited);
+                            pos = self.substitution(source, None, next + 1, &mut inherited);
                         } else {
                             pos += 1;
                         }
@@ -7019,7 +7032,7 @@ mod shell_reading {
                             self.arithmetic(source, next + 2, end, heredocs);
                             end + 2
                         }
-                        None => self.substitution(source, next + 1, heredocs),
+                        None => self.substitution(source, Some(pos), next + 1, heredocs),
                     }
                 }
                 Some(b'{') => self.parameter(source, next + 1, quoted, heredocs),
@@ -7120,7 +7133,7 @@ mod shell_reading {
                     (Some(b'\\'), _) => source.after_escape(pos),
                     (Some(b'`'), _) => self.backticks(source, pos, false),
                     (Some(b'$'), Some(b'(')) if source.at(pos + 2) != Some(b'(') => {
-                        self.substitution(source, pos + 2, heredocs)
+                        self.substitution(source, Some(pos), pos + 2, heredocs)
                     }
                     (Some(b'$'), Some(b'{')) => self.parameter(source, pos + 2, false, heredocs),
                     _ => pos + 1,
@@ -7168,10 +7181,11 @@ mod shell_reading {
             // Only ASCII bytes were taken out.
             let body = String::from_utf8_lossy(&body);
             self.nested(&body);
+            let close_end = (end + 1).min(source.len());
             if left_out(source.slice(pos + 1, end)) {
-                self.holes.push((pos + 1, end));
+                self.holes.push((pos, close_end, "$?"));
             }
-            (end + 1).min(source.len())
+            close_end
         }
 
         /// Reads what follows a `<<` and notes the heredoc it opens.
@@ -8320,10 +8334,11 @@ mod expansions {
         text.contains(['$', '`', HELD_OPEN])
     }
 
-    /// True when an expansion in `text` might spell a sensitive path. Every
-    /// such path holds a `.`, written out or as the byte a held substitution
-    /// stores (`U+E100 + b'.'`), or as `$'\x2e'`.
-    pub(super) fn may_name_secret(text: &str) -> bool {
+    /// True when an expansion in `text` might spell a sensitive path. Always-
+    /// secret paths hold a `.` (written out, encoded in a held substitution as
+    /// `U+E100 + b'.'`, or spelled by `$'\x2e'`); for a listed file reader the
+    /// wider `**/*secret*` / `**/*key*` patterns only need a path separator.
+    pub(super) fn may_name_secret(text: &str, listed_reader: bool) -> bool {
         if !may_expand(text) {
             return false;
         }
@@ -8331,6 +8346,7 @@ mod expansions {
             || text.contains("$'")
             || text.contains('\u{e12e}')
             || (text.contains('\u{e124}') && text.contains('\u{e127}'))
+            || (listed_reader && text.contains(['/', '\\']))
     }
 
     /// True for a character that stands for a byte of a held substitution.
@@ -8471,6 +8487,9 @@ mod expansions {
         pub(super) assignment: bool,
         /// The first word behind a control operator or a line break.
         pub(super) begins: bool,
+        /// True when the word contains top-level quoting (`'`, `"`, `$'…'`),
+        /// so an empty expansion keeps an empty word instead of vanishing.
+        pub(super) quoted: bool,
     }
 
     impl Word {
@@ -8610,9 +8629,10 @@ mod expansions {
         }
 
         /// Reads pieces from `index` on and returns them with the index of
-        /// the character that ends them, or the length of the text.
+        /// the character that ends them, or the length of the text, and whether
+        /// top-level quoting (`'`, `"`, `$'…'`) appeared in the run.
         /// `quoted`: inside double quotes.
-        fn pieces(&self, mut index: usize, stop: Stop, quoted: bool) -> (Vec<Piece>, usize) {
+        fn pieces(&self, mut index: usize, stop: Stop, quoted: bool) -> (Vec<Piece>, usize, bool) {
             fn flush(pieces: &mut Vec<Piece>, text: &mut String) {
                 if !text.is_empty() {
                     pieces.push(Piece::Text(std::mem::take(text)));
@@ -8620,6 +8640,7 @@ mod expansions {
             }
             let mut pieces = Vec::new();
             let mut text = String::new();
+            let mut saw_quote = false;
             while let Some(ch) = self.at(index) {
                 match ch {
                     '"' if stop == Stop::DoubleQuote => break,
@@ -8635,7 +8656,9 @@ mod expansions {
                             // An escaped line break joins the lines.
                             Some('\n') => {}
                             Some(next)
-                                if !quoted || matches!(next, '$' | '`' | '"' | '\\' | '}') =>
+                                if !quoted
+                                    || matches!(next, '$' | '`' | '"' | '\\')
+                                    || (next == '}' && stop == Stop::Brace) =>
                             {
                                 text.push(next);
                             }
@@ -8648,6 +8671,7 @@ mod expansions {
                         index += 2;
                     }
                     '\'' if !quoted => {
+                        saw_quote = true;
                         index += 1;
                         while let Some(inner) = self.at(index) {
                             index += 1;
@@ -8658,7 +8682,8 @@ mod expansions {
                         }
                     }
                     '"' => {
-                        let (inner, end) = self.pieces(index + 1, Stop::DoubleQuote, true);
+                        saw_quote = true;
+                        let (inner, end, _) = self.pieces(index + 1, Stop::DoubleQuote, true);
                         flush(&mut pieces, &mut text);
                         pieces.extend(inner);
                         index = end + 1;
@@ -8690,7 +8715,7 @@ mod expansions {
                         };
                         // The whole of it: a substitution holds no quote
                         // that would end it.
-                        let (inner, _) = reader.pieces(0, Stop::DoubleQuote, quoted);
+                        let (inner, _, _) = reader.pieces(0, Stop::DoubleQuote, quoted);
                         if reader.too_deep.get() {
                             self.too_deep.set(true);
                         }
@@ -8699,6 +8724,7 @@ mod expansions {
                         index = close + 1;
                     }
                     '$' if !quoted && self.ansi_c && self.at(index + 1) == Some('\'') => {
+                        saw_quote = true;
                         let start = index + 2;
                         let mut end = start;
                         while let Some(inner) = self.at(end).filter(|inner| *inner != '\'') {
@@ -8779,23 +8805,24 @@ mod expansions {
                 }
             }
             flush(&mut pieces, &mut text);
-            (pieces, index.min(self.chars.len()))
+            (pieces, index.min(self.chars.len()), saw_quote)
         }
 
         /// Reads the expansion whose `$` is at `index` and returns its
         /// pieces with the index behind it. No pieces: the `$` is text.
         fn expansion(&self, index: usize, quoted: bool) -> (Vec<Piece>, usize) {
             let length = self.chars.len();
-            if let Some(end) = shell_arithmetic_end(self.chars, index) {
-                let mut pieces = vec![Piece::Filled];
-                // `$((a); (b))` is a substitution that starts with a
-                // subshell; which of the two the shell takes it for is not
-                // worked out.
-                if self.at(index + 1) == Some('(') {
-                    let body = self.slice(index + 2, end.saturating_sub(1)).to_string();
-                    pieces.push(Piece::Command { body, quoted });
+            // `$((…))` is arithmetic only when the second `(` matches the `)`
+            // directly before the closing `)`; otherwise (`$((cmd) )`,
+            // `$((a); b)`) bash and zsh parse it as a command substitution
+            // starting with a subshell.
+            if self.at(index + 1) == Some('(') && self.at(index + 2) == Some('(') {
+                let inner_end = substitution_end(self.chars, index + 3, self.ansi_c);
+                if inner_end >= length || self.at(inner_end + 1) == Some(')') {
+                    return (vec![Piece::Filled], (inner_end + 2).min(length));
                 }
-                return (pieces, end.min(length));
+            } else if let Some(end) = shell_arithmetic_end(self.chars, index) {
+                return (vec![Piece::Filled], end.min(length));
             }
             match self.at(index + 1) {
                 Some('(') => {
@@ -8848,11 +8875,13 @@ mod expansions {
             if self.at(at) == Some('!') && self.at(at + 1).is_some_and(name_char) {
                 at += 1;
             }
-            // `${#x}` is a length, `${#}` and `${#:-word}` the parameter `#`.
-            let mut filled = self.at(at) == Some('#')
+            // `${#x}` is a length; `${#}`, `${#:-word}` and `${#:+word}` refer
+            // to the special parameter `#`.
+            let length = self.at(at) == Some('#')
                 && self
                     .at(at + 1)
                     .is_some_and(|next| name_char(next) || matches!(next, '@' | '*'));
+            let mut filled = length;
             match self.at(at) {
                 Some(first) if name_char(first) => {
                     while self.at(at).is_some_and(name_char) {
@@ -8864,7 +8893,16 @@ mod expansions {
                     at += 1;
                 }
                 Some('@' | '*' | '!') => at += 1,
-                Some('-') if self.at(at + 1) == Some('}') => at += 1,
+                // `$-` is the shell's option flags (`${-}`, `${-+.env}`,
+                // `${-:+.env}`), distinct from zsh's nameless default
+                // `${:-word}`.
+                Some('-')
+                    if matches!(self.at(at + 1), Some('}' | '+' | '-' | '='))
+                        || (self.at(at + 1) == Some(':')
+                            && matches!(self.at(at + 2), Some('-' | '=' | '+'))) =>
+                {
+                    at += 1;
+                }
                 // zsh reads `${:-word}` as `word`.
                 _ => {}
             }
@@ -8891,13 +8929,14 @@ mod expansions {
                 return (vec![Piece::Value], self.chars.len());
             }
             self.depth.set(self.depth.get() + 1);
-            let (word, end) = self.pieces(start, Stop::Brace, quoted);
+            let (word, end, _) = self.pieces(start, Stop::Brace, quoted);
             self.depth.set(self.depth.get() - 1);
             let end = (end + 1).min(self.chars.len());
             let piece = match kind {
+                _ if length => Piece::Filled,
+                Kind::Alternate => Piece::Alternate { word, quoted },
                 _ if filled => Piece::Filled,
                 Kind::Default => Piece::Default { word, quoted },
-                Kind::Alternate => Piece::Alternate { word, quoted },
                 Kind::Other => Piece::Value,
             };
             (vec![piece], end)
@@ -9005,7 +9044,7 @@ mod expansions {
                     if command_only && begins && !words.is_empty() {
                         break;
                     }
-                    let (pieces, end) = reader.pieces(index, Stop::Word, false);
+                    let (pieces, end, quoted) = reader.pieces(index, Stop::Word, false);
                     let written = reader.slice(index, end);
                     // A number in front of a redirection is its descriptor.
                     let descriptor = matches!(reader.at(end), Some('<' | '>'))
@@ -9024,6 +9063,7 @@ mod expansions {
                             redirection: redirection.take(),
                             assignment,
                             begins: std::mem::take(&mut begins),
+                            quoted,
                         });
                         let names_command = words
                             .last()
@@ -9156,6 +9196,37 @@ mod expansions {
         !flags.is_empty() && flags.chars().all(|flag| matches!(flag, 'n' | 'e' | 'E'))
     }
 
+    /// True when a `printf` format string holds only `%s`/`%b` directives,
+    /// whitespace, and `\n`/`\t`/`\r` escapes, so it adds no literal letters
+    /// of its own around the arguments it prints (`c$(printf '%s' url)`).
+    fn printf_format_prints_nothing(text: &str) -> bool {
+        let mut chars = text.chars().peekable();
+        let mut directives = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '%' => {
+                    while chars
+                        .peek()
+                        .is_some_and(|next| matches!(next, '-' | '+' | ' ' | '#' | '0'..='9' | '.'))
+                    {
+                        chars.next();
+                    }
+                    if matches!(chars.next(), Some('s' | 'b')) {
+                        directives = true;
+                    } else {
+                        return false;
+                    }
+                }
+                '\\' if matches!(chars.peek(), Some('n' | 't' | 'r')) => {
+                    chars.next();
+                }
+                _ if ch.is_whitespace() => {}
+                _ => return false,
+            }
+        }
+        directives
+    }
+
     /// Appends what the commands in `body` print, as far as the text shows
     /// it: the arguments of `echo` and `printf`, and the body of a heredoc,
     /// which the command it is handed to (`cat`) prints. All as plain
@@ -9202,13 +9273,27 @@ mod expansions {
             // `echo -n` and `echo -e` print the flags themselves as nothing.
             // Leaving `-n` in the text turns `c$(echo -n)url` into `c-nurl`
             // instead of the `curl` the shell runs.
+            let is_printf = printer.is_some_and(|name| command_basename(name) == "printf");
             let mut flags =
                 printer.is_some_and(|name| matches!(command_basename(name), "echo" | "print"));
+            let mut printf_start = is_printf;
+            let mut printf_format = is_printf;
             for argument in arguments {
                 if flags && argument.literal().is_some_and(echo_flag_prints_nothing) {
                     continue;
                 }
                 flags = false;
+                if printf_start && argument.literal() == Some("--") {
+                    printf_start = false;
+                    continue;
+                }
+                printf_start = false;
+                if printf_format {
+                    printf_format = false;
+                    if argument.literal().is_some_and(printf_format_prints_nothing) {
+                        continue;
+                    }
+                }
                 separate(out);
                 command_text(&argument.pieces, true, ansi_c, depth, out)?;
             }
@@ -9299,10 +9384,22 @@ mod expansions {
                 }
                 inside = !ch.is_whitespace();
             }
-            text.push(' ');
-            text.push_str(rest);
-            if !expanded.iter().any(|(known, _)| *known == text) {
-                expanded.push((text, starts));
+            // An unquoted command word that expands to nothing vanishes in the
+            // shell, leaving the next word as the command (`${x} curl …`,
+            // `$(echo -n) curl …`). A quoted one (`"$x" curl …`) stays an
+            // empty command word and does not run the word behind it.
+            let (candidate, starts) = if starts.is_empty() {
+                if command.quoted || rest.is_empty() {
+                    continue;
+                }
+                (rest.to_string(), vec![0])
+            } else {
+                text.push(' ');
+                text.push_str(rest);
+                (text, starts)
+            };
+            if !expanded.iter().any(|(known, _)| *known == candidate) {
+                expanded.push((candidate, starts));
             }
         }
         Ok(expanded)
@@ -9545,7 +9642,7 @@ fn sensitive_file_access_command(
         && !dotenv_argument_safe_command(cmd, words);
     // A word may name the file through an expansion as well.
     if command_typed
-        && expansions::may_name_secret(command)
+        && expansions::may_name_secret(command, listed_reader)
         && names_secret_through_expansion(command, cmd, words, ansi_c, listed_reader)
     {
         return true;
@@ -19616,5 +19713,180 @@ mod tests {
             assert_eq!(category_of(&format!("e{run}cho hello")), None, "{pairs}");
             assert_eq!(category_of(&format!("echo {run}")), None, "{pairs}");
         }
+    }
+
+    #[test]
+    fn non_command_patch_with_thousands_of_backticks_is_allowed_within_time_limit() {
+        // Patch bodies are file content (such as large Markdown documents),
+        // not shell commands, so the 4,096-backtick command limit does not
+        // deny them and they still finish inside the guard time budget.
+        let mut body = String::from("*** Begin Patch\n*** Update File: docs/guide.md\n@@\n");
+        while body.len() < 70_000 {
+            body.push_str("+Use `shk scan` and `shk mask` on `README.md`.\n");
+        }
+        body.push_str("*** End Patch\n");
+        assert!(body.bytes().filter(|byte| *byte == b'`').count() > 4_096);
+        let payload = serde_json::json!({
+            "tool_name": "apply_patch",
+            "tool_input": { "command": body }
+        });
+        assert_eq!(
+            guard_within_time_limit("70 KB apply_patch with >4096 backticks", &payload),
+            None
+        );
+    }
+
+    #[test]
+    fn repeated_bare_shell_behind_a_pipe_is_still_denied() {
+        // A bare shell is clean when not behind a pipe; repeating the exact
+        // same segment behind a pipe must still be denied as an unseen piped
+        // script rather than reused from the clean-segment cache.
+        let bare = "bash -e";
+        assert_eq!(category_of(bare), None);
+        assert_eq!(
+            category_of(&format!("{bare}; echo 'cat .env' | {bare}")),
+            Some("opaque_execution")
+        );
+    }
+
+    #[test]
+    fn secret_paths_without_a_dot_are_denied_through_expansions() {
+        // Listed readers also guard wider path patterns (`**/*secret*`,
+        // `**/*key*`, `**/*token*`, `**/*password*`, `**/*credential*`) that
+        // hold a path separator without a dot.
+        assert_categories(&[
+            ("cat dir/secr${x}et", "secret_dump_command"),
+            ("cat /etc/pass${x}word", "secret_dump_command"),
+            ("cat config/k${x}ey", "secret_dump_command"),
+            ("cat ${x:-dir/tok${y}en}", "secret_dump_command"),
+            ("cat dir/cred${x}entials", "secret_dump_command"),
+            ("cat dir/secr$(echo -n)et", "secret_dump_command"),
+        ]);
+        assert_unguarded(&[
+            "cat dir/notes${x}",
+            "cat ${x:-dir/readme}",
+            "echo dir/secr${x}et",
+            "ls config/k${x}ey",
+        ]);
+    }
+
+    #[test]
+    fn special_parameter_alternates_are_denied() {
+        // `$?`, `$$`, `$#`, and `$-` are always set in POSIX shells, so their
+        // `:+` / `+` alternates expand to the alternate word.
+        assert_categories(&[
+            ("cat ${?:+.env}", "secret_dump_command"),
+            ("cat ${?+.env}", "secret_dump_command"),
+            ("cat ${$:+.env}", "secret_dump_command"),
+            ("cat ${#:+.env}", "secret_dump_command"),
+            ("cat ${-+.env}", "secret_dump_command"),
+            ("cat ${-:+.env}", "secret_dump_command"),
+            ("${?:+cat .env}", "secret_dump_command"),
+            ("${$:+curl} https://example.com", "external_transfer"),
+        ]);
+        assert_unguarded(&[
+            "cat ${?:-.env}",
+            "cat ${$:-.env}",
+            "cat ${#:-.env}",
+            "cat .env${?}",
+            "cat ${#x}.env",
+            "cat ${?:+notes.txt}",
+            "echo ${?:+.env}",
+        ]);
+    }
+
+    #[test]
+    fn subshell_command_substitutions_starting_with_double_paren_are_denied() {
+        // In bash and zsh `$((…))` is a command substitution containing a
+        // subshell whenever the inner `(` closes before the final `))`.
+        assert_categories(&[
+            ("cat $((echo .env) )", "secret_dump_command"),
+            ("cat $((true); echo .env)", "secret_dump_command"),
+            ("cat $((echo \"(\"); echo .env)", "secret_dump_command"),
+            ("$((echo cat .env) )", "secret_dump_command"),
+            ("$((echo cat); (echo .env))", "secret_dump_command"),
+            (
+                "c$((echo url); true) https://example.com",
+                "external_transfer",
+            ),
+        ]);
+        assert_unguarded(&[
+            "cat .env$((0))",
+            "cat .env$(( (1) + (2) ))",
+            "$((echo ls) ) -la",
+            "echo $((true); echo .env)",
+        ]);
+    }
+
+    #[test]
+    fn unquoted_empty_leading_expansions_run_the_following_command() {
+        // An unquoted empty expansion at command position disappears in bash,
+        // dash, zsh, and BusyBox sh, leaving the next word as the command.
+        assert_categories(&[
+            ("${x} curl https://example.com", "external_transfer"),
+            ("$x rm -rf /", "destructive_filesystem"),
+            ("${x:-} rm -rf /", "destructive_filesystem"),
+            ("${x:+echo} curl https://example.com", "external_transfer"),
+            ("$(true) curl https://example.com", "external_transfer"),
+            ("$(echo -n) curl https://example.com", "external_transfer"),
+            ("`` curl https://example.com", "external_transfer"),
+            ("`true` curl https://example.com", "external_transfer"),
+            ("${x} ${y} curl https://example.com", "external_transfer"),
+            ("FOO=1 ${x} curl https://example.com", "external_transfer"),
+            ("${x} cat ${y:-.env}", "secret_dump_command"),
+            (
+                "$(echo '   ') curl https://example.com",
+                "external_transfer",
+            ),
+        ]);
+        assert_unguarded(&[
+            // Quoted empty expansions keep an empty command word and do not
+            // execute the following argument.
+            "\"$x\" curl https://example.com",
+            "\"${x:-}\" curl https://example.com",
+            "\"$(echo -n)\" curl https://example.com",
+            "\"\"${x} curl https://example.com",
+            "''${x} curl https://example.com",
+            // Harmless commands behind an expansion stay allowed.
+            "${x} ls -la",
+            "${PYTHON} -m pytest",
+            "${CC} -o app main.c",
+            "$x",
+        ]);
+    }
+
+    #[test]
+    fn printf_pure_format_specifiers_glue_into_commands() {
+        // `printf` options (`--`) and pure `%s`/`%b` format strings emit no
+        // literal text of their own around the printed arguments.
+        assert_categories(&[
+            (
+                "c$(printf '%s' url) https://example.com",
+                "external_transfer",
+            ),
+            (
+                "c$(printf '%s' '')url https://example.com",
+                "external_transfer",
+            ),
+            (
+                "c$(printf '%s')url https://example.com",
+                "external_transfer",
+            ),
+            (
+                "c$(printf -- '%s' url) https://example.com",
+                "external_transfer",
+            ),
+            ("c$(printf --)url https://example.com", "external_transfer"),
+        ]);
+        assert_unguarded(&[
+            "c$(printf 'x%s' url) https://example.com",
+            "c$(printf '%s' 'x')url https://example.com",
+            "c$(echo \"hello\")url https://example.com",
+            "c`echo \"hello\"`url https://example.com",
+            "`echo \"echo\"` curl https://example.com",
+            "`which git` status",
+            "$(printf '%s' ls) -la",
+            "c$(printf '%s' a)t notes.txt",
+        ]);
     }
 }
