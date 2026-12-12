@@ -3451,11 +3451,18 @@ impl<'a> CommandScan<'a> {
                     .collect::<Vec<_>>();
                 // What this finds clean goes by the text of the segment
                 // alone, so its own fan-out does not keep the segment from
-                // being remembered as clean. One inside it does.
+                // being remembered as clean. One inside it does. A segment
+                // that is remembered is charged the text examined in it and
+                // nothing else, the first time as well: the readings are to
+                // charge alike whether one of them scanned it or not.
                 let fan_outs = self.fan_outs.get();
+                let reparses = self.budget.reparses.get();
+                let fan_out_bytes = self.budget.fan_out_bytes.get();
                 let matched = self.detect_wrapped(&[], text, &starts, depth, false);
                 if matched.is_none() && self.fan_outs.get() == fan_outs + 1 {
                     self.fan_outs.set(fan_outs);
+                    self.budget.reparses.set(reparses);
+                    self.budget.fan_out_bytes.set(fan_out_bytes);
                 }
                 matched
             };
@@ -9032,8 +9039,7 @@ mod expansions {
             found.into_iter().any(|(body, split)| {
                 // Every path the callers look for holds a dot, written
                 // out or spelled by an escape (`$'\x2e'`).
-                let dotted = body.contains('.') || (ansi_c && body.contains("$'"));
-                if !dotted {
+                if !(body.contains('.') || ansi_c && body.contains("$'")) {
                     return false;
                 }
                 if depth >= MAX_DEPTH {
@@ -9080,6 +9086,16 @@ mod expansions {
     /// Commands that print their arguments.
     const PRINTERS: &[&str] = &["echo", "printf", "print"];
 
+    /// `echo -n`, `echo -e`, `echo -ne` and the same flags of zsh `print`:
+    /// the word is a flag, not text the command prints. A later word is
+    /// text (`echo -n --` prints `--`).
+    fn echo_flag_prints_nothing(text: &str) -> bool {
+        let Some(flags) = text.strip_prefix('-') else {
+            return false;
+        };
+        !flags.is_empty() && flags.chars().all(|flag| matches!(flag, 'n' | 'e' | 'E'))
+    }
+
     /// Appends what the commands in `body` print, as far as the text shows
     /// it: the arguments of `echo` and `printf`, and the body of a heredoc,
     /// which the command it is handed to (`cat`) prints. All as plain
@@ -9118,14 +9134,21 @@ mod expansions {
                             .literal()
                             .is_some_and(|text| PREFIX_WORDS.contains(&text))
                 });
-            let prints = arguments
-                .next()
-                .and_then(Word::literal)
-                .is_some_and(|name| PRINTERS.contains(&command_basename(name)));
+            let printer = arguments.next().and_then(Word::literal);
+            let prints = printer.is_some_and(|name| PRINTERS.contains(&command_basename(name)));
             if !prints {
                 continue;
             }
+            // `echo -n` and `echo -e` print the flags themselves as nothing.
+            // Leaving `-n` in the text turns `c$(echo -n)url` into `c-nurl`
+            // instead of the `curl` the shell runs.
+            let mut flags =
+                printer.is_some_and(|name| matches!(command_basename(name), "echo" | "print"));
             for argument in arguments {
+                if flags && argument.literal().is_some_and(echo_flag_prints_nothing) {
+                    continue;
+                }
+                flags = false;
                 separate(out);
                 command_text(&argument.pieces, true, ansi_c, depth, out)?;
             }
@@ -9147,7 +9170,9 @@ mod expansions {
     /// Appends `pieces` as the command text the shell makes of them when no
     /// variable is set: defaults filled in, and a substitution replaced by
     /// what its commands print (`printed`). The text is plain words
-    /// (`plain_words`). Returns whether an expansion added text.
+    /// (`plain_words`). Returns whether an expansion stands in the word.
+    /// One that adds no characters still does: `c${x}url` and
+    /// `c$(echo -n)url` are `curl` when the variable is not set.
     fn command_text(
         pieces: &[Piece],
         alternates: bool,
@@ -9159,18 +9184,19 @@ mod expansions {
         for piece in pieces {
             match piece {
                 Piece::Text(text) => plain_words(text, out),
+                // Never empty (`$?`, `$#`), so the letters around it are a
+                // different command (`c$?url` is not `curl`).
                 Piece::Filled => out.push(FILLER),
-                Piece::Value => {}
-                Piece::Alternate { .. } if !alternates => {}
+                Piece::Value => added = true,
+                // This reading leaves the alternate out, which is empty.
+                Piece::Alternate { .. } if !alternates => added = true,
                 Piece::Default { word, .. } | Piece::Alternate { word, .. } => {
-                    let before = out.len();
                     command_text(word, alternates, ansi_c, depth, out)?;
-                    added |= out[before..].contains(|ch: char| !ch.is_whitespace());
+                    added = true;
                 }
                 Piece::Command { body, .. } => {
-                    let before = out.len();
                     printed(body, ansi_c, depth + 1, out)?;
-                    added |= out[before..].contains(|ch: char| !ch.is_whitespace());
+                    added = true;
                 }
             }
         }
@@ -9180,8 +9206,9 @@ mod expansions {
     /// The command texts an expansion in the command word of `segment` may
     /// make of it, each followed by the rest of the segment, with the byte
     /// offsets of the words that may be the command: `$(echo cat .env)` is
-    /// `cat .env`, `${x:-curl} -s URL` is `curl -s URL`. Empty when the
-    /// command word is written out or its expansions add no text.
+    /// `cat .env`, `${x:-curl} -s URL` is `curl -s URL`, `c${x}url` is
+    /// `curl`. Empty when the command word is written out or its only
+    /// expansions are never empty (`$?`).
     pub(super) fn expanded_commands(
         segment: &str,
         ansi_c: bool,
@@ -19396,11 +19423,30 @@ mod tests {
             ("c`echo url` https://example.com", "external_transfer"),
             ("c$(echo at) .env", "secret_dump_command"),
             ("c$(echo at .env)", "secret_dump_command"),
+            // An expansion that adds no characters still joins the letters
+            // around it. The shell runs `curl` or `cat` when the variable
+            // is not set, or when `echo` prints nothing.
+            ("c${x}url https://example.com", "external_transfer"),
+            ("c${x:-}url https://example.com", "external_transfer"),
+            ("${x}curl https://example.com", "external_transfer"),
+            ("curl${x} https://example.com", "external_transfer"),
+            ("c$(echo)url https://example.com", "external_transfer"),
+            ("c$(echo -n)url https://example.com", "external_transfer"),
+            ("c$(echo -ne)url https://example.com", "external_transfer"),
+            ("c$(true)url https://example.com", "external_transfer"),
+            ("c${x}at .env", "secret_dump_command"),
+            ("${x:-}rm -rf /", "destructive_filesystem"),
         ]);
         assert_unguarded(&[
             "c$(echo at) notes.txt",
             "e$(echo cho) hello",
             "l$(echo s) -la",
+            "e${x}cho hello",
+            "l${x}s -la",
+            "c${x}at notes.txt",
+            "echo${x} hello",
+            // A flag that is text, not an option of `echo`.
+            "c$(echo -n --)url https://example.com",
             // The words a substitution prints stay apart.
             "$(echo c url) https://example.com",
         ]);

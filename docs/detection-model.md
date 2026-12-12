@@ -123,7 +123,8 @@ redefines a command on the safe list. An expansion is read as far as its text sh
 into: a dotenv name written as the default of `${x:-…}` or with an expansion glued to it
 (`cat ${x:-.env}`, `cat .env$c`), one that a command substitution prints (`cat $(echo .env)`), and a
 command that `echo`, `printf` or a heredoc prints where a command stands (`$(echo cat .env)`,
-`${x:-cat .env}`) are denied. What the text does not show is not seen: a value assigned earlier
+`${x:-cat .env}`) are denied, and so is a command name an empty expansion is glued into
+(`c${x}url`, `curl${x}`, `c$(echo -n)url`). What the text does not show is not seen: a value assigned earlier
 and expanded later (`x='cat .env'; $x`), a name put together from pieces (`cat $(echo .e)nv`), text
 made by another program (`$(echo tac .vne | rev)`), and a value in front of the name's dot
 (`cat $STAGE.env`, which reads `.env` when `STAGE` is empty). The forms and what they cost are
