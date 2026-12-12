@@ -3875,6 +3875,15 @@ fn detect_command(
             return Some(too_many_policy_comparisons());
         }
     }
+    // Pairing every backtick in a long run is several full readings of the
+    // text. Past this many, the command is not read to the bottom. An allow
+    // entry for the whole command has already been applied.
+    if command.len() > 65_536
+        && command.contains('`')
+        && command.bytes().filter(|byte| *byte == b'`').count() > 4_096
+    {
+        return Some(too_many_words_after_wrapper());
+    }
 
     let reassembled = scan.reassembled.get();
     let kind = pass_kind(depth, shallow, reassembled);
@@ -3889,7 +3898,17 @@ fn detect_command(
     // front of `clean_segments`: a run of one command needs no lookup there.
     let mut recent = [("", 0); 4];
     let mut next_recent = 0;
+    // Segments whose scan changed the fan-out memo are not stored in
+    // `clean_segments`, so a quote the splitter misreads would examine the
+    // same fragment once per copy. A clean fragment stays clean.
+    let mut repeated_clean: HashSet<&str> = HashSet::new();
     for raw_segment in split_command_segments(&filtered, &scan.comments) {
+        if repeated_clean.contains(raw_segment) {
+            if !scan.budget.charge_examined(raw_segment.len()) {
+                return Some(too_many_words_after_wrapper());
+            }
+            continue;
+        }
         if scan.unwrap_prefixes
             && scan.profile.includes(ActionCategory::OpaqueExecution)
             && bare_shell_segment(raw_segment, &scan.comments)
@@ -3938,6 +3957,7 @@ fn detect_command(
                             return Some(matched);
                         }
                         if !short || scan.fan_outs.get() != fan_outs {
+                            repeated_clean.insert(raw_segment);
                             continue;
                         }
                         let examined = left - scan.budget.examined_bytes.get();
@@ -3995,7 +4015,14 @@ fn detect_command(
         reassembled,
         &mut substitutions,
     );
+    // The same body repeated (`$(echo "a;b")` thousands of times) has one
+    // verdict. Scanning each copy again is what made a megabyte of them take
+    // longer than the payload budget.
+    let mut seen_bodies = HashSet::new();
     for body in &substitutions {
+        if !seen_bodies.insert(body.as_str()) {
+            continue;
+        }
         if let Some(matched) = scan.detect_additional(body, depth + 1) {
             return Some(matched);
         }
@@ -8293,6 +8320,19 @@ mod expansions {
         text.contains(['$', '`', HELD_OPEN])
     }
 
+    /// True when an expansion in `text` might spell a sensitive path. Every
+    /// such path holds a `.`, written out or as the byte a held substitution
+    /// stores (`U+E100 + b'.'`), or as `$'\x2e'`.
+    pub(super) fn may_name_secret(text: &str) -> bool {
+        if !may_expand(text) {
+            return false;
+        }
+        text.contains('.')
+            || text.contains("$'")
+            || text.contains('\u{e12e}')
+            || (text.contains('\u{e124}') && text.contains('\u{e127}'))
+    }
+
     /// True for a character that stands for a byte of a held substitution.
     fn holds_byte(ch: char) -> bool {
         (HELD_BYTES..HELD_BYTES + 0x100).contains(&u32::from(ch))
@@ -8689,6 +8729,26 @@ mod expansions {
                         index = end;
                     }
                     '`' => {
+                        // `` prints nothing and only glues the letters around
+                        // it. A long run is one empty substitution: pairing
+                        // each of a megabyte of backticks is what made that
+                        // input miss the time budget.
+                        if self.at(index + 1) == Some('`') {
+                            let mut end = index;
+                            while self.at(end) == Some('`') && self.at(end + 1) == Some('`') {
+                                end += 2;
+                            }
+                            self.spans
+                                .borrow_mut()
+                                .push((self.byte(index), self.byte(end)));
+                            flush(&mut pieces, &mut text);
+                            pieces.push(Piece::Command {
+                                body: String::new(),
+                                quoted,
+                            });
+                            index = end;
+                            continue;
+                        }
                         let closing = closing_backtick(self.chars, index + 1);
                         let end = closing.unwrap_or(self.chars.len());
                         if closing.is_some() {
@@ -8953,16 +9013,16 @@ mod expansions {
                     if !descriptor {
                         let name = written.split('=').next().unwrap_or_default();
                         let name = name.strip_suffix('+').unwrap_or(name);
+                        let assignment = written.contains('=')
+                            && name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+                            && name
+                                .chars()
+                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
                         words.push(Word {
                             pieces,
                             end: reader.byte(end),
                             redirection: redirection.take(),
-                            assignment: written.contains('=')
-                                && name
-                                    .starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
-                                && name
-                                    .chars()
-                                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+                            assignment,
                             begins: std::mem::take(&mut begins),
                         });
                         let names_command = words
@@ -9485,8 +9545,7 @@ fn sensitive_file_access_command(
         && !dotenv_argument_safe_command(cmd, words);
     // A word may name the file through an expansion as well.
     if command_typed
-        && expansions::may_expand(command)
-        && command.contains(['.', expansions::HELD_OPEN])
+        && expansions::may_name_secret(command)
         && names_secret_through_expansion(command, cmd, words, ansi_c, listed_reader)
     {
         return true;
