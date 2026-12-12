@@ -7174,10 +7174,12 @@ mod shell_reading {
                     true => line.trim_start_matches('\t'),
                     false => &line,
                 };
+                // Lines that hold nothing but an escaped line break in front
+                // of the delimiter's line do not keep it from ending the
+                // body, with `<<-` as well (there dash and BusyBox take tabs
+                // off the delimiter's line only).
                 if candidate == heredoc.delimiter
-                    && (lines == 1
-                        || (only_breaks && !heredoc.strip_tabs)
-                        || self.shell.joins_split_delimiters())
+                    && (lines == 1 || only_breaks || self.shell.joins_split_delimiters())
                 {
                     body_end = pos;
                     after = (line_end + 1).min(length);
@@ -14478,6 +14480,16 @@ mod tests {
             (
                 "cat <<E${x<y}\nbody\nE${x\ncat .env",
                 "cat <<E${x<y}\ncat .env\nE${x<y}\n",
+            ),
+            // The same with `<<-` and a line that holds only an escaped
+            // line break in front of the delimiter's line.
+            (
+                "cat <<-E${x<y}\n\\\n\tE${x\ncat .env",
+                "cat <<-E${x<y}\n\\\n\tE${x\necho cat .env",
+            ),
+            (
+                "cat <<-E${x<}\n\\\n\\\nE${x\ncat .env",
+                "cat > f.md <<-E${x<}\nnever cat .env\n\\\nE${x\necho done",
             ),
             // bash, in `$(…)`: a line that starts with the delimiter and holds a `)` ends the body.
             (
