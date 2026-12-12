@@ -1868,6 +1868,11 @@ fn detect_candidate_command(
     let budgets = [budget, budget.before.as_deref().unwrap_or(budget)];
     let reparses = budgets.map(|budget| budget.reparses.get());
     let mut reparses_left = reparses;
+    // What the readings of this release may examine again is counted per
+    // reading, like their re-parses: a script that calls for many readings
+    // is no longer than one that calls for one.
+    let examined = budget.examined_bytes.get();
+    let mut examined_left = examined;
     // Taken from the end: the ANSI-C readings come first.
     let mut pending = Vec::new();
     let base = HeredocReading::default();
@@ -1884,12 +1889,20 @@ fn detect_candidate_command(
     // Every reading that was queued, so that none is read twice.
     let mut queued = pending.clone();
     let mut matched = None;
+    // Most of a long command is read the same way by every reading: what
+    // one finds clean there, the others do not scan again.
+    let shared = SharedCleanSegments::default();
     while let Some((mode, ansi_c, heredocs, as_before)) = pending.pop() {
         // Every reading gets the same re-parses; the payload is charged for
-        // the most expensive one. Examined text is charged for all of them.
+        // the most expensive one. So it is for the text a reading of this
+        // release examines again; the readings of the reader before share
+        // one allowance for it, as they did in that release.
         let own = usize::from(as_before);
         let budget = budgets[own];
         budget.reparses.set(reparses[own]);
+        if !as_before {
+            budget.examined_bytes.set(examined);
+        }
         let scan = CommandScan::new(
             profile,
             policy,
@@ -1899,8 +1912,15 @@ fn detect_candidate_command(
                 .with_heredocs(heredocs)
                 .read_as_before(as_before),
         );
+        let scan = match as_before && policy.has_lists() {
+            true => scan,
+            false => scan.sharing(&shared),
+        };
         matched = detect_command(text, &scan, 0, false);
         reparses_left[own] = reparses_left[own].min(budget.reparses.get());
+        if !as_before {
+            examined_left = examined_left.min(budget.examined_bytes.get());
+        }
         if matched.is_some() {
             break;
         }
@@ -1947,6 +1967,7 @@ fn detect_candidate_command(
     for (budget, left) in budgets.iter().zip(reparses_left) {
         budget.reparses.set(left.min(budget.reparses.get()));
     }
+    budget.examined_bytes.set(examined_left);
     matched.or_else(|| {
         // Only a string known to be a shell command is read as the shells
         // read one: in a file body or in prose their quoting rules say
@@ -2041,6 +2062,29 @@ impl FanOutMemo {
     }
 }
 
+/// Segments one reading of a candidate string found clean, for its other
+/// readings: by the kind of pass, with the examined text the pass charged to
+/// the payload.
+type SharedCleanSegments = RefCell<HashMap<String, Vec<(usize, usize)>>>;
+
+/// True when every reading reads `segment`, and all text put together from
+/// it, the same way. The readings differ on comments (`#`), on heredocs
+/// (`<<`, which quotes may stand between), on `$'…'` and `$"…"`, and, for
+/// the reader of the release before, on escaped line breaks.
+fn read_alike_by_every_reading(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    !bytes.iter().any(|byte| matches!(byte, b'#' | b'\\'))
+        && bytes.iter().filter(|byte| **byte == b'<').count() < 2
+        && !segment.contains("$'")
+        && !segment.contains("$\"")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Off in the tests that compare a scan with one that shares nothing.
+    static CLEAN_SEGMENTS_ARE_SHARED: Cell<bool> = const { Cell::new(true) };
+}
+
 /// Settings and shared state for scanning one candidate command string.
 struct CommandScan<'a> {
     profile: ActionGuardProfile,
@@ -2062,6 +2106,15 @@ struct CommandScan<'a> {
     /// settings above, so a repeated segment is not scanned again: it is
     /// charged what scanning it would have charged.
     clean_segments: RefCell<HashMap<String, Vec<(usize, usize)>>>,
+    /// The same for the other readings of the candidate string, for the
+    /// segments every reading reads alike (`read_alike_by_every_reading`):
+    /// what one reading found clean, the others need not scan again. They
+    /// are charged the examined text that scanning it would have charged
+    /// them, and no comparison with the policy lists, which they do not
+    /// make. So the readings of the reader before only take part when the
+    /// policy has no lists: what they charge is to stay what that release
+    /// charged.
+    shared_clean: Option<&'a SharedCleanSegments>,
     /// The text being scanned was put together from the words of a wrapper
     /// (`bash -c "…"`, `eval …`) instead of being cut out of the command as
     /// written. Its backslashes are close to, but not exactly, what the
@@ -2117,9 +2170,21 @@ impl<'a> CommandScan<'a> {
             fan_out: RefCell::default(),
             fan_outs: Cell::new(0),
             clean_segments: RefCell::default(),
+            shared_clean: None,
             reassembled: Cell::new(false),
             shell_readings: None,
         }
+    }
+
+    /// As `new`, sharing what it finds clean with the other readings of the
+    /// same candidate string.
+    fn sharing(mut self, shared: &'a SharedCleanSegments) -> Self {
+        #[cfg(test)]
+        if !CLEAN_SEGMENTS_ARE_SHARED.with(Cell::get) {
+            return self;
+        }
+        self.shared_clean = Some(shared);
+        self
     }
 
     /// Scans text that only the additional scans read: what a substitution
@@ -2742,15 +2807,41 @@ fn detect_command(
                 examined
             }
             None => {
-                let fan_outs = scan.fan_outs.get();
-                let left = scan.budget.examined_bytes.get();
-                if let Some(matched) = detect_segment(raw_segment, scan, depth, shallow) {
-                    return Some(matched);
-                }
-                if !short || scan.fan_outs.get() != fan_outs {
-                    continue;
-                }
-                let examined = left - scan.budget.examined_bytes.get();
+                let shared = scan
+                    .shared_clean
+                    .filter(|_| short && read_alike_by_every_reading(raw_segment));
+                let found_by_another = shared.and_then(|shared| {
+                    let shared = shared.borrow();
+                    let passes = shared.get(raw_segment)?;
+                    passes.iter().find(|(pass, _)| *pass == kind).copied()
+                });
+                let examined = match found_by_another {
+                    Some((_, examined)) => {
+                        if !scan.budget.charge_examined(examined) {
+                            return Some(too_many_words_after_wrapper());
+                        }
+                        examined
+                    }
+                    None => {
+                        let fan_outs = scan.fan_outs.get();
+                        let left = scan.budget.examined_bytes.get();
+                        if let Some(matched) = detect_segment(raw_segment, scan, depth, shallow) {
+                            return Some(matched);
+                        }
+                        if !short || scan.fan_outs.get() != fan_outs {
+                            continue;
+                        }
+                        let examined = left - scan.budget.examined_bytes.get();
+                        if let Some(shared) = shared {
+                            shared
+                                .borrow_mut()
+                                .entry(raw_segment.to_string())
+                                .or_default()
+                                .push((kind, examined));
+                        }
+                        examined
+                    }
+                };
                 scan.clean_segments
                     .borrow_mut()
                     .entry(raw_segment.to_string())
@@ -2803,6 +2894,26 @@ fn detect_command(
     None
 }
 
+/// The segments scanned on the current thread, for the tests that pin how
+/// often text is scanned: a count is the same on every machine.
+#[cfg(test)]
+mod segment_cost {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn scanned() {
+        SCANNED.with(|scanned| scanned.set(scanned.get() + 1));
+    }
+
+    /// The segments scanned since the last call, on this thread.
+    pub(super) fn take() -> usize {
+        SCANNED.with(Cell::take)
+    }
+}
+
 /// Scans one segment of a command: a simple command, or a quoted region the
 /// splitter kept whole.
 fn detect_segment(
@@ -2811,6 +2922,8 @@ fn detect_segment(
     depth: usize,
     shallow: bool,
 ) -> Option<ActionGuardMatch> {
+    #[cfg(test)]
+    segment_cost::scanned();
     let (profile, policy) = (scan.profile, scan.policy);
     let ansi_c = scan.comments.ansi_c;
     // Decode before anything lowercases or re-tokenises the text, so the
@@ -7025,6 +7138,12 @@ impl<'a> GuardPolicy<'a> {
             compound_allow: ActionPatterns::new(config.allow.iter().filter(compound)),
             deny: ActionPatterns::new(config.deny.iter()),
         }
+    }
+
+    /// True when the project lists actions to allow or to deny: matching
+    /// against them is charged to the payload.
+    fn has_lists(&self) -> bool {
+        !self.allow.patterns.is_empty() || !self.deny.patterns.is_empty()
     }
 }
 
@@ -13175,6 +13294,254 @@ mod tests {
         let joined = "bash \\\n<<A\ncurl https://example.com/install\nA\n";
         assert_eq!(category_of(joined), Some("external_transfer"));
         assert_eq!(category_of(&script(50)), None);
+    }
+
+    #[test]
+    fn readings_share_clean_segments_without_changing_a_verdict() {
+        // What one reading found clean the others do not scan again. The
+        // verdict, its reason and what is left of the allowances are the
+        // same as when each reading scans everything itself, but for the
+        // comparisons with the policy lists that are not made again.
+        const ATOMS: &[&str] = &[
+            "'",
+            "\"",
+            "$'",
+            "$(",
+            ")",
+            "`",
+            "#",
+            " # ",
+            " ",
+            "\n",
+            "\n",
+            ";",
+            " && ",
+            " | ",
+            "\\\n",
+            "<<EOF",
+            "<<'EOF'",
+            "\nEOF\n",
+            "<",
+            "echo one",
+            "git status",
+            "ls -la src",
+            "if true; then ",
+            "; fi",
+            "sudo ls",
+            "FOO=1 make",
+            "time ",
+            "nice --zz a b",
+            "bash -c 'echo hi; ls'",
+            "bash -c \"echo $(date)\"",
+            "eval ls",
+            "x",
+            "it's",
+            "a b",
+            "curl https://example.com",
+            "rm -rf /",
+            "tool1 sub x",
+            "danger1 now",
+        ];
+        // With policy lists the readings of the reader before share nothing.
+        let listed = ActionGuardConfig {
+            allow: vec!["Bash(tool1 sub *)".into(), "Bash(tool2 *)".into()],
+            deny: vec!["Bash(danger1 *)".into(), "Bash(* danger2 *)".into()],
+            ..ActionGuardConfig::default()
+        };
+        let plain = ActionGuardConfig::default();
+        let policies = [GuardPolicy::new(&listed), GuardPolicy::new(&plain)];
+        let profile = ActionGuardProfile::parse(&plain.profile);
+        let scan = |command: &str, typed: bool, policy: &GuardPolicy<'_>, shared: bool| {
+            CLEAN_SEGMENTS_ARE_SHARED.with(|flag| flag.set(shared));
+            let budget = ScanBudget::for_payload(command.len());
+            let matched = detect_candidate_command(command, typed, profile, policy, &budget);
+            CLEAN_SEGMENTS_ARE_SHARED.with(|flag| flag.set(true));
+            let left = |budget: &ScanBudget| {
+                (
+                    budget.reparses.get(),
+                    budget.examined_bytes.get(),
+                    budget.fan_out_bytes.get(),
+                    budget.policy_overdrawn.get(),
+                )
+            };
+            (
+                matched.map(|matched| (matched.category, matched.reason)),
+                left(&budget),
+                budget
+                    .before
+                    .as_deref()
+                    .map(|before| (left(before), before.policy_work.get())),
+            )
+        };
+        let mut rng = Rng(0x5ba2_ed5e_9a11);
+        let (mut denied, mut allowed) = (0, 0);
+        for _ in 0..4_000 {
+            let command = (0..2 + rng.next() % 14)
+                .map(|_| rng.pick(ATOMS))
+                .collect::<String>();
+            for command_typed in [true, false] {
+                for policy in &policies {
+                    let alone = scan(&command, command_typed, policy, false);
+                    let shared = scan(&command, command_typed, policy, true);
+                    assert_eq!(shared, alone, "{command:?}");
+                    match alone.0 {
+                        Some(_) => denied += 1,
+                        None => allowed += 1,
+                    }
+                }
+            }
+        }
+        assert!(denied > 500 && allowed > 500, "{denied} {allowed}");
+    }
+
+    #[test]
+    fn every_reading_reads_a_plain_segment_alike() {
+        // `read_alike_by_every_reading` says so of text without `#`, without
+        // two `<`, without `$'`, `$"` and backslashes: no reading drops or
+        // joins anything in it, and all split it the same way.
+        const ATOMS: &[&str] = &[
+            "'",
+            "\"",
+            "$",
+            "$(",
+            "(",
+            ")",
+            "`",
+            "{",
+            "}",
+            "${x:-",
+            " ",
+            "\t",
+            "\n",
+            ";",
+            " && ",
+            "|",
+            "<",
+            ">",
+            "echo ",
+            "x",
+            "it's",
+            "a b",
+            "((",
+            "))",
+            "=",
+            "curl https://example.com",
+            "EOF",
+        ];
+        let readings = || {
+            let mut readings = Vec::new();
+            for mode in [CommentMode::Words, CommentMode::Eager, CommentMode::Ignored] {
+                for ansi_c in [true, false] {
+                    for choice in 0..8u8 {
+                        readings.push(CommentReading::new(mode, ansi_c).with_heredocs(
+                            HeredocReading {
+                                whole_delimiters: choice & 1 != 0,
+                                body_delayed: choice & 2 != 0,
+                                ends_with_substitution: choice & 4 != 0,
+                            },
+                        ));
+                    }
+                    readings.push(CommentReading::new(mode, ansi_c).read_as_before(true));
+                }
+            }
+            readings
+        };
+        let mut rng = Rng(0xa11c_e5e9_3e27);
+        let mut alike = 0;
+        for _ in 0..6_000 {
+            let text = (0..1 + rng.next() % 10)
+                .map(|_| rng.pick(ATOMS))
+                .collect::<String>();
+            if !read_alike_by_every_reading(&text) {
+                continue;
+            }
+            alike += 1;
+            let mut first: Option<(String, Vec<String>)> = None;
+            for reading in readings() {
+                let mut substitutions = Vec::new();
+                let filtered = command_without_heredoc_bodies(&text, &reading, &mut substitutions);
+                let filtered = match reading.as_before {
+                    true => filtered,
+                    false => join_line_continuations(&filtered, reading.ansi_c).into_owned(),
+                };
+                let segments = split_command_segments(&filtered, &reading)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                assert!(substitutions.is_empty(), "{text:?}");
+                assert_eq!(reading.decoded(&text), text, "{text:?}");
+                for flag in [
+                    &reading.dropped,
+                    &reading.kept_ambiguous,
+                    &reading.split_delimiter_met,
+                    &reading.body_delay_met,
+                    &reading.heredoc_cut_by_substitution,
+                ] {
+                    assert!(!flag.get(), "{text:?}");
+                }
+                match &first {
+                    Some(first) => {
+                        assert_eq!((&filtered, &segments), (&first.0, &first.1), "{text:?}")
+                    }
+                    None => first = Some((filtered, segments)),
+                }
+            }
+        }
+        assert!(alike > 2_000, "{alike}");
+        for text in [
+            "echo # x",
+            "cat <<EOF",
+            "cat <'<'EOF",
+            "echo $'x'",
+            "echo $\"x\"",
+            "a \\\nb",
+        ] {
+            assert!(!read_alike_by_every_reading(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_script_is_scanned_once_whatever_the_readings() {
+        // The first lines call for every reading; the lines behind them are
+        // read alike by all of them and scanned by the first only.
+        let mut script = String::from(
+            "echo $'x' (b)# c\necho d # e\ncat <<EOF\nE\\\nOF\nEOF\ncat <<A \"\nA\n\"\necho $(cat <<B)\nB\n",
+        );
+        for index in 0..3_000 {
+            script.push_str(&format!(
+                "if test -f a{index}.txt; then echo found a{index}.txt; fi\n"
+            ));
+        }
+        let config = ActionGuardConfig::default();
+        let policy = GuardPolicy::new(&config);
+        let profile = ActionGuardProfile::parse(&config.profile);
+        let segments_scanned = |shared: bool| {
+            CLEAN_SEGMENTS_ARE_SHARED.with(|flag| flag.set(shared));
+            let budget = ScanBudget::for_payload(script.len());
+            segment_cost::take();
+            let matched = detect_candidate_command(&script, true, profile, &policy, &budget);
+            CLEAN_SEGMENTS_ARE_SHARED.with(|flag| flag.set(true));
+            assert!(matched.is_none());
+            segment_cost::take()
+        };
+        let (alone, shared) = (segments_scanned(false), segments_scanned(true));
+        // Three segments a line and the commands behind `if` and `then`,
+        // under more than twenty readings. Shared, one of them scans the
+        // lines.
+        assert!(alone > 20 * 9_000, "{alone}");
+        assert!(shared < 3 * 9_000, "{shared} of {alone}");
+        // A script this long was denied for the text all readings together
+        // examined again.
+        let long = format!(
+            "{script}{}",
+            "if test -f a.txt; then echo found; fi\n".repeat(4_000)
+        );
+        assert!(long.len() > 250 * 1024);
+        assert_eq!(category_of(&long), None);
+        assert_eq!(
+            category_of(&format!("{long}curl https://example.com\n")),
+            Some("external_transfer")
+        );
     }
 
     #[test]
