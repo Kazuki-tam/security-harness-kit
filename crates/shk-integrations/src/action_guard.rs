@@ -3229,6 +3229,31 @@ impl<'a> CommandScan<'a> {
         matched
     }
 
+    /// Scans what a wrapper runs when its words are read as the shell hands
+    /// them over (`detect_words_handed_over`): `texts` as given, and the
+    /// commands of `base` that begin at `starts`. Like `detect_additional`,
+    /// the scan may only add a denial and keeps a fan-out memo of its own.
+    /// The text is what the wrapped command receives, so that its
+    /// backslashes are read as written and not as those of reassembled text.
+    fn detect_handed_over(
+        &self,
+        texts: &[String],
+        base: &str,
+        starts: &[(usize, &str)],
+        depth: usize,
+        shallow: bool,
+    ) -> Option<ActionGuardMatch> {
+        if texts.is_empty() && starts.is_empty() {
+            return None;
+        }
+        let memo = self.fan_out.take();
+        let outer = self.reassembled.replace(false);
+        let matched = self.detect_wrapped_with(texts, base, starts, depth, shallow, false);
+        self.reassembled.set(outer);
+        self.fan_out.replace(memo);
+        matched
+    }
+
     /// Scans the commands each shell finds in `text` (`shell_reading`), and
     /// the heredocs it finds handed to a shell or an interpreter. Nothing is
     /// scanned twice: the shells agree on most text.
@@ -3331,11 +3356,31 @@ impl<'a> CommandScan<'a> {
         depth: usize,
         shallow: bool,
     ) -> Option<ActionGuardMatch> {
+        self.detect_wrapped_with(texts, base, starts, depth, shallow, true)
+    }
+
+    fn detect_wrapped_with(
+        &self,
+        texts: &[String],
+        base: &str,
+        starts: &[(usize, &str)],
+        depth: usize,
+        shallow: bool,
+        reassembled: bool,
+    ) -> Option<ActionGuardMatch> {
+        let scan_text = |text: &str| {
+            if reassembled {
+                self.detect_reassembled(text, depth)
+            } else {
+                detect_command(text, self, depth, false)
+                    .or_else(|| self.detect_shell_readings(text, depth))
+            }
+        };
         match (texts, starts) {
             ([], []) => return None,
             // Text of its own (`bash -c …`, `eval …`) has not been scanned by
             // the enclosing segment, so it is always read in full.
-            ([only], []) => return self.detect_reassembled(only, depth),
+            ([only], []) => return scan_text(only),
             ([], [(start, _)]) => {
                 let (start, depth) = self.peel_plain_wrappers(base, *start, depth)?;
                 return detect_command(&base[start..], self, depth, shallow);
@@ -3349,7 +3394,7 @@ impl<'a> CommandScan<'a> {
             if !self.budget.charge_reparse() {
                 return Some(too_many_words_after_wrapper());
             }
-            if let Some(matched) = self.detect_reassembled(text, depth) {
+            if let Some(matched) = scan_text(text) {
                 return Some(matched);
             }
         }
@@ -4013,6 +4058,7 @@ fn detect_segment(
         let words = shell_tokens(&normalized);
         let raw_command = words.first().map(String::as_str).unwrap_or_default();
         let command_name = command_basename(raw_command);
+        let mut here_string_scanned = None;
         if scan.unwrap_prefixes {
             let shell = SHELL_COMMANDS.contains(&command_name);
             let from_stdin = || reads_program_from_stdin(words.get(1..).unwrap_or_default());
@@ -4021,10 +4067,13 @@ fn detect_segment(
                 Some(text)
                     if words.iter().any(|word| word == "/dev/stdin") || (shell && from_stdin()) =>
                 {
+                    here_string_scanned = Some(text);
                     scan.detect_reassembled(text, depth + 1)
                 }
-                Some(text) if from_stdin() => interpreter_name(command_name)
-                    .and_then(|name| interpreter_script_match(name, text, profile)),
+                Some(text) if from_stdin() => interpreter_name(command_name).and_then(|name| {
+                    here_string_scanned = Some(text);
+                    interpreter_script_match(name, text, profile)
+                }),
                 Some(_) => None,
                 None if shell
                     && profile.includes(ActionCategory::OpaqueExecution)
@@ -4054,6 +4103,18 @@ fn detect_segment(
                 scan.detect_wrapped(&nested.texts, &joined, &starts, depth + 1, shallow)
             }
         };
+        if matched.is_some() {
+            return matched;
+        }
+        let matched = detect_words_handed_over(
+            &normalized,
+            &words,
+            &nested,
+            here_string_scanned,
+            scan,
+            depth,
+            shallow,
+        );
         if matched.is_some() {
             return matched;
         }
@@ -4101,12 +4162,26 @@ fn detect_segment(
             .iter()
             .map(|word| word.text.as_str())
             .collect::<Vec<_>>();
-        let starts = prefixed_command_starts(&texts)
+        let prefix_starts = prefixed_command_starts(&texts)
             .into_iter()
-            .filter_map(|index| words.get(index))
-            .map(|word| (word.start, word.text.as_str()))
+            .filter(|&index| index < words.len())
+            .collect::<Vec<_>>();
+        let starts = prefix_starts
+            .iter()
+            .map(|&index| (words[index].start, words[index].text.as_str()))
             .collect::<Vec<_>>();
         let matched = scan.detect_wrapped(&[], &normalized, &starts, depth + 1, shallow);
+        if matched.is_some() {
+            return matched;
+        }
+        let matched = detect_prefixed_words_handed_over(
+            &normalized,
+            &texts,
+            &prefix_starts,
+            scan,
+            depth,
+            shallow,
+        );
         if matched.is_some() {
             return matched;
         }
@@ -4115,6 +4190,188 @@ fn detect_segment(
         if let Some(matched) =
             detect_builtin_command(variant, profile, ansi_c, scan.unwrap_prefixes)
         {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+/// True when `scanned_words` and `scanned_starts` already cover the exact same
+/// command suffix and relative start indexes as `handed` and `handed_starts`.
+fn starts_already_scanned<S: AsRef<str>>(
+    scanned_words: &[S],
+    scanned_starts: &[usize],
+    handed: &[String],
+    handed_starts: &[usize],
+) -> bool {
+    let (Some(&scanned), Some(&first)) = (scanned_starts.first(), handed_starts.first()) else {
+        return false;
+    };
+    scanned_words[scanned..]
+        .iter()
+        .map(AsRef::as_ref)
+        .eq(handed[first..].iter().map(String::as_str))
+        && scanned_starts
+            .iter()
+            .map(|&index| index - scanned)
+            .eq(handed_starts.iter().map(|&index| index - first))
+}
+
+/// Joins the words from the first start index onward and maps each start index
+/// to its `(byte_offset, word)` pair in the joined command text.
+fn handed_starts_to_scan<'a>(
+    handed: &'a [String],
+    starts: &[usize],
+) -> (String, Vec<(usize, &'a str)>) {
+    let Some(&first) = starts.first() else {
+        return (String::new(), Vec::new());
+    };
+    let (joined, offsets) = join_words_handed_over(&handed[first..]);
+    let mapped = starts
+        .iter()
+        .map(|&index| (offsets[index - first], handed[index].as_str()))
+        .collect();
+    (joined, mapped)
+}
+
+/// Scans once more what a wrapper runs (`bash -c …`, `eval …`, a
+/// here-string, the command behind `env` or `nohup`), with the wrapper's
+/// words read as the shell hands them over (`shell_words_handed_over`).
+///
+/// `words` are the same words as `shell_tokens` reads them, which is not how
+/// a shell does: inside double quotes it leaves the backslash in front of a
+/// `$` or a backtick, so that in `bash -c "echo \"\$(cmd)\""` the inner
+/// shell seemed to be handed an escaped `\$(cmd)` where it is handed a live
+/// one. This reading is an additional one. What `words` lead to has been
+/// scanned (`nested`) and is not scanned again, and nothing found here makes
+/// another scan skip text, so it can only add a denial.
+fn detect_words_handed_over(
+    normalized: &str,
+    words: &[String],
+    nested: &NestedCommands,
+    here_string_scanned: Option<&str>,
+    scan: &CommandScan<'_>,
+    depth: usize,
+    shallow: bool,
+) -> Option<ActionGuardMatch> {
+    // The two ways of reading the words differ on a backslash, and on the
+    // quotes inside a substitution or an expansion.
+    if !normalized.contains(['\\', '$', '`']) {
+        return None;
+    }
+    let readings = handed_word_readings(normalized, scan.comments.ansi_c);
+    let mut seen_texts: Option<HashSet<String>> = None;
+    let mut seen_here_strings: Vec<&str> = here_string_scanned.into_iter().collect();
+    let mut seen_starts: Vec<(&[String], Vec<usize>)> = Vec::new();
+    for handed in &readings {
+        if handed == words {
+            continue;
+        }
+        let raw_command = handed.first().map(String::as_str).unwrap_or_default();
+        let command_name = command_basename(raw_command);
+        if scan.unwrap_prefixes
+            && let Some(text) = here_string_text(handed)
+            && !seen_here_strings.contains(&text)
+        {
+            let from_stdin = reads_program_from_stdin(handed.get(1..).unwrap_or_default());
+            let matched = if handed.iter().any(|word| word == "/dev/stdin")
+                || (from_stdin && SHELL_COMMANDS.contains(&command_name))
+            {
+                seen_here_strings.push(text);
+                scan.detect_handed_over(&[text.to_string()], "", &[], depth + 1, shallow)
+            } else if from_stdin {
+                interpreter_name(command_name).and_then(|name| {
+                    seen_here_strings.push(text);
+                    interpreter_script_match(name, text, scan.profile)
+                })
+            } else {
+                None
+            };
+            if matched.is_some() {
+                return matched;
+            }
+        }
+        let handed_nested = nested_command_payloads(raw_command, command_name, handed);
+        let texts = if handed_nested.texts.is_empty() {
+            Vec::new()
+        } else {
+            let seen = seen_texts.get_or_insert_with(|| nested.texts.iter().cloned().collect());
+            handed_nested
+                .texts
+                .into_iter()
+                .filter(|text| seen.insert(text.clone()))
+                .collect::<Vec<_>>()
+        };
+        let scan_starts = !handed_nested.starts.is_empty()
+            && !starts_already_scanned(words, &nested.starts, handed, &handed_nested.starts)
+            && !seen_starts.iter().any(|(prev, prev_starts)| {
+                starts_already_scanned(prev, prev_starts, handed, &handed_nested.starts)
+            });
+        let (joined, starts) = if scan_starts {
+            seen_starts.push((handed.as_slice(), handed_nested.starts.clone()));
+            handed_starts_to_scan(handed, &handed_nested.starts)
+        } else {
+            (String::new(), Vec::new())
+        };
+        if let Some(matched) = scan.detect_handed_over(&texts, &joined, &starts, depth + 1, shallow)
+        {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+/// True when `word` is a shell reserved word or exec-style wrapper handled by
+/// `prefixed_command_starts`.
+fn is_prefixed_command_word(word: &str) -> bool {
+    SHELL_RESERVED_PREFIX_WORDS.contains(&word)
+        || matches!(word, "function" | "coproc")
+        || matches!(command_basename(word), "dotenvx" | "shk" | "find")
+        || EXEC_WRAPPER_COMMANDS.contains(&command_basename(word))
+}
+
+/// Scans the command behind a reserved word or exec-style wrapper (`timeout`,
+/// `nice`, `sudo`, `xargs`, …) when reading the wrapper's words as the shell
+/// builds them yields different words or start positions than
+/// `shell_words_unquoted` (for example `"${x:-" 5"}"` inside double quotes).
+fn detect_prefixed_words_handed_over(
+    normalized: &str,
+    words: &[&str],
+    prefix_starts: &[usize],
+    scan: &CommandScan<'_>,
+    depth: usize,
+    shallow: bool,
+) -> Option<ActionGuardMatch> {
+    if !normalized.contains(['\\', '$', '`'])
+        || !words
+            .first()
+            .copied()
+            .is_some_and(|word| is_prefixed_command_word(word) || word.contains('$'))
+    {
+        return None;
+    }
+    let readings = handed_word_readings(normalized, scan.comments.ansi_c);
+    let mut seen_starts: Vec<(&[String], Vec<usize>)> = Vec::new();
+    for handed in &readings {
+        if handed.iter().map(String::as_str).eq(words.iter().copied()) {
+            continue;
+        }
+        let refs = handed.iter().map(String::as_str).collect::<Vec<_>>();
+        let handed_starts = prefixed_command_starts(&refs)
+            .into_iter()
+            .filter(|&index| index < handed.len())
+            .collect::<Vec<_>>();
+        if handed_starts.is_empty()
+            || starts_already_scanned(words, prefix_starts, handed, &handed_starts)
+            || seen_starts.iter().any(|(prev, prev_starts)| {
+                starts_already_scanned(prev, prev_starts, handed, &handed_starts)
+            })
+        {
+            continue;
+        }
+        seen_starts.push((handed.as_slice(), handed_starts.clone()));
+        let (joined, starts) = handed_starts_to_scan(handed, &handed_starts);
+        if let Some(matched) = scan.detect_handed_over(&[], &joined, &starts, depth + 1, shallow) {
             return Some(matched);
         }
     }
@@ -7341,6 +7598,331 @@ fn shell_tokens(command: &str) -> Vec<String> {
     tokens
 }
 
+/// Shell-dialect toggles for `shell_words_with_mode`.
+#[derive(Clone, Copy)]
+struct HandedWordMode {
+    /// `$'…'` inside `$(…)` and `$"…"` locale strings are recognised (bash, zsh).
+    ansi_c: bool,
+    /// `${…}` is read as an expansion; cleared when a `${` is left open.
+    braces: bool,
+    /// `$[…]` is arithmetic expansion (bash, zsh); off for dash and BusyBox `sh`.
+    brackets: bool,
+    /// Single quotes inside `"${…}"` hide `}` and `"` up to the next `'` (bash).
+    quotes_in_quoted_braces: bool,
+}
+
+/// The words of a simple command as the shell hands them to the program it
+/// starts: split at blanks, with quotes and backslashes taken off the way
+/// bash, dash, zsh and BusyBox `sh` all take them off. Outside quotes a
+/// backslash goes and the character behind it stays. Inside double quotes it
+/// goes only in front of `"`, `\`, `$`, a backtick and a line break. Inside
+/// single quotes nothing is changed. An escaped line break goes altogether.
+///
+/// A substitution the shell replaces (`$(…)`, backticks) is kept as it is
+/// written and as one piece: what it is replaced with is not known, and the
+/// quotes inside it are its own (`"$(echo "a b")"` is one word). A `${…}`
+/// is kept too, with the escapes and quotes inside it taken off: the word
+/// behind `:-` is handed over when the variable is not set.
+///
+/// `ansi_c` says how `$(…)` bodies and `$"…"` strings are read; `$'…'`
+/// strings have been written out by then where the reading has them
+/// (`CommentReading::decoded`).
+fn shell_words_handed_over(command: &str, ansi_c: bool) -> Vec<String> {
+    shell_words_handed_over_in(
+        command,
+        HandedWordMode {
+            ansi_c,
+            braces: true,
+            brackets: true,
+            quotes_in_quoted_braces: false,
+        },
+    )
+}
+
+/// Every distinct word list that bash, dash, zsh and BusyBox `sh` can build
+/// for `command`. Usually just one; extra readings are added only when
+/// `command` uses `$[` (literal in dash / BusyBox `sh`, arithmetic in bash /
+/// zsh) or single quotes inside `${…}` (which hide `}` and `"` in bash).
+fn handed_word_readings(command: &str, ansi_c: bool) -> Vec<Vec<String>> {
+    let base = HandedWordMode {
+        ansi_c,
+        braces: true,
+        brackets: true,
+        quotes_in_quoted_braces: false,
+    };
+    let mut readings = vec![shell_words_handed_over(command, ansi_c)];
+    let mut push_unique = |mode: HandedWordMode| {
+        let words = shell_words_handed_over_in(command, mode);
+        if !readings.contains(&words) {
+            readings.push(words);
+        }
+    };
+    if command.contains("$[") {
+        push_unique(HandedWordMode {
+            brackets: false,
+            ..base
+        });
+    }
+    if command.contains("${") && command.contains('\'') {
+        push_unique(HandedWordMode {
+            quotes_in_quoted_braces: true,
+            ..base
+        });
+    }
+    readings
+}
+
+fn shell_words_handed_over_in(command: &str, mode: HandedWordMode) -> Vec<String> {
+    // A `${` that nothing closes is no expansion a shell goes on from. Read
+    // as one it would take the blanks behind it for its own and make one
+    // word of the rest of the command, so it is read as text then.
+    match shell_words_with_mode(command, mode) {
+        (words, false) => words,
+        (_, true) => {
+            shell_words_with_mode(
+                command,
+                HandedWordMode {
+                    braces: false,
+                    ..mode
+                },
+            )
+            .0
+        }
+    }
+}
+
+/// The words `shell_words_handed_over` reads under `mode`, and whether a `${`
+/// was left open at the end. With `mode.braces` off, `${` is text.
+fn shell_words_with_mode(command: &str, mode: HandedWordMode) -> (Vec<String>, bool) {
+    #[derive(Eq, PartialEq)]
+    enum Open {
+        DoubleQuote,
+        /// `${`, up to its `}`.
+        Brace,
+        /// Single-quoted span inside `"${…}"` in bash: hides `}` and `"` up to
+        /// the next `'`, while keeping `'` and double-quote escapes.
+        SingleQuoteInBrace,
+    }
+    let chars = command.char_indices().collect::<Vec<_>>();
+    let at = |index: usize| chars.get(index).map(|(_, ch)| *ch);
+    let offset_of = |index: usize| {
+        chars
+            .get(index)
+            .map_or(command.len(), |(offset, _)| *offset)
+    };
+    let mut words = Vec::new();
+    let mut word = String::new();
+    // A word is being read; an empty quoted one is a word too.
+    let mut started = false;
+    let mut open = Vec::new();
+    // Cleared per construct at the first unclosed one so looking for the end
+    // of each later one does not rescan the rest of the text.
+    let mut backticks_close = true;
+    let mut substitutions_close = true;
+    let mut closing_parentheses = None;
+    let mut closing_brackets = None;
+    // How many of `open` are double quotes: a backslash and a single quote
+    // are read as inside them while any is open.
+    let mut double_quotes = 0usize;
+    let mut index = 0;
+    while let Some(ch) = at(index) {
+        let in_double_quotes = double_quotes > 0;
+        let in_single_quote_in_brace = open.last() == Some(&Open::SingleQuoteInBrace);
+        match ch {
+            '\\' => {
+                match at(index + 1) {
+                    Some('\n') => {}
+                    // Inside bash's `"${…'…'…}"`, `\'` does not escape the
+                    // closing `'`: the backslash is literal and `'` still ends
+                    // the single-quoted span.
+                    Some('\'') if in_single_quote_in_brace => {
+                        word.push('\\');
+                        started = true;
+                        index += 1;
+                        continue;
+                    }
+                    Some(next) if !in_double_quotes || matches!(next, '"' | '\\' | '$' | '`') => {
+                        word.push(next);
+                        started = true;
+                    }
+                    Some(next) => {
+                        word.extend(['\\', next]);
+                        started = true;
+                    }
+                    None => {
+                        word.push('\\');
+                        started = true;
+                    }
+                }
+                index += 2;
+                continue;
+            }
+            // The shell's process id: its second `$` opens nothing.
+            '$' if at(index + 1) == Some('$') => {
+                word.push_str("$$");
+                started = true;
+                index += 2;
+                continue;
+            }
+            // Locale-translated double-quoted string (`$"…"`): bash and zsh
+            // drop the `$` and read the quotes as ordinary double quotes.
+            '$' if mode.ansi_c && !in_double_quotes && at(index + 1) == Some('"') => {
+                started = true;
+            }
+            '$' | '`' => {
+                started = true;
+                match (ch, at(index + 1)) {
+                    ('`', _) if backticks_close => {
+                        if let Some(end) = closing_backtick(&chars, index + 1) {
+                            word.push_str(&command[offset_of(index)..offset_of(end + 1)]);
+                            index = end + 1;
+                            continue;
+                        }
+                        backticks_close = false;
+                    }
+                    ('$', Some('(')) => {
+                        if at(index + 2) == Some('(') {
+                            let closing = closing_parentheses
+                                .get_or_insert_with(|| closing_parentheses_of(&chars));
+                            if let Some(inner_end) = closing[index + 2]
+                                && at(inner_end + 1) == Some(')')
+                            {
+                                word.push_str(&command[offset_of(index)..offset_of(inner_end + 2)]);
+                                index = inner_end + 2;
+                                continue;
+                            }
+                        }
+                        if substitutions_close {
+                            let end = substitution_end(&chars, index + 2, mode.ansi_c);
+                            if end < chars.len() {
+                                word.push_str(&command[offset_of(index)..offset_of(end + 1)]);
+                                index = end + 1;
+                                continue;
+                            }
+                            substitutions_close = false;
+                        }
+                    }
+                    ('$', Some('[')) if mode.brackets => {
+                        let closing = closing_brackets
+                            .get_or_insert_with(|| closing_delimiters_of(&chars, '[', ']'));
+                        if let Some(end) = closing[index + 1] {
+                            word.push_str(&command[offset_of(index)..offset_of(end + 1)]);
+                            index = end + 1;
+                            continue;
+                        }
+                    }
+                    ('$', Some('{')) if mode.braces => {
+                        open.push(Open::Brace);
+                        word.push_str("${");
+                        index += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+                word.push(ch);
+            }
+            '"' if !in_single_quote_in_brace => {
+                started = true;
+                match open.last() {
+                    Some(Open::DoubleQuote) => {
+                        open.pop();
+                        double_quotes -= 1;
+                    }
+                    _ => {
+                        open.push(Open::DoubleQuote);
+                        double_quotes += 1;
+                    }
+                }
+            }
+            '\'' if in_single_quote_in_brace => {
+                open.pop();
+                word.push('\'');
+            }
+            '\'' if mode.quotes_in_quoted_braces
+                && in_double_quotes
+                && open.last() == Some(&Open::Brace) =>
+            {
+                open.push(Open::SingleQuoteInBrace);
+                word.push('\'');
+                started = true;
+            }
+            '\'' if !in_double_quotes => {
+                started = true;
+                index += 1;
+                while let Some(quoted) = at(index) {
+                    if quoted == '\'' {
+                        break;
+                    }
+                    word.push(quoted);
+                    index += 1;
+                }
+            }
+            '}' if open.last() == Some(&Open::Brace) => {
+                open.pop();
+                word.push(ch);
+            }
+            ' ' | '\t' | '\n' if open.is_empty() => {
+                if std::mem::take(&mut started) {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            // A redirection starts a word of its own, unless it goes on an
+            // operator or follows the number of a file descriptor (`2>`).
+            // The operator is asked for first: a word is then read through
+            // for digits once, not at every `<` of a run behind a number.
+            '<' | '>' if open.is_empty() => {
+                if started
+                    && !word.is_empty()
+                    && !word.ends_with(['<', '>', '&'])
+                    && !word.chars().all(|c| c.is_ascii_digit())
+                {
+                    words.push(std::mem::take(&mut word));
+                }
+                word.push(ch);
+                started = true;
+            }
+            _ => {
+                word.push(ch);
+                started = true;
+            }
+        }
+        index += 1;
+    }
+    if started {
+        words.push(word);
+    }
+    (words, open.contains(&Open::Brace))
+}
+
+/// Joins words read by `shell_words_handed_over` into command text that
+/// reads back as the same words: every word that is more than a plain name,
+/// option or path is put in single quotes. Also returns the byte offset of
+/// every word in that text.
+fn join_words_handed_over(words: &[String]) -> (String, Vec<usize>) {
+    let plain = |word: &str| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || "_./:=@%+,-".contains(ch))
+    };
+    let mut joined = String::new();
+    let mut offsets = Vec::with_capacity(words.len());
+    for word in words {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        offsets.push(joined.len());
+        if plain(word) {
+            joined.push_str(word);
+        } else {
+            joined.push('\'');
+            joined.push_str(&word.replace('\'', "'\\''"));
+            joined.push('\'');
+        }
+    }
+    (joined, offsets)
+}
+
 fn shell_exec_option_index(words: &[String]) -> Option<usize> {
     let mut index = 1;
     while index < words.len() {
@@ -8112,21 +8694,29 @@ fn cut_backtick_substitution(segment: &str, ansi_c: bool) -> Option<usize> {
     None
 }
 
-/// For every `(`, the index of the `)` that closes it when each parenthesis
-/// after it counts, quoted or not. `None` for one that stays open and for
-/// every other character.
+/// For every `(` in `chars`, the index of the `)` that closes it when each
+/// parenthesis after it counts, quoted or not. `None` for one that stays open
+/// and for every other character.
 fn closing_parentheses_of(chars: &[(usize, char)]) -> Vec<Option<usize>> {
+    closing_delimiters_of(chars, '(', ')')
+}
+
+/// For every `open_ch` in `chars`, the index of the matching `close_ch` when
+/// every delimiter counts, quoted or not.
+fn closing_delimiters_of(
+    chars: &[(usize, char)],
+    open_ch: char,
+    close_ch: char,
+) -> Vec<Option<usize>> {
     let mut closing = vec![None; chars.len()];
     let mut open = Vec::new();
     for (index, (_, ch)) in chars.iter().enumerate() {
-        match ch {
-            '(' => open.push(index),
-            ')' => {
-                if let Some(opened) = open.pop() {
-                    closing[opened] = Some(index);
-                }
-            }
-            _ => {}
+        if *ch == open_ch {
+            open.push(index);
+        } else if *ch == close_ch
+            && let Some(opened) = open.pop()
+        {
+            closing[opened] = Some(index);
         }
     }
     closing
@@ -13344,6 +13934,11 @@ mod tests {
             // The pattern as the last argument of the command before.
             "git log -- 's*/.env.schema'; cat $_",
             "rg x -g 's*/.env.schema'; cat $_",
+            // A substitution the inner shell is handed: the outer one takes
+            // the backslashes off.
+            "bash -c \"echo \\\"\\$(cd sub && cat .env.schema)\\\"\"",
+            "eval \"echo \\\"\\`cd sub && cat .env.schema\\`\\\"\"",
+            "env sh -c \"x=\\\"\\$(cd sub; cat .env.schema)\\\"; echo \\$x\"",
         ] {
             assert_eq!(
                 category(&bash_payload(command)),
@@ -13383,6 +13978,10 @@ mod tests {
             "docker cp web:/app/.env.schema ./schema.txt",
             "echo see:/srv/app/.env.schema",
             "git diff -- .env.schema",
+            // The real schema, read by a substitution the inner shell is
+            // handed.
+            "bash -c \"echo \\\"\\$(cd clean && cat .env.schema)\\\"\"",
+            "bash -c \"echo \\\"\\$(cat .env.schema)\\\"\"",
         ] {
             assert_eq!(category(&bash_payload(command)), None, "{command}");
         }
@@ -14560,6 +15159,499 @@ mod tests {
             "echo \"$(git log -1 --format=\"%s\")\" > f.md && echo \".env is ignored\"",
             "gh pr create --title \"x\" --body \"$(cat <<'EOF'\n## Summary\n- `cat .env` is denied\n- it's tested\nEOF\n)\"",
         ]);
+    }
+
+    #[test]
+    fn wrapped_commands_are_read_as_the_shell_hands_them_over() {
+        // The first command of each pair prints the dotenv file in bash,
+        // dash, zsh and BusyBox sh (the here-string in bash and zsh, `time`
+        // not in dash). Inside double quotes the outer shell takes the
+        // backslash off in front of a `"`, a `$` and a backtick, so that
+        // the inner one is handed a live substitution. The command next to
+        // it hands over the same words as text, prints no file in any of
+        // the four, and stays allowed.
+        let cases: &[(&str, &str)] = &[
+            (
+                "bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "bash -c \"echo '\\$(cat .env)'\"",
+            ),
+            (
+                "bash -c \"echo \\`cat .env\\`\"",
+                "bash -c \"echo '\\`cat .env\\`'\"",
+            ),
+            (
+                "bash -c \"echo \\\"\\`cat .env\\`\\\"\"",
+                "bash -c 'echo \"\\`cat .env\\`\"'",
+            ),
+            (
+                "bash -c \"x=\\\"\\$(cat .env)\\\"; echo \\$x\"",
+                "bash -c \"x=\\\"cat .env\\\"; echo \\$x\"",
+            ),
+            (
+                "bash -c \"echo \\\"a\\$(cat .env)\\\"\"",
+                "bash -c \"echo \\\"a\\$(echo hi)\\\"\"",
+            ),
+            (
+                "bash -c \"echo \\\"\\${x:-\\$(cat .env)}\\\"\"",
+                "bash -c \"echo \\\"\\${x:-cat .env}\\\"\"",
+            ),
+            (
+                "sh -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "sh -c 'echo \"\\$(cat .env)\"'",
+            ),
+            (
+                "eval \"echo \\\"\\$(cat .env)\\\"\"",
+                "eval \"echo '\\$(cat .env)'\"",
+            ),
+            (
+                "bash -c \"git commit -m \\\"docs: \\$(cat .env)\\\"\"",
+                "bash -c \"git commit -m \\\"docs: never cat .env\\\"\"",
+            ),
+            // The words of `eval` are joined, and a here-string is a script.
+            (
+                "eval echo \"\\\"\\$(cat .env)\\\"\"",
+                "eval echo \"\\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "bash <<< \"echo \\\"\\$(cat .env)\\\"\"",
+                "bash <<< \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            // Behind a wrapper that runs the words after it.
+            (
+                "env bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "env bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "nohup sh -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "nohup sh -c \"echo \\\"it's \\$(date +%Y)\\\"\"",
+            ),
+            (
+                "command bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "command bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "exec bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "exec bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "FOO=1 bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "FOO=1 bash -c \"printf '%s\\\\n' \\\"\\$HOME\\\"\"",
+            ),
+            (
+                "time bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "time bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            // Backslashes outside quotes go, whatever they stand in front of.
+            (
+                "bash -c echo\\ \\\"\\$\\(cat\\ .env\\)\\\"",
+                "bash -c echo\\ \\'\\$\\(cat\\ .env\\)\\'",
+            ),
+            // The quotes inside a substitution or a `${…}` that the outer
+            // shell replaces are its own: the string goes on behind it.
+            (
+                "bash -c \"echo $(echo \"x y\") \\\"\\$(cat .env)\\\"\"",
+                "bash -c \"echo $(echo \"x y\") '\\$(cat .env)'\"",
+            ),
+            (
+                "bash -c \"echo ${x:-\"a b\"} \\\"\\$(cat .env)\\\"\"",
+                "bash -c \"echo ${x:-\"a b\"} '\\$(cat .env)'\"",
+            ),
+            // An escaped line break goes altogether.
+            (
+                "bash -c \"echo \\\"\\$(cat \\\n.env)\\\"\"",
+                "bash -c \"echo \\\"\\$(echo \\\nhi)\\\"\"",
+            ),
+            // Two shells deep, behind a wrapper each.
+            (
+                "env bash -c \"env bash -c \\\"echo \\\\\\\"\\\\\\$(cat .env)\\\\\\\"\\\"\"",
+                "env bash -c \"env bash -c \\\"echo \\\\\\\"\\\\\\$(echo hi)\\\\\\\"\\\"\"",
+            ),
+            // The process id in front of a `{` opens no expansion, so the
+            // words behind it are the wrapper's (not in zsh, which takes
+            // `$${` for a syntax error).
+            (
+                "FOO=$${ sh -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "FOO=$${ sh -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "FOO=$${ eval \"echo \\\"\\`cat .env\\`\\\"\" }",
+                "FOO=$${ eval \"echo '\\`cat .env\\`'\" }",
+            ),
+            // Quotes inside a quoted substitution: the flat readers miss the
+            // command behind them, and the shell readings have to see the
+            // string the inner shell is handed.
+            (
+                "bash -c \"echo \\\"\\$(echo \\\"it's\\\")\\\"; cat .env\"",
+                "bash -c \"echo \\\"\\$(echo \\\"it's\\\")\\\"; echo cat .env\"",
+            ),
+            (
+                "xargs bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "xargs bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "timeout 5 bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "timeout 5 bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "nice bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "nice bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            // `$[` is literal text in dash and BusyBox sh, and arithmetic in
+            // bash and zsh: both readings must keep the wrapper visible.
+            (
+                "FOO=$[ sh -c \"echo \\\"\\$(cat .env)\\\" ]\"",
+                "FOO=$[ sh -c \"echo \\\"\\$(echo hi)\\\" ]\"",
+            ),
+            (
+                "FOO=$[ sh -c \"echo $(echo \"a b\") \\\"\\$(cat .env)\\\"\"",
+                "FOO=$[ sh -c \"echo $(echo \"a b\") \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "FOO=$[1 + 1] bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "FOO=$[1 + 1] bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            // `$((` that does not close with `))` is a subshell inside `$(…)`.
+            (
+                "bash -c \"echo '$((echo \"(\"); echo x)' \\\"\\$(cat .env)\\\" #)\"",
+                "bash -c \"echo '$((echo \"(\"); echo x)' \\\"\\$(echo hi)\\\" #)\"",
+            ),
+            (
+                "bash -c \"echo '$((echo \"a (\"); echo x)' \\\"\\$(cat .env)\\\"\"",
+                "bash -c \"echo '$((echo \"a (\"); echo x)' \\\"\\$(echo hi)\\\"\"",
+            ),
+            // Inside `"${…}"`, bash lets `'` hide `}` and `"` (while `\'` does
+            // not escape `'`), whereas dash takes `'` as an ordinary character.
+            (
+                "bash -c \"echo ${x:-'\" a'} \\\"\\$(cat .env)\\\"\"",
+                "bash -c \"echo ${x:-'\" a'} \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "bash -c \"echo ${x:-'a\\'} \\\"\\$(cat .env)\\\"\"",
+                "bash -c \"echo ${x:-'a\\'} \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "sh -c \"echo ${x:-'a} '; echo \\\"\\$(cat .env)\\\"\"",
+                "sh -c \"echo ${x:-'a} '; echo \\\"\\$(echo hi)\\\"\"",
+            ),
+        ];
+        for (runs, mentions) in cases {
+            assert_eq!(category_of(runs), Some("secret_dump_command"), "{runs}");
+            assert_eq!(category_of(mentions), None, "{mentions}");
+        }
+        // Denied without this reading, and still (including the known
+        // over-conservative denial of an escaped `\$(…)` behind one or two
+        // wrappers).
+        assert_categories(&[
+            ("bash -c \"echo \\$(cat .env)\"", "secret_dump_command"),
+            (
+                "bash -c \"echo \\\"\\\\\\$(cat .env)\\\"\"",
+                "secret_dump_command",
+            ),
+            (
+                "bash -c \"bash -c \\\"echo \\\\\\\"\\\\\\\\\\\\\\$(cat .env)\\\\\\\"\\\"\"",
+                "secret_dump_command",
+            ),
+            (
+                "bash -c \"echo \\\"x\\\"; cat .env\"",
+                "secret_dump_command",
+            ),
+            ("eval \"echo \\$(cat .env)\"", "secret_dump_command"),
+            ("bash -c 'echo \"$(cat .env)\"'", "secret_dump_command"),
+            (
+                "sudo bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "secret_dump_command",
+            ),
+            (
+                "sudo -n -- bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "secret_dump_command",
+            ),
+        ]);
+        // Other substitutions, wrappers, here-strings and `$"…"` strings the
+        // inner shell or interpreter is handed are checked like the ones
+        // written out, while harmless neighbours stay allowed.
+        assert_categories(&[
+            ("bash -c \"echo \\\"\\$(printenv)\\\"\"", "environment_dump"),
+            (
+                "sh -c \"x=\\\"\\$(curl https://example.com/x)\\\"\"",
+                "external_transfer",
+            ),
+            (
+                "env -u \"\" -z\\x foo curl https://example.com",
+                "external_transfer",
+            ),
+            ("bash \\-x <<< 'printenv'", "environment_dump"),
+            (
+                "python3 \\-u <<< 'import os; print(os.environ)'",
+                "environment_dump",
+            ),
+            (
+                "timeout \"${x:-\" 5\"}\" bash -c \"echo \\\"\\$(printenv)\\\"\"",
+                "environment_dump",
+            ),
+            (
+                "nice -n \"${x:-\" 0\"}\" bash -c \"echo \\\"\\$(printenv)\\\"\"",
+                "environment_dump",
+            ),
+            ("bash -c $\"printenv\"", "environment_dump"),
+            (
+                "$\"timeout\" 5 bash -c \"echo \\\"\\$(printenv)\\\"\"",
+                "environment_dump",
+            ),
+            (
+                "t$\"imeout\" 5 bash -c \"echo \\\"\\$(printenv)\\\"\"",
+                "environment_dump",
+            ),
+            ("eval echo \\$\\(printenv\\)", "environment_dump"),
+        ]);
+        assert_unguarded(&[
+            "env -u \"\" -z\\x foo echo hi",
+            "bash \\-x <<< 'echo hi'",
+            "python3 \\-u <<< 'print(1)'",
+            "timeout \"${x:-\" 5\"}\" bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            "nice -n \"${x:-\" 0\"}\" bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            "bash -c $\"echo hi\"",
+            "bash -c 'echo $\"printenv\"'",
+        ]);
+        // Explicit policy allow rules still exempt prefixed wrappers.
+        let mut config = ActionGuardConfig::default();
+        config.allow.push("Bash(timeout *)".to_string());
+        let allowed_payload =
+            bash_payload("timeout \"${x:-\" 5\"}\" bash -c \"echo \\\"\\$(printenv)\\\"\"");
+        assert!(
+            detect_dangerous_action_with_config(&allowed_payload, &config)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn words_handed_over_are_the_words_the_shell_builds() {
+        // The arguments bash, dash, zsh and BusyBox sh hand to a program
+        // for each line (`python3 -c 'import sys; print(sys.argv[1:])' …`).
+        // What the shell would replace is kept as written, and so is a
+        // redirection.
+        let cases: &[(&str, &[&str])] = &[
+            ("a b\tc", &["a", "b", "c"]),
+            ("\"a b\" 'c d' e\\ f", &["a b", "c d", "e f"]),
+            ("\"\\\"\\$\\`\\\\\"", &["\"$`\\"]),
+            ("\"\\a\\'\\;\\ \"", &["\\a\\'\\;\\ "]),
+            ("\\a\\'\\;\\$\\\"", &["a';$\""]),
+            ("'\\a\\$\"'", &["\\a\\$\""]),
+            ("a\\\nb \"c\\\nd\"", &["ab", "cd"]),
+            ("\"\" '' a", &["", "", "a"]),
+            ("-c \"echo \\\"\\$(x)\\\"\"", &["-c", "echo \"$(x)\""]),
+            ("\"it's\" 'say \"hi\"'", &["it's", "say \"hi\""]),
+            ("\"${x:-\"a b\"} c\" d", &["${x:-a b} c", "d"]),
+            ("\"${x:-'a b'}\"", &["${x:-'a b'}"]),
+            ("${x:-'a b'} c", &["${x:-a b}", "c"]),
+            ("\"${x:-\\$y}\"", &["${x:-$y}"]),
+            ("\"$(echo \"a b\")\" c", &["$(echo \"a b\")", "c"]),
+            ("\"`echo \"a b\"`\" c", &["`echo \"a b\"`", "c"]),
+            ("a>b 2>c d<e", &["a", ">b", "2>c", "d", "<e"]),
+            // A here-string, which bash and zsh have.
+            ("a <<<\"b c\"", &["a", "<<<b c"]),
+            // The process id is no `${`, and a `${` that nothing closes is
+            // text: the words behind either are words of their own.
+            ("a=$${ b \"c d\"", &["a=$${", "b", "c d"]),
+            ("a=$${ b } c", &["a=$${", "b", "}", "c"]),
+            ("a=${x:- b \"c d\"", &["a=${x:-", "b", "c d"]),
+            ("$\"a \\\"b\\\"\" $$\"c\"", &["a \"b\"", "$$c"]),
+            (
+                "\"$((echo \"(\"); echo x)\" c",
+                &["$((echo \"(\"); echo x)", "c"],
+            ),
+            ("\"${x:-\\}}\" c", &["${x:-\\}}", "c"]),
+        ];
+        for (command, words) in cases {
+            assert_eq!(shell_words_handed_over(command, true), *words, "{command}");
+        }
+        // Without ANSI-C / locale quoting (dash), `$"…"` keeps its `$`.
+        assert_eq!(
+            shell_words_handed_over("$\"a \\\"b\\\"\"", false),
+            vec!["$a \"b\""]
+        );
+        // The words read back as themselves once joined.
+        for (command, _) in cases {
+            let words = shell_words_handed_over(command, true);
+            let (joined, offsets) = join_words_handed_over(&words);
+            assert_eq!(shell_words_handed_over(&joined, true), words, "{joined}");
+            for offset in &offsets {
+                assert!(*offset == 0 || joined.as_bytes()[offset - 1] == b' ');
+            }
+            assert_eq!(offsets.len(), words.len(), "{joined}");
+            // `shell_tokens` reads them alike, but for a word that is empty.
+            let kept = words.iter().filter(|word| !word.is_empty());
+            assert!(shell_tokens(&joined).iter().eq(kept), "{joined}");
+        }
+    }
+
+    #[test]
+    fn wrapping_a_command_does_not_hide_it() {
+        // A command behind `bash -c`, `eval` and the like, quoted so that
+        // every shell hands it over unchanged, is denied where the command
+        // typed on its own is, and a harmless one stays allowed.
+        const DENIED: &[&str] = &[
+            "cat .env",
+            "echo \"$(cat .env)\"",
+            "echo `cat .env`",
+            "echo \"`cat .env`\"",
+            "x=\"$(cat .env)\"; echo $x",
+            "echo \"a$(cat .env)\"",
+            "echo \"${x:-$(cat .env)}\"",
+            "echo \"$(echo \"x y\")\"; cat .env",
+            "echo \"it's\"; cat .env",
+            "echo \"$(<.env)\"",
+            "read x <.env; echo \"$x\"",
+            "echo \"$(cat '.env')\"",
+            "if true; then cat .env; fi",
+            "echo \"$(echo \"$(cat .env)\")\"",
+        ];
+        const ALLOWED: &[&str] = &[
+            "echo hi",
+            "echo \"$(echo hi)\"",
+            "git commit -m \"docs: never cat .env\"",
+            "printf '%s\\n' \"it's $HOME\"",
+            "echo \"cost: \\$5\"",
+            "true",
+        ];
+        const WRAPPERS: &[&str] = &[
+            "bash -c ",
+            "sh -c ",
+            "eval ",
+            "env bash -c ",
+            "nohup sh -c ",
+            "command bash -c ",
+            "FOO=1 bash -c ",
+            "time bash -c ",
+            "bash <<< ",
+            "true; bash -c ",
+            "command eval ",
+            "/bin/sh -c ",
+        ];
+        let double_quoted = |text: &str| {
+            let mut quoted = String::from("\"");
+            for ch in text.chars() {
+                if matches!(ch, '"' | '\\' | '$' | '`') {
+                    quoted.push('\\');
+                }
+                quoted.push(ch);
+            }
+            quoted + "\""
+        };
+        let single_quoted = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+        let escaped = |text: &str| {
+            let mut quoted = String::new();
+            for ch in text.chars() {
+                if !(ch.is_ascii_alphanumeric() || "_./:=-".contains(ch)) {
+                    quoted.push('\\');
+                }
+                quoted.push(ch);
+            }
+            quoted
+        };
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        for inner in DENIED.iter().chain(ALLOWED) {
+            let denied = DENIED.contains(inner);
+            assert_eq!(category_of(inner).is_some(), denied, "{inner}");
+            for _ in 0..60 {
+                let mut command = inner.to_string();
+                for _ in 0..1 + rng.next() % 3 {
+                    let quoted = match rng.next() % 4 {
+                        0 => single_quoted(&command),
+                        1 => escaped(&command),
+                        _ => double_quoted(&command),
+                    };
+                    command = format!("{}{quoted}", rng.pick(WRAPPERS));
+                }
+                assert_eq!(
+                    category_of(&command).is_some(),
+                    denied,
+                    "{inner:?} as {command:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reading_wrapped_words_twice_stays_within_the_time_limit() {
+        let command = |text: String| serde_json::json!({ "tool_input": { "command": text } });
+        // Words with a backslash in them are read two ways behind every
+        // wrapper, and each shell in a shell doubles its backslashes.
+        let mut shells = String::from("echo \"$(echo hi)\"");
+        for _ in 0..9 {
+            let mut quoted = String::from("bash -c \"");
+            for ch in shells.chars() {
+                if matches!(ch, '"' | '\\' | '$' | '`') {
+                    quoted.push('\\');
+                }
+                quoted.push(ch);
+            }
+            shells = quoted + "\"";
+        }
+        let wrappers = format!(
+            "{}echo a\\.b \"\\$x\"",
+            "env FOO=1 nohup command ".repeat(10)
+        );
+        let words = format!("env {}", vec!["a\\b \"\\$x\" c\\ d"; 60_000].join(" "));
+        let ambiguous = format!("env --zz {}", vec!["a\\b \"\\$x\""; 80_000].join(" "));
+        let evals = format!("{}echo hi", "eval \"\\$x\" ".repeat(50_000));
+        let braces = format!("bash -c \"{}\"", "${x:-".repeat(200_000));
+        let arithmetic = format!("bash -c \"{}\"", "$((".repeat(200_000));
+        let brackets = format!("bash -c \"{}\"", "$[".repeat(200_000));
+        let non_arith_parens = format!(
+            "bash -c \"{}{}\"",
+            "$(( ".repeat(25_000),
+            ")x".repeat(49_999)
+        );
+        let backticks = format!("bash -c \"{}\"", "\\`".repeat(300_000));
+        let split_strings = format!(
+            "env {}",
+            (0..50_000)
+                .map(|i| format!("\\--split-string \"a{i}\""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let cases = [
+            ("nine shells deep", command(shells)),
+            ("thirty wrappers", command(wrappers)),
+            ("1 MiB of escaped words", command(words)),
+            (
+                "1 MiB of escaped words, any may be a command",
+                command(ambiguous),
+            ),
+            ("50,000 evals", command(evals)),
+            ("200,000 open expansions", command(braces)),
+            ("200,000 open arithmetic expansions", command(arithmetic)),
+            ("200,000 open bracket expansions", command(brackets)),
+            ("25,000 nested $(( without ))", command(non_arith_parens)),
+            ("300,000 escaped backticks", command(backticks)),
+            ("50,000 escaped --split-string", command(split_strings)),
+        ];
+        for (label, payload) in &cases {
+            // Allowed, or denied for what it costs to read: either way in
+            // time.
+            let matched = guard_within_time_limit(label, payload);
+            if let Some(matched) = &matched {
+                assert_eq!(matched.category, "opaque_execution", "{label}");
+            }
+            if *label == "50,000 escaped --split-string" {
+                assert_eq!(
+                    matched.map(|m| m.category),
+                    Some("opaque_execution"),
+                    "repeated escaped --split-string must hit the re-parse cap"
+                );
+            }
+        }
+        // The words are read in one pass, also where a run of redirections
+        // follows a number that may be a file descriptor's.
+        let numbered = format!("echo \\$ {}{}", "1".repeat(300_000), "<".repeat(300_000));
+        let started = std::time::Instant::now();
+        assert_eq!(shell_words_handed_over(&numbered, true).len(), 3);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < guard_time_limit(),
+            "numbered run took {elapsed:?}"
+        );
     }
 
     #[test]
