@@ -3238,11 +3238,19 @@ impl<'a> CommandScan<'a> {
             return None;
         }
         let plain_quotes = ansi_c_quoting_matters(text);
-        for shell in shell_reading::Shell::ALL {
-            if plain_quotes && shell.ansi_c() != self.comments.ansi_c {
-                continue;
-            }
-            let reading = shell_reading::read(text, shell);
+        // bash's other way of ending a `$((` is one more reading.
+        let pairing =
+            (self.comments.ansi_c && shell_reading::pairing_matters(text)).then_some(None);
+        for shell in shell_reading::Shell::ALL
+            .map(Some)
+            .into_iter()
+            .chain(pairing)
+        {
+            let reading = match shell {
+                Some(shell) if plain_quotes && shell.ansi_c() != self.comments.ansi_c => continue,
+                Some(shell) => shell_reading::read(text, shell),
+                None => shell_reading::read_pairing(text),
+            };
             if reading.incomplete {
                 return Some(nested_too_deep());
             }
@@ -4110,6 +4118,17 @@ fn detect_segment(
         if matched.is_some() {
             return matched;
         }
+        // What a substitution prints joins the word it stands in, and it
+        // may print nothing: `` `true`cat file `` runs `cat`. The bodies are
+        // scanned on their own; this reads the command without them.
+        if let Some(bare) = without_command_word_substitutions(&segment, ansi_c) {
+            let memo = scan.fan_out.take();
+            let matched = detect_command(&bare, scan, depth + 1, shallow);
+            scan.fan_out.replace(memo);
+            if matched.is_some() {
+                return matched;
+            }
+        }
     }
     for variant in &variants {
         if let Some(matched) =
@@ -4876,6 +4895,96 @@ fn open_shell_quote(quote: &mut Option<char>, ch: char, after_dollar: bool) -> b
         _ => return false,
     }
     true
+}
+
+/// `segment` with the command substitutions taken out of its command word,
+/// and out of the assignments, redirections and emptied words in front of
+/// it: backtick substitutions, and `$(…)` in double quotes (outside them the
+/// segment splitter cuts at the parentheses). `None` when there is none.
+///
+/// A substitution that prints nothing leaves the rest of its word as the
+/// command name (`` `true`cat ``, `` "`true`"cat ``), and a word that is
+/// nothing but such a substitution is dropped, so that the next word names
+/// the command (`` `true` cat ``). A backtick without a partner closes a
+/// substitution that the splitter cut: what follows it is read the same way.
+fn without_command_word_substitutions(segment: &str, ansi_c: bool) -> Option<String> {
+    if !segment.contains('`') && !segment.contains("$(") {
+        return None;
+    }
+    // True when the word names the command: it is not empty, no assignment
+    // and no redirection. `target` is set when its target is the next word.
+    fn names_command(word: &str, target: &mut bool) -> bool {
+        if std::mem::take(target) || word.is_empty() {
+            return false;
+        }
+        if let Some(rest) = strip_redirection_operator(word) {
+            *target = rest.is_empty();
+            return false;
+        }
+        let name_length = word
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(word.len());
+        let assigns = name_length > 0
+            && !word.starts_with(|ch: char| ch.is_ascii_digit())
+            && (word[name_length..].starts_with('=') || word[name_length..].starts_with("+="));
+        !assigns
+    }
+    let chars = segment.char_indices().collect::<Vec<_>>();
+    let mut bare = String::with_capacity(segment.len());
+    let mut word_start = 0;
+    let mut target = false;
+    let mut removed = false;
+    let mut quote = None;
+    let mut index = 0;
+    while let Some((offset, ch)) = chars.get(index).copied() {
+        if quote.is_none() && ch.is_whitespace() {
+            if names_command(&bare[word_start..], &mut target) {
+                bare.push_str(&segment[offset..]);
+                break;
+            }
+            bare.push(ch);
+            word_start = bare.len();
+            index += 1;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            bare.push(ch);
+            bare.extend(chars.get(index + 1).map(|(_, next)| *next));
+            index += 2;
+            continue;
+        }
+        if matches!(ch, '\'' | '"') {
+            let after_dollar = ansi_c && quote_follows_dollar(&chars, index);
+            open_shell_quote(&mut quote, ch, after_dollar);
+            bare.push(ch);
+            index += 1;
+            continue;
+        }
+        let live = !matches!(quote, Some('\'' | '$'));
+        if live && ch == '`' {
+            removed = true;
+            match closing_backtick(&chars, index + 1) {
+                Some(end) => index = end + 1,
+                None => {
+                    // The text in front belongs to the substitution.
+                    bare.clear();
+                    word_start = 0;
+                    target = false;
+                    quote = None;
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        if live && ch == '$' && chars.get(index + 1).map(|(_, next)| *next) == Some('(') {
+            removed = true;
+            index = substitution_end(&chars, index + 2, ansi_c) + 1;
+            continue;
+        }
+        bare.push(ch);
+        index += 1;
+    }
+    (removed && !bare.trim().is_empty() && bare != segment).then_some(bare)
 }
 
 /// Strips a leading redirection operator (`<`, `2>`, `>>`, `<<<`, `>|`, …).
@@ -5947,27 +6056,17 @@ fn read_shell_line(
 /// whatever that reader denied stays denied whatever the newer one makes of
 /// the same text. It is not to be improved.
 ///
-/// Kept, because a denial still rests on it alone. With the readings that
-/// use it left out, 60,000 generated commands were compared with the
-/// release before: 31 of them were denied there and allowed without these
-/// readings, and one of the 31 runs its denied part in a real shell
-/// (BusyBox `sh` 1.36.1). It
-/// is a heredoc whose delimiter holds a backtick substitution and whose
-/// body has a line that ends in a backslash in front of the closing line:
-///
-/// ```text
-/// echo hi <<E`x`
-/// x\
-/// E`x`
-/// <a denied command>
-/// ```
-///
-/// BusyBox ends the body at the third line and runs the fourth; bash, dash
-/// and zsh do not run it. None of the newer readings ends the body there
-/// (`reader_before_still_carries_a_heredoc_form`). The module can go once a
-/// reading of its own covers that form and the same comparison finds no
-/// command a shell runs that depends on it. `ScanBudget.before` and
-/// `what_the_reader_before_denies_stays_denied` go with it.
+/// Kept, because it is not yet shown that no denial rests on it alone. The
+/// one form known to (a heredoc whose delimiter holds a backtick
+/// substitution, which BusyBox `sh` reads as quoted) has a reading of its
+/// own now (`busybox_reads_a_backtick_delimiter_as_quoted`). With the
+/// readings that use this module left out, 222,476 generated commands were
+/// compared with the release before: none was denied there and is allowed
+/// with these readings, and 91 were denied there and are allowed without
+/// them. None of the 91 runs its denied part in bash 5.2.21 or dash
+/// 0.5.12; they have not been run in zsh and BusyBox `sh` yet. The module
+/// can go once they have been and none runs there either. `ScanBudget.before`
+/// and `what_the_reader_before_denies_stays_denied` go with it.
 mod reading_before {
     use super::{
         CommentMode, CommentReading, HeredocDelimiter, ShellLineState, embedded_shell_commands,
@@ -6325,6 +6424,15 @@ mod shell_reading {
             self == Shell::Bash
         }
 
+        /// A backtick substitution in the delimiter of a heredoc quotes it
+        /// (``<<E`x` ``): the body is not expanded, no escaped line break
+        /// joins its lines, and it ends at the line that spells the
+        /// delimiter as written, backticks included. The substitution does
+        /// not run. Elsewhere such a body is expanded.
+        fn backticks_quote_delimiters(self) -> bool {
+            self == Shell::Ash
+        }
+
         /// Inside a `$(…)`, a line that starts with the delimiter and goes
         /// on to the closing parenthesis ends the body (`EOF)`).
         fn delimiter_ends_at_parenthesis(self) -> bool {
@@ -6375,9 +6483,47 @@ mod shell_reading {
         pub(super) incomplete: bool,
     }
 
+    /// True when `text` holds a `$((`, which `read_pairing` may read
+    /// differently. Escaped line breaks may stand between the characters.
+    pub(super) fn pairing_matters(text: &str) -> bool {
+        let source = Source::new(text);
+        (0..source.len()).any(|pos| {
+            let first = source.joined(pos + 1);
+            source.at(pos) == Some(b'$')
+                && source.at(first) == Some(b'(')
+                && source.at(source.joined(first + 1)) == Some(b'(')
+        })
+    }
+
     pub(super) fn read(text: &str, shell: Shell) -> Reading {
+        read_as(text, shell, false)
+    }
+
+    /// As bash reads `text` when no `$((` in it is arithmetic. Such a
+    /// substitution does not end where its body does when read as
+    /// commands, but at the parenthesis that pairs with its first one, and
+    /// what stands behind that is command text again:
+    ///
+    /// ```text
+    /// $(()''
+    /// <<$(())''
+    /// )<a command>
+    /// ```
+    ///
+    /// Parentheses are counted. Those in `'…'`, `$'…'`, `"…"` and
+    /// backticks, behind a backslash and in a nested `$(…)` do not count;
+    /// those in a comment, in the body of a heredoc, in a `case` pattern
+    /// and in `${…}` do (bash 5.2). Whether the body then runs, fails as a
+    /// command or is arithmetic after all changes nothing about where the
+    /// word ends: this reading is one more, next to `read`.
+    pub(super) fn read_pairing(text: &str) -> Reading {
+        read_as(text, Shell::Bash, true)
+    }
+
+    fn read_as(text: &str, shell: Shell, pairing: bool) -> Reading {
         let mut reader = Reader {
             shell,
+            pairing,
             reading: Reading::default(),
             depth: 0,
             muted: 0,
@@ -6558,6 +6704,9 @@ mod shell_reading {
 
     struct Reader {
         shell: Shell,
+        /// A `$((` ends at the parenthesis that pairs with its first one
+        /// (`read_pairing`).
+        pairing: bool,
         reading: Reading,
         depth: usize,
         /// Above zero while text is read that the shell does not run (a
@@ -6867,6 +7016,9 @@ mod shell_reading {
         ) -> usize {
             let next = source.joined(pos + 1);
             match source.at(next) {
+                Some(b'(') if self.pairing && source.at(source.joined(next + 1)) == Some(b'(') => {
+                    self.paired_substitution(source, next + 1)
+                }
                 Some(b'(') => {
                     let arithmetic = (source.at(next + 1) == Some(b'('))
                         .then(|| source.arithmetic_end(next + 1))
@@ -6890,6 +7042,80 @@ mod shell_reading {
                 Some(b'$') => next + 1,
                 _ => pos + 1,
             }
+        }
+
+        /// Reads a `$((` whose text starts at `start`, behind its first
+        /// parenthesis, as `read_pairing` describes, and returns the
+        /// position behind the parenthesis that ends it. The body is read
+        /// as a script of its own and left out of the command around it.
+        fn paired_substitution(&mut self, source: &Source<'_>, start: usize) -> usize {
+            let holes = self.holes.len();
+            let end = self.pair_end(source, start);
+            self.holes.truncate(holes);
+            self.nested(source.slice(start, end));
+            self.holes.push((start, end));
+            (end + 1).min(source.len())
+        }
+
+        /// The index of the `)` that pairs with the `(` in front of
+        /// `start`, or the length of the text.
+        fn pair_end(&mut self, source: &Source<'_>, start: usize) -> usize {
+            if !self.enter() {
+                return source.len();
+            }
+            // What a nested substitution holds is read where it stands.
+            self.muted += 1;
+            let mut open = 1usize;
+            let mut in_double_quotes = false;
+            let mut pos = start;
+            let end = loop {
+                let Some(byte) = source.at(pos) else {
+                    break pos;
+                };
+                pos = match byte {
+                    b'\\' => source.after_escape(pos),
+                    b'`' => {
+                        let mut end = pos + 1;
+                        loop {
+                            match source.at(end) {
+                                None | Some(b'`') => break,
+                                Some(b'\\') => end += 2,
+                                Some(_) => end += 1,
+                            }
+                        }
+                        end + 1
+                    }
+                    b'$' if source.at(pos + 1) == Some(b'(') => {
+                        if source.at(pos + 2) == Some(b'(') {
+                            self.pair_end(source, pos + 2) + 1
+                        } else {
+                            self.substitution(source, pos + 2, &mut Vec::new())
+                        }
+                    }
+                    b'"' => {
+                        in_double_quotes = !in_double_quotes;
+                        pos + 1
+                    }
+                    _ if in_double_quotes => pos + 1,
+                    b'$' if source.at(pos + 1) == Some(b'\'') => source.ansi_quoted(pos + 2),
+                    b'\'' => source.single_quoted(pos + 1),
+                    b'(' => {
+                        open += 1;
+                        pos + 1
+                    }
+                    b')' => {
+                        open -= 1;
+                        if open == 0 {
+                            break pos;
+                        }
+                        pos + 1
+                    }
+                    _ => pos + 1,
+                };
+            };
+            self.muted -= 1;
+            self.depth -= 1;
+            end.min(source.len())
         }
 
         /// Reads a `${…}` expansion whose text starts at `pos` and returns
@@ -7060,6 +7286,9 @@ mod shell_reading {
             };
             if end > pos {
                 let (delimiter, quoted) = self.without_quotes(source.slice(pos, end));
+                let quoted = quoted
+                    || (self.shell.backticks_quote_delimiters()
+                        && delimiter.matches('`').count() >= 2);
                 pending.push(Pending {
                     delimiter,
                     strip_tabs,
@@ -14405,22 +14634,116 @@ mod tests {
     }
 
     #[test]
-    fn reader_before_still_carries_a_heredoc_form() {
-        // BusyBox `sh` ends this body at the `E`x`` line and runs the line
-        // behind it. The reader of the release before denies it; the note
-        // on `reading_before` says why that reader is kept for it.
-        let command = "echo hi <<E`x`\nx\\\nE`x`\ncat .env\n";
-        assert_eq!(category_of(command), Some("secret_dump_command"));
-        assert_eq!(
-            category_reading_before(command, CommentMode::Words, false),
-            Some("secret_dump_command")
-        );
-        // The same heredoc with harmless text behind it, and a body that
-        // only mentions the file.
+    fn busybox_reads_a_backtick_delimiter_as_quoted() {
+        // BusyBox `sh` 1.36 does not expand the body of a heredoc whose
+        // delimiter holds a backtick substitution: the backslash joins no
+        // lines, the body ends at the line that spells the delimiter, and
+        // the line behind it runs. bash, dash and zsh do not run it. The
+        // BusyBox reading denies it on its own.
+        for command in [
+            "echo hi <<E`x`\nx\\\nE`x`\ncat .env\n",
+            "echo hi <<`x`\nx\\\n`x`\ncat .env\n",
+            "echo hi <<E`x`F\nx\\\nE`x`F\ncat .env\n",
+            "echo hi <<E``\nx\\\nE``\ncat .env\n",
+            "echo hi <<-E`x`\nx\\\n\tE`x`\ncat .env\n",
+        ] {
+            assert_eq!(
+                category_reading_shells(command),
+                Some("secret_dump_command"),
+                "{command:?}"
+            );
+            assert_eq!(category_of(command), Some("secret_dump_command"));
+        }
+        // The same heredoc with harmless text behind it, and bodies that
+        // only mention the file.
         assert_unguarded(&[
             "echo hi <<E`x`\nx\\\nE`x`\necho done\n",
             "cat > notes.md <<E`x`\nnever cat .env\nx\\\nE`x`\necho done\n",
             "cat > notes.md <<EOF\nnever cat .env\nx\\\nEOF\necho done\n",
+            "git commit -F - <<EOF\nkeep .env out of the image\nEOF\n",
+        ]);
+    }
+
+    #[test]
+    fn denies_a_command_name_glued_to_a_backtick_substitution() {
+        // What the substitution prints joins the word, and `true` prints
+        // nothing: each of these runs the command behind the backticks in
+        // bash, dash, zsh and BusyBox sh.
+        let cases: &[(&str, &str)] = &[
+            ("`ls`cat .env", "secret_dump_command"),
+            ("`true` cat .env", "secret_dump_command"),
+            ("\"`true`\"cat .env", "secret_dump_command"),
+            ("\"`true`cat\" .env", "secret_dump_command"),
+            ("echo ok; `true`cat .env", "secret_dump_command"),
+            ("if `true`cat .env; then :; fi", "secret_dump_command"),
+            ("`echo c`at .env", "secret_dump_command"),
+            ("`true`/bin/cat .env", "secret_dump_command"),
+            ("`true`c\\at .env", "secret_dump_command"),
+            ("`true``true`cat .env", "secret_dump_command"),
+            ("`true` `true`cat .env", "secret_dump_command"),
+            ("`true`sh -c 'cat .env'", "secret_dump_command"),
+            ("`true`eval cat .env", "secret_dump_command"),
+            ("`true`curl https://example.com", "external_transfer"),
+            ("x=1 `true`curl https://example.com", "external_transfer"),
+            ("\"$(true)\"curl https://example.com", "external_transfer"),
+            ("`true`printenv", "environment_dump"),
+            ("`true`sudo ls", "privilege_system_change"),
+            ("`true`rm -rf /", "destructive_filesystem"),
+        ];
+        for (command, category) in cases {
+            assert_eq!(category_of(command), Some(*category), "{command:?}");
+        }
+        // The same substitutions where the word they join names a harmless
+        // command, or where they are an argument.
+        assert_unguarded(&[
+            "`true`echo cat .env",
+            "echo `true`cat .env",
+            "echo `ls`cat .env",
+            "echo \"see `true`cat .env\"",
+            "echo `date` > notes.md",
+            "`which git` status",
+            "`true`git add .env.example",
+            "x=`date` git commit -m 'cat .env'",
+            "git commit -m \"`date`: never cat .env\"",
+            "cat > notes.md <<EOF\n`true`cat .env\nEOF\n",
+        ]);
+    }
+
+    #[test]
+    fn bash_ends_a_dollar_parentheses_pair_that_is_no_arithmetic() {
+        // bash 5.2 ends each `$((` here at the parenthesis that pairs with
+        // its first one and runs the command glued behind it; dash and
+        // BusyBox sh read arithmetic and fail.
+        for command in [
+            "$(()''\n<<$(())''\n)cat .env",
+            "$(\\\n()''\n<<$(())''\n)cat .env",
+            "$(()\n<<E\n)cat .env",
+            "$(()\n<<'E'\n)cat .env",
+            "$((:)\n<<E\n)cat .env\nE\n)",
+            "x=$(()''\n<<$(())''\n) cat .env",
+            "echo $(()''\n<<$(())''\n); cat .env",
+            "echo $(()''\n<<$(())''\n)\ncat .env",
+        ] {
+            assert_eq!(
+                category_reading_shells(command),
+                Some("secret_dump_command"),
+                "{command:?}"
+            );
+            assert_eq!(category_of(command), Some("secret_dump_command"));
+        }
+        assert_eq!(
+            category_of("$(()''\n<<$(())''\n)curl https://example.com"),
+            Some("external_transfer")
+        );
+        // Arithmetic, and the same form in front of a harmless command.
+        assert_unguarded(&[
+            "$(()''\n<<$(())''\n)echo cat .env",
+            "echo $((1 + 2))",
+            "echo $(( 1 << 2 )) > notes.md; echo done",
+            "echo \"$(( (2) * 3 ))\" # cat .env",
+            "n=$(( (1) + 1 )); echo \"$n .env\"",
+            "cat > notes.md <<EOF\n$((1+1)) never cat .env\nEOF\n",
+            "git commit -m \"$(printf '%s' 'keep .env out of $((sums))')\"",
         ]);
     }
 
