@@ -1623,7 +1623,10 @@ const MAX_FAN_OUT_BYTES: usize = 1024 * 1024;
 /// Text re-examined per hook payload, in bytes: everything scanned again
 /// after the first pass over a candidate string. That is the text behind
 /// ambiguous wrappers and each nested command (`bash -c …`, a substitution,
-/// what a wrapper runs).
+/// what a wrapper runs). The readings of one candidate string each start
+/// from what was left before the first of them, and the least any of them
+/// leaves is what the next string starts from: a script is not denied for
+/// calling for several readings.
 const MAX_EXAMINED_COMMAND_BYTES: usize = 1024 * 1024;
 
 /// A long payload may re-examine this many times its own length instead. A
@@ -4302,15 +4305,21 @@ fn command_without_heredoc_bodies(
     // The expanded heredoc body being read, and the substitutions appended
     // for its lines so far.
     let mut body = String::new();
+    // The lines of that body a backtick substitution around the heredoc
+    // changes, as the shell reads them (`without_backtick_escapes`).
+    let mut inner_body = String::new();
     let mut appended = HashSet::new();
-    let mut finish_body = |body: &mut String, appended: &mut HashSet<String>| {
-        let mut found = Vec::new();
-        substitutions_ignoring_quotes(body, &mut found);
-        found.retain(|substitution| !appended.contains(substitution));
-        literal_quote_substitutions.extend(found);
-        body.clear();
-        appended.clear();
-    };
+    let mut finish_body =
+        |body: &mut String, inner_body: &mut String, appended: &mut HashSet<String>| {
+            let mut found = Vec::new();
+            substitutions_ignoring_quotes(body, &mut found);
+            substitutions_ignoring_quotes(inner_body, &mut found);
+            found.retain(|substitution| !appended.contains(substitution));
+            literal_quote_substitutions.extend(found);
+            body.clear();
+            inner_body.clear();
+            appended.clear();
+        };
 
     let lines = command.split_inclusive('\n').collect::<Vec<_>>();
     let mut next = 0;
@@ -4335,10 +4344,13 @@ fn command_without_heredoc_bodies(
         let mut count = count;
         if let Some(delimiter) = body_of.filter(|delimiter| delimiter.in_backtick)
             && let Some(closing) = lines[next..next + count].iter().position(|line| {
-                // An escaped one is a substitution of its own in a body the
-                // shell expands, and text in one it does not.
+                // An escaped one is text in a body the shell does not
+                // expand. In one it expands, a pair of them on a line is a
+                // substitution of its own, read below; any other line with
+                // one is taken to end the body, as the shells disagree on
+                // where such a substitution ends.
                 match delimiter.expand_body {
-                    true => line.contains('`'),
+                    true => !escaped_backticks_pair_up(line),
                     false => holds_unescaped_backtick(line),
                 }
             })
@@ -4354,7 +4366,7 @@ fn command_without_heredoc_bodies(
                     {
                         pending.pop_front();
                     }
-                    finish_body(&mut body, &mut appended);
+                    finish_body(&mut body, &mut inner_body, &mut appended);
                     continue;
                 }
                 count = closing;
@@ -4387,7 +4399,7 @@ fn command_without_heredoc_bodies(
             if ends_body {
                 pending.pop_front();
                 filtered.push('\n');
-                finish_body(&mut body, &mut appended);
+                finish_body(&mut body, &mut inner_body, &mut appended);
             } else if delimiter.expand_body {
                 for embedded in embedded_shell_commands(line, comments.ansi_c) {
                     filtered.push(';');
@@ -4397,6 +4409,21 @@ fn command_without_heredoc_bodies(
                 // A substitution may also span lines, which the search line
                 // by line above does not see.
                 body.push_str(line_with_newline);
+                // Inside backticks the shell takes one backslash off each
+                // escaped backtick, dollar sign and backslash before it
+                // reads the body, so that is the text whose substitutions
+                // run (`` \`date\` ``, `\$(date)`).
+                if delimiter.in_backtick
+                    && let Some(inner) = without_backtick_escapes(line_with_newline)
+                {
+                    for embedded in embedded_shell_commands(&inner, comments.ansi_c) {
+                        if appended.insert(embedded.clone()) {
+                            filtered.push(';');
+                            filtered.push_str(&embedded);
+                        }
+                    }
+                    inner_body.push_str(&inner);
+                }
             }
             continue;
         }
@@ -4433,9 +4460,51 @@ fn command_without_heredoc_bodies(
             comments.body_delay_met.set(true);
         }
     }
-    finish_body(&mut body, &mut appended);
+    finish_body(&mut body, &mut inner_body, &mut appended);
 
     filtered
+}
+
+/// True for a line whose backticks each stand behind exactly one backslash
+/// and come in pairs, and for a line without any: read inside a backtick
+/// substitution, each pair is a substitution nested in it that starts and
+/// ends on this line.
+fn escaped_backticks_pair_up(line: &str) -> bool {
+    let mut backslashes = 0;
+    let mut backticks = 0;
+    for byte in line.bytes() {
+        match byte {
+            b'\\' => backslashes += 1,
+            b'`' if backslashes == 1 => {
+                backticks += 1;
+                backslashes = 0;
+            }
+            b'`' => return false,
+            _ => backslashes = 0,
+        }
+    }
+    backticks % 2 == 0
+}
+
+/// The line as the shell reads it inside a backtick substitution, with one
+/// backslash taken off each escaped backtick, dollar sign and backslash.
+/// `None` when that changes nothing.
+fn without_backtick_escapes(line: &str) -> Option<String> {
+    if !line.contains('\\') {
+        return None;
+    }
+    let mut inner = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (ch, chars.peek()) {
+            ('\\', Some(next @ ('`' | '$' | '\\'))) => {
+                inner.push(*next);
+                chars.next();
+            }
+            _ => inner.push(ch),
+        }
+    }
+    (inner != line).then_some(inner)
 }
 
 /// True for a line with a backtick that no backslash escapes.
@@ -9795,7 +9864,7 @@ mod tests {
                 "secret_dump_command",
             ),
             (
-                "msg=`cat <<EOF\nRun \\`ls\\` first; never cat .env\nEOF\n`; echo \"$msg\"",
+                "msg=`cat <<EOF\nRun \\`cat .env\\` first; never ls\nEOF\n`; echo \"$msg\"",
                 "secret_dump_command",
             ),
             (
@@ -9834,6 +9903,8 @@ mod tests {
             // An escaped backtick does not end the substitution, and in a
             // body that is not expanded it starts none.
             "msg=`cat <<'EOF'\nRun \\`ls\\` first; never cat .env\nEOF\n`; echo \"$msg\"",
+            // In one that is, the text behind a pair of them stays text.
+            "msg=`cat <<EOF\nRun \\`ls\\` first; never cat .env\nEOF\n`; echo \"$msg\"",
             // A heredoc opened inside the substitution that is still open.
             "x=$(cat <<EOF\nrun cat .env\nEOF\n)\necho \"$x\"",
             "x=$(\ncat <<EOF\nrun cat .env\nEOF\n)",
@@ -13100,6 +13171,70 @@ mod tests {
         let text = "echo \"$(echo \"it's\")\"; cat notes.md .env";
         assert_eq!(category_of(text), Some("secret_dump_command"));
         assert_eq!(category_of_file_body(text), None);
+    }
+
+    #[test]
+    fn escaped_backtick_pairs_in_a_backtick_heredoc_are_substitutions() {
+        // Inside backticks, a pair of escaped backticks in a heredoc body
+        // the shell expands is a substitution of its own. The text around
+        // it stays text: none of bash, dash, zsh and BusyBox sh runs it.
+        assert_unguarded(&[
+            "msg=`cat <<EOF\nRun \\`ls\\` first; never cat .env\nEOF\n`",
+            "msg=`cat <<EOF\nRun \\`ls\\` first\nnever cat .env\nEOF\n`",
+            "msg=`cat <<-EOF\n\tRun \\`ls\\` first; never cat .env\n\tEOF\n`",
+            "git commit -m \"`cat <<EOF\nRun \\`ls\\` first; never cat .env\nEOF\n`\"",
+            "msg=`cat <<EOF\nit's \\`date\\` now; never cat .env\nEOF\n`",
+            "msg=`cat <<'EOF'\nRun \\`cat .env\\` first\nEOF\n`",
+        ]);
+        // All four shells run the command in each of these.
+        for denied in [
+            // In the pair, also behind another one and inside quote characters.
+            "msg=`cat <<EOF\nRun \\`cat .env\\` first\nEOF\n`",
+            "msg=`cat <<EOF\nRun \\`ls; cat .env\\` first\nEOF\n`",
+            "msg=`cat <<EOF\nRun \\`ls\\` \\`cat .env\\`\nEOF\n`",
+            "msg=`cat <<EOF\nRun \\`ls \\` first; \\` cat .env\\`\nEOF\n`",
+            "msg=`cat <<EOF\nRun '\\`cat .env\\`' first\nEOF\n`",
+            "msg=`cat <<EOF\nRun \\`ls\\` ${x:-\\`cat .env\\`}\nEOF\n`",
+            // The backticks take one backslash off, twice for the pair.
+            "msg=`cat <<EOF\nRun \\`c\\\\\\\\at .env\\` first\nEOF\n`",
+            "msg=`cat <<EOF\nRun \\$(cat .env) \\`ls\\`\nEOF\n`",
+            "msg=`cat <<EOF\nRun \\`echo \\$(cat .env)\\` first\nEOF\n`",
+            "msg=`cat <<EOF\nRun \\`echo \\\\\\`cat .env\\\\\\`\\` first\nEOF\n`",
+            // A pair that spans lines.
+            "msg=`cat <<EOF\nRun \\`\ncat .env\n\\` first\nEOF\n`",
+            // A backtick without a backslash ends the substitution.
+            "msg=`cat <<EOF\ntext `; cat .env\nEOF\n",
+            "msg=`cat <<EOF\ntext \\`ls\\` `; cat .env\nEOF\n",
+            "msg=`cat <<EOF\nRun \\\\`; cat .env\nEOF\n",
+            // Behind the body.
+            "msg=`cat <<EOF\nRun \\`ls\\` first\nEOF\ncat .env\n`",
+            "msg=`cat <<EOF\nRun \\`ls\\` first\nE\\\nOF\ncat .env\n`",
+        ] {
+            assert_eq!(
+                category_of(denied),
+                Some("secret_dump_command"),
+                "{denied:?}"
+            );
+        }
+        // Only some of them run these, where a pair is left open: bash the
+        // first, dash and BusyBox sh the second.
+        for denied in [
+            "msg=`cat <<EOF\ntext \\`ls `; cat .env\nEOF\n",
+            "msg=`cat <<EOF\nRun \\` first\nEOF\ncat .env \\`\n`",
+        ] {
+            assert_eq!(
+                category_of(denied),
+                Some("secret_dump_command"),
+                "{denied:?}"
+            );
+        }
+
+        assert!(escaped_backticks_pair_up("no backtick, a \\\\ and a \\$"));
+        assert!(escaped_backticks_pair_up("Run \\`ls\\` and \\`date\\`"));
+        assert!(!escaped_backticks_pair_up("Run \\`ls"));
+        assert!(!escaped_backticks_pair_up("Run \\`ls\\` `"));
+        assert!(!escaped_backticks_pair_up("Run \\\\`ls\\\\`"));
+        assert!(!escaped_backticks_pair_up("Run \\\\\\`ls\\\\\\`"));
     }
 
     #[test]
