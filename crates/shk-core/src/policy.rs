@@ -269,6 +269,11 @@ pub struct RulesSection {
     pub internal_terms: bool,
     #[serde(default = "default_true")]
     pub ai_context: bool,
+    /// Resolver names in `.env.schema` whose arguments name an entry rather
+    /// than hold the value (`awsSecret`, `pass`, `exec`). Empty trusts none.
+    /// Names are case-sensitive. See [`normalize_trusted_resolvers`].
+    #[serde(default)]
+    pub trusted_resolvers: Vec<String>,
 }
 
 impl Default for RulesSection {
@@ -280,8 +285,76 @@ impl Default for RulesSection {
             env: true,
             internal_terms: false,
             ai_context: true,
+            trusted_resolvers: Vec::new(),
         }
     }
+}
+
+/// One `[rules] trusted_resolvers` list after empty, invalid, reserved and
+/// repeated names have been dropped. `warnings` are the reasons, one per
+/// dropped entry, safe to show: they name the entry, never a secret value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedTrustedResolvers {
+    pub names: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Trim and keep resolver names the schema scanner can match. An empty
+/// string, a name that is not an identifier, a built-in call that already
+/// follows reference rules, and a repeated name are dropped. Surrounding
+/// whitespace is removed; case is kept (`pass` and `Pass` are different).
+pub fn normalize_trusted_resolvers(entries: &[String]) -> NormalizedTrustedResolvers {
+    let mut names = Vec::new();
+    let mut warnings = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let number = idx + 1;
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            warnings.push(format!(
+                "[rules] trusted_resolvers entry {number} is empty and is ignored"
+            ));
+            continue;
+        }
+        if !shk_rules::is_trusted_resolver_name(trimmed) {
+            warnings.push(format!(
+                "[rules] trusted_resolvers entry {number} (`{}`) is not a resolver name and is ignored — use an ASCII letter or `_`, then letters, digits or `_`, at most {} characters, with the exact case of the call",
+                display_resolver_entry(trimmed),
+                shk_rules::TRUSTED_RESOLVER_NAME_MAX_CHARS,
+            ));
+            continue;
+        }
+        if shk_rules::trusted_resolver_name_is_builtin_reference(trimmed) {
+            warnings.push(format!(
+                "[rules] trusted_resolvers entry {number} (`{trimmed}`) is ignored — `{trimmed}` already follows reference rules, and listing it would hide a literal argument"
+            ));
+            continue;
+        }
+        if names.iter().any(|name| name == trimmed) {
+            warnings.push(format!(
+                "[rules] trusted_resolvers entry {number} (`{trimmed}`) repeats an earlier name and is ignored"
+            ));
+            continue;
+        }
+        names.push(trimmed.to_string());
+    }
+    NormalizedTrustedResolvers { names, warnings }
+}
+
+/// A config entry shown inside a warning. Long values are cut, and
+/// characters that would break the message are replaced.
+fn display_resolver_entry(entry: &str) -> String {
+    let mut shown: String = entry
+        .chars()
+        .take(shk_rules::TRUSTED_RESOLVER_NAME_MAX_CHARS)
+        .map(|ch| match ch {
+            '`' | '\n' | '\r' | '\t' => ' ',
+            _ => ch,
+        })
+        .collect();
+    if entry.chars().count() > shk_rules::TRUSTED_RESOLVER_NAME_MAX_CHARS {
+        shown.push('…');
+    }
+    shown
 }
 
 fn default_true() -> bool {
@@ -797,6 +870,7 @@ impl Policy {
             env: self.rules.env,
             internal_terms: self.rules.internal_terms,
             ai_context: self.rules.ai_context,
+            trusted_resolvers: normalize_trusted_resolvers(&self.rules.trusted_resolvers).names,
         }
     }
 
@@ -1003,6 +1077,9 @@ pii_languages = ["en", "ja"]
 env = true
 internal_terms = false
 ai_context = true
+# .env.schema resolvers whose arguments are entry names, not values.
+# Case-sensitive. Empty reports pass("…"), exec("…"), awsSecret("…").
+trusted_resolvers = []
 
 [thresholds]
 default_fail_on = "medium"
@@ -1119,6 +1196,9 @@ pii_languages = ["en", "ja"]
 env = true
 internal_terms = false
 ai_context = true
+# .env.schema resolvers whose arguments are entry names, not values.
+# Case-sensitive. Empty reports pass("…"), exec("…"), awsSecret("…").
+trusted_resolvers = []
 
 [thresholds]
 default_fail_on = "high"
@@ -1231,6 +1311,7 @@ mod tests {
         assert!(policy.rules.env);
         assert!(policy.rules.ai_context);
         assert_eq!(policy.rules.pii_languages, ["en", "ja"]);
+        assert!(policy.rules.trusted_resolvers.is_empty());
     }
 
     #[test]
@@ -1376,6 +1457,7 @@ format = "dotenv"
         policy.rules.env = false;
         policy.rules.internal_terms = true;
         policy.rules.ai_context = false;
+        policy.rules.trusted_resolvers = vec![" pass ".into(), "awsSecret".into()];
 
         let cfg = policy.rule_engine_config();
         assert!(!cfg.secrets);
@@ -1384,6 +1466,71 @@ format = "dotenv"
         assert!(!cfg.env);
         assert!(cfg.internal_terms);
         assert!(!cfg.ai_context);
+        assert_eq!(cfg.trusted_resolvers, ["pass", "awsSecret"]);
+    }
+
+    #[test]
+    fn trusted_resolvers_default_empty_and_overrides_parse() {
+        let defaulted: Policy = toml::from_str("[rules]\nsecrets = false\n").unwrap();
+        assert!(defaulted.rules.trusted_resolvers.is_empty());
+        assert!(defaulted.rule_engine_config().trusted_resolvers.is_empty());
+
+        let overridden: Policy = toml::from_str(
+            r#"
+[rules]
+trusted_resolvers = [" pass ", "awsSecret", "Pass", "exec"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            overridden.rules.trusted_resolvers,
+            [" pass ", "awsSecret", "Pass", "exec"]
+        );
+        assert_eq!(
+            overridden.rule_engine_config().trusted_resolvers,
+            ["pass", "awsSecret", "Pass", "exec"]
+        );
+        assert!(
+            normalize_trusted_resolvers(&overridden.rules.trusted_resolvers)
+                .warnings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn trusted_resolvers_drop_invalid_entries_with_warnings() {
+        let policy: Policy = toml::from_str(
+            r#"
+[rules]
+trusted_resolvers = ["", "  ", "aws-secret", "op", "fallback", "pass", "pass", "exec()", "awsSecret"]
+"#,
+        )
+        .unwrap();
+        let normalized = normalize_trusted_resolvers(&policy.rules.trusted_resolvers);
+        assert_eq!(normalized.names, ["pass", "awsSecret"]);
+        assert_eq!(normalized.warnings.len(), 7, "{:?}", normalized.warnings);
+        assert!(
+            normalized.warnings[0].contains("entry 1") && normalized.warnings[0].contains("empty")
+        );
+        assert!(
+            normalized.warnings[1].contains("entry 2") && normalized.warnings[1].contains("empty")
+        );
+        assert!(normalized.warnings[2].contains("`aws-secret`"));
+        assert!(
+            normalized.warnings[3].contains("`op`") && normalized.warnings[3].contains("literal")
+        );
+        assert!(normalized.warnings[4].contains("`fallback`"));
+        assert!(normalized.warnings[5].contains("repeats"));
+        assert!(normalized.warnings[6].contains("`exec()`"));
+        let long = "a".repeat(80);
+        let normalized = normalize_trusted_resolvers(&[long.clone()]);
+        assert!(normalized.names.is_empty());
+        assert!(
+            normalized.warnings[0].contains('…'),
+            "{:?}",
+            normalized.warnings
+        );
+        assert!(!normalized.warnings[0].contains(&long));
     }
 
     #[test]

@@ -47,6 +47,12 @@ pub struct RuleEngineConfig {
     pub env: bool,
     pub internal_terms: bool,
     pub ai_context: bool,
+    /// Resolver names in a dotenv schema whose arguments name an entry
+    /// rather than carry the value. Empty trusts none. Names are matched
+    /// exactly, after surrounding whitespace is removed. Built-in calls
+    /// that already follow reference rules (`op`, `env`, `fallback`, …)
+    /// are never treated as members of this list.
+    pub trusted_resolvers: Vec<String>,
 }
 
 impl Default for RuleEngineConfig {
@@ -58,6 +64,7 @@ impl Default for RuleEngineConfig {
             env: true,
             internal_terms: false,
             ai_context: true,
+            trusted_resolvers: Vec::new(),
         }
     }
 }
@@ -1982,7 +1989,8 @@ const MAX_SCHEMA_CALL_LINES: usize = 40;
 /// - An item whose value is a resolver call is judged as the whole call,
 ///   over as many lines as it takes: what a name-keyed rule finds in it is
 ///   dropped when its arguments are references (`op("op://…")`,
-///   `env("VAR")`, `awsSecret("prod/db")`). The item is reported when a
+///   `env("VAR")`, or `awsSecret("prod/db")` when `awsSecret` is listed in
+///   [`RuleEngineConfig::trusted_resolvers`]). The item is reported when a
 ///   literal is among them (`x("a-real-password")`,
 ///   `fallback( awsSecret("prod/db"), "a-real-password")`) or the call is
 ///   never closed, also where the env rule's own first word of the value
@@ -1990,7 +1998,7 @@ const MAX_SCHEMA_CALL_LINES: usize = 40;
 fn apply_schema_declarations(content: &str, cfg: &RuleEngineConfig, matches: &mut Vec<RuleMatch>) {
     let lines = content.lines().collect::<Vec<_>>();
     let calls = (0..lines.len())
-        .map(|index| schema_item_call(&lines, index))
+        .map(|index| schema_item_call(&lines, index, &cfg.trusted_resolvers))
         .collect::<Vec<_>>();
     // For each line, the column the text of a reference call ends before:
     // of the call of the item on that line, and of one that runs on from a
@@ -2105,7 +2113,11 @@ struct SchemaCall<'a> {
 /// The item on line `index` (from 0), when its value opens a resolver call.
 /// The call may run over the lines that follow, with comments among them.
 /// `None` for a comment and for a value that is not a call.
-fn schema_item_call<'a>(lines: &[&'a str], index: usize) -> Option<SchemaCall<'a>> {
+fn schema_item_call<'a>(
+    lines: &[&'a str],
+    index: usize,
+    trusted: &[String],
+) -> Option<SchemaCall<'a>> {
     let item = lines[index].trim_start();
     if item.starts_with('#') {
         return None;
@@ -2133,7 +2145,7 @@ fn schema_item_call<'a>(lines: &[&'a str], index: usize) -> Option<SchemaCall<'a
             // Nothing may follow the call except a comment.
             let tail = text[text_end..].trim_start();
             let reference = (tail.is_empty() || tail.starts_with('#'))
-                && resolver_call_is_reference(call.trim(), 0, key);
+                && resolver_call_is_reference(call.trim(), 0, key, trusted);
             return Some(SchemaCall {
                 key,
                 reference,
@@ -2232,64 +2244,30 @@ fn is_filler_placeholder(value: &str) -> bool {
 /// stack, and it is reported instead.
 const MAX_RESOLVER_CALL_DEPTH: usize = 8;
 
-/// Varlock functions whose arguments say what to look up or how to make a
-/// value, and are not the value: the resolvers of its plugins
-/// (`awsSecret("prod/db-password")`), and built-in functions that take a
-/// command, a setting or another variable (`exec`, `jsonKey`, `randomHex`).
-/// A function that is not listed keeps the stricter rule below, as do `op`,
-/// `varlock`, `env` and `ref`, whose references have a shape of their own,
-/// and the functions that pass an argument on as the value (`fallback`,
-/// `concat`, `if`, `remap`). Names are case-sensitive, as in Varlock.
-const SCHEMA_LOOKUP_RESOLVERS: &[&str] = &[
-    // Plugins.
-    "akeyless",
-    "awsParam",
-    "awsSecret",
-    "azureAppConfig",
-    "azureAppConfigBulk",
-    "azureSecret",
-    "bitwarden",
-    "bwp",
-    "dashlane",
-    "doppler",
-    "dopplerBulk",
-    "gsm",
-    "infisical",
-    "infisicalBulk",
-    "k8sConfigMap",
-    "k8sConfigMapBulk",
-    "k8sSecret",
-    "k8sSecretBulk",
-    "keeper",
-    "keychain",
-    "kp",
-    "kpBulk",
-    "opLoadEnvironment",
-    "pass",
-    "passBulk",
-    "passbolt",
-    "passboltBulk",
-    "passboltCustomFieldsObj",
-    "protonPass",
-    "vaultSecret",
-    "vaultToken",
-    // Built in. `eq`, `not`, `and` and `or` give a condition, not a value.
-    "and",
-    "domainFromUrl",
-    "eq",
-    "exec",
-    "forEnv",
-    "inferFromPrefix",
-    "isEmpty",
-    "jsonKey",
-    "not",
-    "or",
-    "randomHex",
-    "randomNum",
-    "randomString",
-    "randomUuid",
-    "regex",
-];
+/// Longest name `[rules] trusted_resolvers` accepts. Varlock's own resolver
+/// names are shorter (`passboltCustomFieldsObj`); a longer word is rejected
+/// rather than trusted.
+pub const TRUSTED_RESOLVER_NAME_MAX_CHARS: usize = 64;
+
+/// Built-in calls whose arguments stay under the reference rules below even
+/// when a project lists the name. Treating every argument as a lookup would
+/// hide a literal (`op("…")`, `fallback("…")`, `cache("…")`,
+/// `generateOtp("…")`).
+pub fn trusted_resolver_name_is_builtin_reference(name: &str) -> bool {
+    matches!(
+        name,
+        "cache"
+            | "concat"
+            | "env"
+            | "fallback"
+            | "generateOtp"
+            | "if"
+            | "op"
+            | "ref"
+            | "remap"
+            | "varlock"
+    )
+}
 
 /// The quotes of a resolver argument. A backtick string holds a command
 /// (``exec(`op read "op://…"`)``).
@@ -2308,11 +2286,14 @@ const RESOLVER_SETTINGS: &[(&str, &[&str])] = &[
 /// passed to `env` or `ref`, another variable (`$NAME`), a setting
 /// (`allowMissing=true`, `ttl="1h"`), nothing (`undefined`, `""`), or a
 /// nested call of the same kind. A call with no arguments (`plugin()`)
-/// carries no value, and neither do the arguments of a function in
-/// `SCHEMA_LOOKUP_RESOLVERS`. A quoted literal is a value when `op` or a
-/// function that is not listed wraps it (`op("correct-horse-battery-staple")`,
-/// `x("…")`), and so is a bare number or switch (`x(2024)`, `x(true)`).
-fn resolver_call_is_reference(call: &str, depth: usize, key: &str) -> bool {
+/// carries no value. The arguments of a name in `trusted` are entry names
+/// and settings, not the value (`pass("work/smtp")`, `exec(…)`), except for
+/// the built-in calls in [`trusted_resolver_name_is_builtin_reference`],
+/// which keep the stricter rule. A quoted literal is a value when `op` or a
+/// function that is not trusted wraps it
+/// (`op("correct-horse-battery-staple")`, `x("…")`), and so is a bare number
+/// or switch (`x(2024)`, `x(true)`). Names are case-sensitive, as in Varlock.
+fn resolver_call_is_reference(call: &str, depth: usize, key: &str, trusted: &[String]) -> bool {
     if depth > MAX_RESOLVER_CALL_DEPTH {
         return false;
     }
@@ -2337,8 +2318,8 @@ fn resolver_call_is_reference(call: &str, depth: usize, key: &str) -> bool {
         }
         // `varlock(prompt)` asks for the value when it is needed.
         "varlock" if inner == "prompt" => true,
-        _ if SCHEMA_LOOKUP_RESOLVERS.contains(&name) => {
-            args.all(|arg| lookup_arg_is_reference(arg, depth, key))
+        _ if name_is_trusted_resolver(name, trusted) => {
+            args.all(|arg| lookup_arg_is_reference(arg, depth, key, trusted))
         }
         _ => {
             let settings = RESOLVER_SETTINGS
@@ -2357,10 +2338,18 @@ fn resolver_call_is_reference(call: &str, depth: usize, key: &str) -> bool {
                 let named = arg
                     .split_once('=')
                     .is_some_and(|(setting, _)| settings.contains(&setting.trim_end()));
-                named || resolver_arg_is_reference(arg, depth, key, passes_on)
+                named || resolver_arg_is_reference(arg, depth, key, passes_on, trusted)
             })
         }
     }
+}
+
+/// True when `name` is an explicit lookup resolver. A built-in reference
+/// call is never one, so listing `op` or `fallback` cannot hide a literal.
+fn name_is_trusted_resolver(name: &str, trusted: &[String]) -> bool {
+    is_trusted_resolver_name(name)
+        && !trusted_resolver_name_is_builtin_reference(name)
+        && trusted.iter().any(|entry| entry.trim() == name)
 }
 
 /// Varlock functions that hand one of their arguments on as the value. A
@@ -2377,11 +2366,11 @@ fn is_instance_id(arg: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
-/// An argument of a function in `SCHEMA_LOOKUP_RESOLVERS`: a name, a path, a
-/// setting or a command, taken as written. A call among the arguments still
-/// has to be a reference itself, except `concat`, which builds the name
+/// An argument of a trusted resolver: a name, a path, a setting or a
+/// command, taken as written. A call among the arguments still has to be a
+/// reference itself, except `concat`, which builds the name
 /// (`awsSecret(concat("app/", $APP_ENV, "/api-key"))`).
-fn lookup_arg_is_reference(arg: &str, depth: usize, key: &str) -> bool {
+fn lookup_arg_is_reference(arg: &str, depth: usize, key: &str, trusted: &[String]) -> bool {
     if arg.starts_with(RESOLVER_QUOTES) || !arg.contains('(') {
         return true;
     }
@@ -2392,22 +2381,29 @@ fn lookup_arg_is_reference(arg: &str, depth: usize, key: &str) -> bool {
     match concat_parts {
         Some(parts) if depth < MAX_RESOLVER_CALL_DEPTH => parts
             .into_iter()
-            .all(|part| lookup_arg_is_reference(part.trim(), depth + 1, key)),
-        _ => resolver_call_is_reference(arg, depth + 1, key),
+            .all(|part| lookup_arg_is_reference(part.trim(), depth + 1, key, trusted)),
+        _ => resolver_call_is_reference(arg, depth + 1, key, trusted),
     }
 }
 
 /// `passes_on`: the function is one of `SCHEMA_PASS_ON_FUNCTIONS`, for the
 /// item named `key`.
-fn resolver_arg_is_reference(arg: &str, depth: usize, key: &str, passes_on: bool) -> bool {
-    // A setting (`allowMissing=true`, `production=awsSecret("prod/key")`):
-    // what counts is its value.
+fn resolver_arg_is_reference(
+    arg: &str,
+    depth: usize,
+    key: &str,
+    passes_on: bool,
+    trusted: &[String],
+) -> bool {
+    // A setting (`allowMissing=true`, `production=op("op://…")`):
+    // what counts is its value. A nested resolver is a reference only when
+    // that call is one.
     let (arg, setting) = match arg.split_once('=') {
         Some((name, value)) if is_resolver_name(name.trim_end()) => (value.trim_start(), true),
         _ => (arg, false),
     };
     if arg.contains('(') && !arg.starts_with(RESOLVER_QUOTES) {
-        return resolver_call_is_reference(arg, depth + 1, key);
+        return resolver_call_is_reference(arg, depth + 1, key, trusted);
     }
     // `$NAME`: another variable of the schema.
     if arg.strip_prefix('$').is_some_and(is_env_var_name) {
@@ -2472,6 +2468,13 @@ fn is_resolver_name(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A name `[rules] trusted_resolvers` can accept: the same shape as a call
+/// in a schema, and no longer than [`TRUSTED_RESOLVER_NAME_MAX_CHARS`].
+/// Case is significant (`pass` is not `Pass`).
+pub fn is_trusted_resolver_name(name: &str) -> bool {
+    is_resolver_name(name) && name.chars().count() <= TRUSTED_RESOLVER_NAME_MAX_CHARS
 }
 
 fn is_env_var_name(name: &str) -> bool {
@@ -4531,8 +4534,25 @@ jobs:
         assert_eq!(&content[ranges[1].clone()], block);
     }
 
+    fn cfg_trusting(names: &[&str]) -> RuleEngineConfig {
+        RuleEngineConfig {
+            trusted_resolvers: names.iter().map(|name| (*name).to_string()).collect(),
+            ..RuleEngineConfig::default()
+        }
+    }
+
+    fn env_lines(text: &str, cfg: &RuleEngineConfig) -> Vec<usize> {
+        scan_content(text, ".env.schema", cfg)
+            .iter()
+            .filter(|found| found.rule_id == "env.sensitive_assignment")
+            .map(|found| found.line)
+            .collect()
+    }
+
     /// `@placeholder=` lines padded the way Varlock's documentation pads
-    /// them, and values that are resolver calls.
+    /// them, and resolver calls whose arguments are shaped references.
+    /// Plugin and lookup resolvers are not in here: with an empty
+    /// `trusted_resolvers` they are findings.
     fn varlock_schema() -> String {
         // not real credentials: key prefixes padded with zeros
         let zeros = |prefix: &str, count: usize| format!("{prefix}{}", "0".repeat(count));
@@ -4548,23 +4568,10 @@ jobs:
             format!("# @placeholder={}", zeros("ghp_", 36)),
             "GITHUB_TOKEN=varlock(\"local:Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZg==\")".to_string(),
             "DB_PASSWORD=yourPreferredPlugin()".to_string(),
-            // Resolvers of other plugins, and built-in functions.
-            "DB_PASSWORD=awsSecret(\"prod/db-password\")".to_string(),
-            "API_TOKEN=infisical(\"API_TOKEN\")".to_string(),
-            "VAULT_API_KEY=vaultSecret(\"secret/data/app#api_key\")".to_string(),
-            "SMTP_PASSWORD=pass(\"work/smtp\")".to_string(),
-            "GCP_API_KEY=gsm(api-key, projectId=demo)".to_string(),
             "SESSION_SECRET=ref(\"OTHER_SECRET\")".to_string(),
             "SIGNING_SECRET=ref(OTHER_SECRET)".to_string(),
-            "AWS_SESSION_TOKEN=jsonKey($CREDENTIALS, \"SessionToken\")".to_string(),
-            "CLI_API_KEY=exec(`my-secrets-cli get api-key --format=json`)".to_string(),
-            "CSRF_SECRET=cache(randomHex(32))".to_string(),
-            "BACKUP_TOKEN=fallback(awsSecret(\"prod/token\"), $LEGACY_TOKEN)".to_string(),
-            // A parenthesis in the comment behind a call, and a command in
-            // backticks that holds a comma and parentheses.
+            // A parenthesis in the comment behind a call.
             "API_KEY=op(\"op://dev/stripe/key\") # rotated monthly (see wiki)".to_string(),
-            "DEPLOY_TOKEN=exec(`vault-cli get deploy,token (prod)`)".to_string(),
-            "WEBHOOK_SECRET=awsSecret(\"prod/hook\") # @type=string(startsWith=whsec_)".to_string(),
             // A blank line above an item, and items without a value.
             String::new(),
             "SESSION_SECRET=op(\"op://vault/item/field\")".to_string(),
@@ -4575,52 +4582,27 @@ jobs:
             // Names with spaces, settings, conditions and empty defaults.
             "DB_PASSWORD=op(\"op://Private/My Database/password\")".to_string(),
             "DB_PASSWORD=op(\"op://dev/db/password\", allowMissing=true)".to_string(),
-            "SESSION_SECRET=cache(randomHex(32), ttl=\"1h\")".to_string(),
             "TOTP_TOKEN=generateOtp($TOTP_SEED, digits=8)".to_string(),
             "API_KEY=varlock(prompt)".to_string(),
-            "API_KEY=if(eq($APP_ENV, \"production\"), awsSecret(\"prod/key\"), awsSecret(\"dev/key\"))"
-                .to_string(),
-            "API_KEY=fallback(awsSecret(\"prod/key\"), undefined)".to_string(),
-            "API_KEY=fallback(infisical(allowMissing=true), \"\")".to_string(),
-            "API_KEY=awsSecret(concat(\"app/\", $APP_ENV, \"/api-key\"))".to_string(),
-            "API_KEY=remap($APP_ENV, production=awsSecret(\"prod/key\"), dev=awsSecret(\"dev/key\"))"
-                .to_string(),
-            // A call over several lines.
-            "API_KEY=awsSecret(".to_string(),
-            "  \"prod/api-key\",".to_string(),
-            "  region=\"us-east-1\"".to_string(),
-            ")".to_string(),
-            // Rules that take what follows the name for the key.
-            "API_KEY=yourPreferredPlugin()".to_string(),
-            "DOTENV_PRIVATE_KEY=awsSecret(\"prod/dotenv-key\")".to_string(),
-            // Comments inside a call, with a parenthesis and an apostrophe.
+            "API_KEY=fallback(op(\"op://dev/key\"), undefined)".to_string(),
+            "API_KEY=fallback(env(\"A_KEY\"), \"\")".to_string(),
+            // A call over several lines, with comments among them.
             "API_KEY=fallback(".to_string(),
-            "  awsSecret(\"prod/key\"), # primary (see wiki)".to_string(),
+            "  op(\"op://dev/key\"), # primary (see wiki)".to_string(),
             "  # don't rotate by hand".to_string(),
             "  $LEGACY_KEY".to_string(),
             ")".to_string(),
-            // A setting on a line of its own that reads like a key.
-            "STRIPE_KEY=keychain(".to_string(),
-            "  service=\"stripe\",".to_string(),
-            "  api_key=\"some-reference-name-here\"".to_string(),
-            ")".to_string(),
-            // A 1Password instance id, and settings that hold a name.
+            // Rules that take what follows the name for the key.
+            "API_KEY=yourPreferredPlugin()".to_string(),
+            "DOTENV_PRIVATE_KEY=op(\"op://dev/dotenv/key\")".to_string(),
+            // A 1Password instance id.
             "XYZ_API_KEY=op(dev, op://api-creds-dev/xyz/api-key)".to_string(),
-            "SHARED_TOKEN=cache(exec(`fetch-org-token.sh`), ttl=\"1d\", key=\"org-auth-token\")"
-                .to_string(),
-            "SESSION_SECRET=cache(randomHex(32), ttl=forever)".to_string(),
-            "TOTP_TOKEN=generateOtp($TOTP_SEED, digits=8, period=60, algorithm=SHA256)"
-                .to_string(),
-            // Numbers and switches that a function of Varlock's hands on,
-            // as short as a plain value that is not reported.
-            "PASSWORD_MIN_LENGTH=if(forEnv(production), 12, 8)".to_string(),
-            "SECRET_ROTATION_ENABLED=if(eq($APP_ENV, \"production\"), true, false)".to_string(),
+            "TOTP_TOKEN=generateOtp($TOTP_SEED, digits=8, period=60, algorithm=SHA256)".to_string(),
+            // Numbers and switches that a function hands on, as short as a
+            // plain value that is not reported.
             "TOKEN_EXPIRY_SECONDS=fallback($TTL, 3600)".to_string(),
             "USE_SECRET_MANAGER=fallback($CI, false)".to_string(),
-            "DB_PASSWORD=fallback(awsSecret(\"prod/db\"), \"1234\")".to_string(),
             "API_TOKEN=remap($APP_ENV, production=\"prod\", dev=\"dev\")".to_string(),
-            // An escaped quote and an apostrophe inside a string.
-            "GREETING_TOKEN=exec(\"echo \\\"don't\\\"\")".to_string(),
             // A placeholder behind the item it belongs to.
             format!(
                 "STRIPE_SECRET_KEY=op(\"op://dev/stripe/key\") # @placeholder={}",
@@ -4629,6 +4611,72 @@ jobs:
         ]
         .join("\n")
     }
+
+    /// Plugin and lookup resolvers. Empty `trusted_resolvers` reports each
+    /// of these; naming the resolver quiets it.
+    fn registered_resolver_schema() -> String {
+        [
+            "DB_PASSWORD=awsSecret(\"prod/db-password\")".to_string(),
+            "API_TOKEN=infisical(\"API_TOKEN\")".to_string(),
+            "VAULT_API_KEY=vaultSecret(\"secret/data/app#api_key\")".to_string(),
+            "SMTP_PASSWORD=pass(\"work/smtp\")".to_string(),
+            "DB_PASSWORD=exec(\"echo secret\")".to_string(),
+            "GCP_API_KEY=gsm(api-key, projectId=demo)".to_string(),
+            "AWS_SESSION_TOKEN=jsonKey($CREDENTIALS, \"SessionToken\")".to_string(),
+            "CLI_API_KEY=exec(`my-secrets-cli get api-key --format=json`)".to_string(),
+            "CSRF_SECRET=cache(randomHex(32))".to_string(),
+            "BACKUP_TOKEN=fallback(awsSecret(\"prod/token\"), $LEGACY_TOKEN)".to_string(),
+            "DEPLOY_TOKEN=exec(`vault-cli get deploy,token (prod)`)".to_string(),
+            "WEBHOOK_SECRET=awsSecret(\"prod/hook\") # @type=string(startsWith=whsec_)".to_string(),
+            "SESSION_SECRET=cache(randomHex(32), ttl=\"1h\")".to_string(),
+            "API_KEY=if(eq($APP_ENV, \"production\"), awsSecret(\"prod/key\"), awsSecret(\"dev/key\"))"
+                .to_string(),
+            "API_KEY=fallback(awsSecret(\"prod/key\"), undefined)".to_string(),
+            "API_KEY=fallback(infisical(allowMissing=true), \"\")".to_string(),
+            "API_KEY=awsSecret(concat(\"app/\", $APP_ENV, \"/api-key\"))".to_string(),
+            "API_KEY=remap($APP_ENV, production=awsSecret(\"prod/key\"), dev=awsSecret(\"dev/key\"))"
+                .to_string(),
+            "API_KEY=awsSecret(".to_string(),
+            "  \"prod/api-key\",".to_string(),
+            "  region=\"us-east-1\"".to_string(),
+            ")".to_string(),
+            "DOTENV_PRIVATE_KEY=awsSecret(\"prod/dotenv-key\")".to_string(),
+            "API_KEY=fallback(".to_string(),
+            "  awsSecret(\"prod/key\"), # primary (see wiki)".to_string(),
+            "  # don't rotate by hand".to_string(),
+            "  $LEGACY_KEY".to_string(),
+            ")".to_string(),
+            "STRIPE_KEY=keychain(".to_string(),
+            "  service=\"stripe\",".to_string(),
+            "  api_key=\"some-reference-name-here\"".to_string(),
+            ")".to_string(),
+            "SHARED_TOKEN=cache(exec(`fetch-org-token.sh`), ttl=\"1d\", key=\"org-auth-token\")"
+                .to_string(),
+            "SESSION_SECRET=cache(randomHex(32), ttl=forever)".to_string(),
+            "PASSWORD_MIN_LENGTH=if(forEnv(production), 12, 8)".to_string(),
+            "SECRET_ROTATION_ENABLED=if(eq($APP_ENV, \"production\"), true, false)".to_string(),
+            "DB_PASSWORD=fallback(awsSecret(\"prod/db\"), \"1234\")".to_string(),
+            "GREETING_TOKEN=exec(\"echo \\\"don't\\\"\")".to_string(),
+            // No argument is still not a value, trusted or not.
+            "DB_PASSWORD=pass()".to_string(),
+            "DB_PASSWORD=exec()".to_string(),
+        ]
+        .join("\n")
+    }
+
+    const REGISTERED_RESOLVERS: &[&str] = &[
+        "awsSecret",
+        "eq",
+        "exec",
+        "forEnv",
+        "gsm",
+        "infisical",
+        "jsonKey",
+        "keychain",
+        "pass",
+        "randomHex",
+        "vaultSecret",
+    ];
 
     #[test]
     fn dotenv_schema_placeholders_and_resolver_calls_are_not_findings() {
@@ -4644,6 +4692,126 @@ jobs:
         }
         let m = scan_content(&schema.replace('\n', "\r\n"), ".env.schema", &cfg);
         assert!(m.is_empty(), "{m:?}");
+    }
+
+    #[test]
+    fn dotenv_schema_untrusted_resolvers_are_sensitive_assignments() {
+        let cfg = RuleEngineConfig::default();
+        assert!(cfg.trusted_resolvers.is_empty());
+        let schema = registered_resolver_schema();
+        let lines = env_lines(&schema, &cfg);
+        // Every item except the two no-argument calls, which carry no value.
+        // The multiline calls report the line they start on.
+        assert!(
+            lines.len() > 10,
+            "expected plugin resolvers to be findings, got {lines:?}"
+        );
+        for text in [
+            "DB_PASSWORD=pass(\"actual-password\")\n",
+            "DB_PASSWORD=exec(\"echo secret\")\n",
+            "DB_PASSWORD=awsSecret(\"prod/db-password\")\n",
+            "API_TOKEN=infisical(\"API_TOKEN\")\n",
+            "SMTP_PASSWORD=pass(\"work/smtp\")\n",
+            "CSRF_SECRET=cache(randomHex(32))\n",
+            "API_KEY=awsSecret(concat(\"app/\", $APP_ENV, \"/api-key\"))\n",
+            "PASSWORD_MIN_LENGTH=if(forEnv(production), 12, 8)\n",
+            "DB_PASSWORD=Pass(\"actual-password\")\n",
+            "DB_PASSWORD=awssecret(\"prod/db-password\")\n",
+        ] {
+            assert_eq!(env_lines(text, &cfg), vec![1], "{text}");
+        }
+        // A call with no arguments, and a name that is not sensitive.
+        for text in [
+            "DB_PASSWORD=pass()\n",
+            "DB_PASSWORD=exec()\n",
+            "APP_ENV=awsSecret(\"prod/db-password\")\n",
+            "APP_NAME=pass(\"actual-password\")\n",
+        ] {
+            assert!(env_lines(text, &cfg).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn dotenv_schema_trusted_resolvers_allow_only_named_calls() {
+        let cfg = cfg_trusting(REGISTERED_RESOLVERS);
+        let schema = registered_resolver_schema();
+        let m = scan_content(&schema, ".env.schema", &cfg);
+        assert!(m.is_empty(), "{m:?}");
+        let m = scan_content(&schema.replace('\n', "\r\n"), ".env.schema", &cfg);
+        assert!(m.is_empty(), "{m:?}");
+
+        // Surrounding whitespace in the config is ignored; case is not.
+        let spaced = cfg_trusting(&[" pass ", "exec"]);
+        assert!(env_lines("DB_PASSWORD=pass(\"actual-password\")\n", &spaced).is_empty());
+        assert!(env_lines("DB_PASSWORD=exec(\"echo secret\")\n", &spaced).is_empty());
+        assert_eq!(
+            env_lines("DB_PASSWORD=Pass(\"actual-password\")\n", &spaced),
+            vec![1]
+        );
+        // A resolver that was not named stays a finding.
+        for text in [
+            "DB_PASSWORD=awsSecret(\"prod/db-password\")\n",
+            "DB_PASSWORD=gsm(\"api-key\")\n",
+            "API_TOKEN=infisical(\"API_TOKEN\")\n",
+            "DB_PASSWORD=someOtherPlugin(\"actual-password\")\n",
+        ] {
+            assert_eq!(env_lines(text, &spaced), vec![1], "{text}");
+        }
+
+        // A literal beside a trusted resolver, a nested call that is not
+        // trusted, and text after the call stay findings.
+        let passphrase = "correct-horse-battery-staple";
+        for text in [
+            format!("DB_PASSWORD=fallback(awsSecret(\"prod/db\"), \"{passphrase}\")\n"),
+            format!("DB_PASSWORD=awsSecret(x(\"{passphrase}\"))\n"),
+            format!("DB_PASSWORD=awsSecret(\"prod/db\") {passphrase}\n"),
+            format!("DB_PASSWORD=awssecret(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=pass(\"{passphrase}\") extra\n"),
+        ] {
+            assert_eq!(env_lines(&text, &cfg), vec![1], "{text}");
+        }
+    }
+
+    #[test]
+    fn dotenv_schema_builtin_reference_calls_ignore_the_allowlist() {
+        let cfg = cfg_trusting(&[
+            "op",
+            "env",
+            "ref",
+            "varlock",
+            "fallback",
+            "concat",
+            "if",
+            "remap",
+            "cache",
+            "generateOtp",
+        ]);
+        let passphrase = "correct-horse-battery-staple";
+        for text in [
+            format!("DB_PASSWORD=op(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=env(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=ref(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=varlock(\"local:{passphrase}\")\n"),
+            format!("DB_PASSWORD=fallback(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=concat(\"{passphrase}\", $SUFFIX)\n"),
+            format!("DB_PASSWORD=cache(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=generateOtp(\"{passphrase}\")\n"),
+            format!("DB_PASSWORD=if(true, \"{passphrase}\", $OTHER)\n"),
+            format!("DB_PASSWORD=remap($APP_ENV, production=\"{passphrase}\")\n"),
+        ] {
+            assert_eq!(env_lines(&text, &cfg), vec![1], "{text}");
+        }
+        // The same names still accept a shaped reference.
+        for text in [
+            "DB_PASSWORD=op(\"op://dev/db/password\")\n",
+            "DB_PASSWORD=env(\"DB_PASSWORD\")\n",
+            "DB_PASSWORD=varlock(prompt)\n",
+            "DB_PASSWORD=fallback($OTHER, env(\"DB_PASSWORD\"))\n",
+            "DB_PASSWORD=generateOtp($TOTP_SEED, digits=8)\n",
+            "DB_PASSWORD=cache($OTHER, ttl=\"1h\")\n",
+        ] {
+            assert!(env_lines(text, &cfg).is_empty(), "{text}");
+        }
     }
 
     #[test]
@@ -4753,8 +4921,8 @@ jobs:
             format!("DB_PASSWORD=varlock(\"local:{passphrase}\")\n"),
             format!("DB_PASSWORD=op(\"op://dev/db/password\", \"{passphrase}\")\n"),
             "DB_PASSWORD=random(12345678)\n".to_string(),
-            // A function that is not listed, and a literal that a listed one
-            // does not cover.
+            // A function that is not trusted, and a literal that a trusted
+            // one does not cover.
             format!("DB_PASSWORD=someOtherPlugin(\"{passphrase}\")\n"),
             format!("DB_PASSWORD=awssecret(\"{passphrase}\")\n"),
             format!("DB_PASSWORD=fallback(awsSecret(\"prod/db\"), \"{passphrase}\")\n"),
