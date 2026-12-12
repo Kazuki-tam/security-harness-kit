@@ -3141,6 +3141,11 @@ struct CommandScan<'a> {
     /// written. Its backslashes are close to, but not exactly, what the
     /// shell would hand to the wrapped command.
     reassembled: Cell<bool>,
+    /// The next scan reads text its caller has been charged for once more:
+    /// with the substitutions held (`expansions::hold_substitutions`), or
+    /// with the backslashes off its expansions
+    /// (`expansions::live_expansions`).
+    repeat_pass: Cell<bool>,
     /// Set for the scans of `detect_shell_readings`: text this scan comes
     /// upon that is a command of its own (`bash -c "…"`, a heredoc fed to a
     /// shell) is read as each shell reads it as well.
@@ -3193,6 +3198,7 @@ impl<'a> CommandScan<'a> {
             clean_segments: RefCell::default(),
             shared_clean: None,
             reassembled: Cell::new(false),
+            repeat_pass: Cell::new(false),
             shell_readings: None,
         }
     }
@@ -3224,7 +3230,14 @@ impl<'a> CommandScan<'a> {
     fn detect_reassembled(&self, text: &str, depth: usize) -> Option<ActionGuardMatch> {
         let outer = self.reassembled.replace(true);
         let matched = detect_command(text, self, depth, false)
-            .or_else(|| self.detect_shell_readings(text, depth));
+            .or_else(|| self.detect_shell_readings(text, depth))
+            .or_else(|| {
+                // The shell that runs the text expands what the one outside
+                // was kept from: the same text once more, read that way.
+                let live = expansions::live_expansions(text)?;
+                self.repeat_pass.set(true);
+                detect_command(&live, self, depth, false)
+            });
         self.reassembled.set(outer);
         matched
     }
@@ -3403,6 +3416,46 @@ impl<'a> CommandScan<'a> {
         None
     }
 
+    /// Scans the commands an expansion may make of the command word of
+    /// `segment` (`expansions::expanded_commands`): `$(echo cat .env)` runs
+    /// `cat .env`, `${x:-curl} URL` runs `curl URL` when `x` is not set.
+    /// Each word of the text an expansion adds may be the command, as
+    /// behind a wrapper whose options are not known; a shallow pass gives
+    /// each of them one pass instead of fanning out again.
+    fn detect_expanded_command(
+        &self,
+        segment: &str,
+        depth: usize,
+        shallow: bool,
+    ) -> Option<ActionGuardMatch> {
+        let Ok(expanded) = expansions::expanded_commands(segment, self.comments.ansi_c) else {
+            return Some(nested_too_deep());
+        };
+        for (text, starts) in &expanded {
+            let matched = if shallow {
+                if starts.len() > MAX_AMBIGUOUS_COMMAND_STARTS {
+                    return Some(too_many_words_after_wrapper());
+                }
+                starts
+                    .iter()
+                    .find_map(|start| detect_command(&text[*start..], self, depth, true))
+            } else {
+                let starts = starts
+                    .iter()
+                    .map(|start| {
+                        let word = text[*start..].split(' ').next().unwrap_or_default();
+                        (*start, word)
+                    })
+                    .collect::<Vec<_>>();
+                self.detect_wrapped(&[], text, &starts, depth, false)
+            };
+            if matched.is_some() {
+                return matched;
+            }
+        }
+        None
+    }
+
     /// Skips the wrappers a plainly written command starts with (`time nice
     /// nohup make …`), each of which runs exactly the command after it.
     /// Returns where in `base` the command behind them starts and the depth
@@ -3505,8 +3558,23 @@ impl<'a> CommandScan<'a> {
 /// Characters that make a word list more than bare words: quoting, escapes,
 /// expansions, redirections and operators change which word is the command,
 /// and comments and line breaks change where it ends.
-const SHELL_SPECIAL_CHARS: [char; 14] = [
-    '\'', '"', '\\', '`', '$', '<', '>', ';', '|', '&', '(', ')', '#', '\n',
+const SHELL_SPECIAL_CHARS: [char; 15] = [
+    '\'',
+    '"',
+    '\\',
+    '`',
+    '$',
+    '<',
+    '>',
+    ';',
+    '|',
+    '&',
+    '(',
+    ')',
+    '#',
+    '\n',
+    // A held substitution is one.
+    expansions::HELD_OPEN,
 ];
 
 /// True when `text` is bare lower-case words with one space between them, so
@@ -3762,16 +3830,19 @@ fn detect_command(
     depth: usize,
     shallow: bool,
 ) -> Option<ActionGuardMatch> {
+    let repeat_pass = scan.repeat_pass.replace(false);
     if depth >= MAX_NESTED_COMMAND_DEPTH {
         return Some(nested_too_deep());
     }
-    // Only the first pass over a candidate string is free.
-    if depth > 0 && !scan.budget.charge_examined(command.len()) {
+    // Only the first pass over a candidate string is free, and one that
+    // reads text again its caller was charged for (`repeat_pass`).
+    if depth > 0 && !repeat_pass && !scan.budget.charge_examined(command.len()) {
         return Some(too_many_words_after_wrapper());
     }
     let policy = scan.policy;
     if policy.compound_allow.matches_bash || policy.deny.matches_bash {
-        let normalized_whole = normalize_shell(command);
+        // A held substitution is matched as it was written.
+        let normalized_whole = normalize_shell(&expansions::written(command));
         let whole_action = format!("Bash({normalized_whole})");
         let action = normalize_action_pattern(&whole_action);
         if policy.compound_allow.matches(&action, scan.budget) {
@@ -3910,6 +3981,17 @@ fn detect_command(
     for body in &substitutions {
         if let Some(matched) = scan.detect_additional(body, depth + 1) {
             return Some(matched);
+        }
+    }
+    // The splitter cuts a command at the parentheses of a substitution, so
+    // no scan above has read the command a substitution stands in together
+    // with it. With every substitution held as one word they do.
+    if scan.unwrap_prefixes {
+        let comments = scan.comments.mode != CommentMode::Ignored;
+        let held = expansions::hold_substitutions(command, scan.comments.ansi_c, comments);
+        if let Some(held) = held {
+            scan.repeat_pass.set(true);
+            return scan.detect_additional(&held, depth);
         }
     }
     None
@@ -4063,7 +4145,8 @@ fn detect_segment(
         // text it denotes, so both forms of the segment are matched. Each
         // form is normalised once for both lists.
         let typed = (raw_segment != segment).then_some(raw_segment);
-        let segment_action = normalized_bash_action(&segment);
+        // A held substitution is matched as it was written.
+        let segment_action = normalized_bash_action(&expansions::written(&segment));
         let typed_action = typed.map(normalized_bash_action);
         let allowed = |action: &String| policy.allow.matches(action, scan.budget);
         if allowed(&segment_action)
@@ -4109,6 +4192,15 @@ fn detect_segment(
         let matched = scan.detect_wrapped(&[], &normalized, &starts, depth + 1, shallow);
         if matched.is_some() {
             return matched;
+        }
+        // So does a command word that an expansion puts together: the
+        // default of `${x:-…}`, what `echo` or `printf` prints in a
+        // substitution.
+        if expansions::may_expand(&normalized) {
+            let matched = scan.detect_expanded_command(&normalized, depth + 1, shallow);
+            if matched.is_some() {
+                return matched;
+            }
         }
     }
     for variant in &variants {
@@ -8132,6 +8224,903 @@ fn closing_parentheses_of(chars: &[(usize, char)]) -> Vec<Option<usize>> {
     closing
 }
 
+/// Shell words read through their expansions: what the text of a command
+/// says about a path or a command that only exists once the shell has
+/// expanded a word.
+///
+/// The text is all there is to go by, so a word is read as the shell leaves
+/// it when no variable is set: `${x:-word}`, `${x-word}`, `${x:=word}` and
+/// `${x=word}` stand for `word`, `${x:+word}` for `word` and for nothing,
+/// and every other expansion for nothing (`.env$c` is `.env`). A value or
+/// a substitution that stands directly in front of the dot a file name
+/// starts with is taken to be the stem of the name instead (`$stage.env`
+/// names `prod.env`, not `.env`); a default is written out, stem and all.
+/// What a command substitution runs is read by the caller. What it prints
+/// is known as far as its text shows it: the arguments of `echo` and
+/// `printf`, and the body of a heredoc.
+///
+/// What a variable holds, and what any other program prints, is not known
+/// here.
+///
+/// The segment splitter cuts a command at every unquoted parenthesis, so
+/// the command a `$(…)` stands in never reaches the segment scans in one
+/// piece (`cat $(echo .env)` is `cat $` and `echo .env` to them).
+/// `hold_substitutions` writes each substitution as one word no reader
+/// cuts or matches: its text, a private-use character for every byte,
+/// between `HELD_OPEN` and `HELD_CLOSE`. A scan of that text reads the
+/// commands around the substitutions; this module reads such a word as the
+/// substitution it holds.
+mod expansions {
+    use super::{
+        closing_backtick, command_basename, heredoc_body_end, heredoc_delimiter_word,
+        shell_arithmetic_end, substitution_end,
+    };
+    use std::borrow::Cow;
+    use std::cell::RefCell;
+
+    /// In front of and behind a held substitution.
+    pub(super) const HELD_OPEN: char = '\u{e000}';
+    const HELD_CLOSE: char = '\u{e001}';
+    /// The private-use character that stands for the byte 0.
+    const HELD_BYTES: u32 = 0xe100;
+
+    /// True when `text` may hold an expansion.
+    pub(super) fn may_expand(text: &str) -> bool {
+        text.contains(['$', '`', HELD_OPEN])
+    }
+
+    /// The text a held substitution stands for.
+    fn held_text(held: &str) -> Option<String> {
+        let bytes = held
+            .chars()
+            .map(|ch| u8::try_from(u32::from(ch).checked_sub(HELD_BYTES)?).ok())
+            .collect::<Option<Vec<_>>>()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    /// `text` with every command substitution in it held as one word.
+    /// `None` when it holds none. A `#` at the start of a word starts a
+    /// comment when `comments` says so.
+    pub(super) fn hold_substitutions(text: &str, ansi_c: bool, comments: bool) -> Option<String> {
+        if !text.contains("$(") && !text.contains('`') {
+            return None;
+        }
+        let spans = read(text, ansi_c, comments).spans;
+        let mut held = String::new();
+        let mut from = 0;
+        for (start, end) in spans {
+            if start < from {
+                continue;
+            }
+            held.push_str(&text[from..start]);
+            held.push(HELD_OPEN);
+            held.extend(
+                text[start..end]
+                    .bytes()
+                    .filter_map(|byte| char::from_u32(HELD_BYTES + u32::from(byte))),
+            );
+            held.push(HELD_CLOSE);
+            from = end;
+        }
+        if from == 0 {
+            return None;
+        }
+        held.push_str(&text[from..]);
+        Some(held)
+    }
+
+    /// `text` with the backslash taken off every `$` and backtick that has
+    /// one, when there is any. Text put together from the words of a
+    /// wrapper (`bash -c "cat \${x:-.env}"`, `eval cat \$f`) may still
+    /// carry the backslash that kept the expansion from the shell outside.
+    pub(super) fn live_expansions(text: &str) -> Option<String> {
+        (text.contains("\\$") || text.contains("\\`"))
+            .then(|| text.replace("\\$", "$").replace("\\`", "`"))
+    }
+
+    /// `text` with its held substitutions as they were written.
+    pub(super) fn written(text: &str) -> Cow<'_, str> {
+        if !text.contains(HELD_OPEN) {
+            return Cow::Borrowed(text);
+        }
+        let mut written = String::new();
+        let mut rest = text;
+        while let Some(open) = rest.find(HELD_OPEN) {
+            let behind = &rest[open + HELD_OPEN.len_utf8()..];
+            let held = behind
+                .find(HELD_CLOSE)
+                .and_then(|close| Some((held_text(&behind[..close])?, close)));
+            written.push_str(&rest[..open]);
+            match held {
+                Some((held, close)) => {
+                    written.push_str(&held);
+                    rest = &behind[close + HELD_CLOSE.len_utf8()..];
+                }
+                None => {
+                    written.push(HELD_OPEN);
+                    rest = behind;
+                }
+            }
+        }
+        written.push_str(rest);
+        Cow::Owned(written)
+    }
+
+    /// Substitutions are followed this deep. Text nested deeper is not read.
+    pub(super) const MAX_DEPTH: usize = 16;
+
+    /// Stands for an expansion that is never empty.
+    const FILLER: char = 'x';
+
+    /// Text nested deeper than `MAX_DEPTH`.
+    #[derive(Debug)]
+    pub(super) struct TooDeep;
+
+    /// One part of a shell word, by what the shell makes of it.
+    #[derive(Debug)]
+    pub(super) enum Piece {
+        /// Text that stands for itself, with its quotes and backslashes
+        /// taken off.
+        Text(String),
+        /// A value the text does not show: `$x`, `${x}`, `${x#prefix}`.
+        Value,
+        /// An expansion that is never empty: `$?`, `$$`, `$#`, `${#x}`,
+        /// `$((…))`.
+        Filled,
+        /// `${x:-word}`, `${x-word}`, `${x:=word}`, `${x=word}`, and zsh's
+        /// `${x::=word}`: `word` when `x` is not set.
+        Default { word: Vec<Piece>, quoted: bool },
+        /// `${x:+word}`, `${x+word}`: `word` when `x` is set.
+        Alternate { word: Vec<Piece>, quoted: bool },
+        /// `$(…)` or a backtick substitution: its body.
+        Command { body: String, quoted: bool },
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum Redirection {
+        /// `<file`, `<>file`.
+        Input,
+        /// `>file`, `>>file`, `>|file`, `&>file`.
+        Output,
+        /// A duplicated descriptor or a here-string.
+        Other,
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Word {
+        pub(super) pieces: Vec<Piece>,
+        /// Byte offset behind the word in the text it was read from.
+        pub(super) end: usize,
+        /// The redirection the word is the target of.
+        pub(super) redirection: Option<Redirection>,
+        /// The word is written as `NAME=value`.
+        pub(super) assignment: bool,
+        /// The first word behind a control operator or a line break.
+        pub(super) begins: bool,
+    }
+
+    impl Word {
+        /// True when the word holds an expansion.
+        pub(super) fn expands(&self) -> bool {
+            self.pieces
+                .iter()
+                .any(|piece| !matches!(piece, Piece::Text(_)))
+        }
+
+        /// True when the shell splits what an expansion in the word yields
+        /// into several words: one outside double quotes may hold blanks.
+        fn splits(&self) -> bool {
+            fn any(pieces: &[Piece]) -> bool {
+                pieces.iter().any(|piece| match piece {
+                    Piece::Default { word, quoted } | Piece::Alternate { word, quoted } => {
+                        !quoted || any(word)
+                    }
+                    Piece::Command { quoted, .. } => !quoted,
+                    _ => false,
+                })
+            }
+            any(&self.pieces)
+        }
+
+        /// The word when it holds no expansion.
+        fn literal(&self) -> Option<&str> {
+            match self.pieces.as_slice() {
+                [Piece::Text(text)] => Some(text),
+                _ => None,
+            }
+        }
+
+        /// The word as the shell leaves it when no variable is set, and,
+        /// where it differs, with the text of every `${x:+word}` in it.
+        fn readings(&self) -> Vec<String> {
+            let mut readings = vec![reading(&self.pieces, false)];
+            let with_alternates = reading(&self.pieces, true);
+            if with_alternates != readings[0] {
+                readings.push(with_alternates);
+            }
+            readings
+        }
+    }
+
+    /// True when a path can start behind the last character of `text`.
+    fn name_starts(text: &str) -> bool {
+        text.chars()
+            .next_back()
+            .is_none_or(|last| matches!(last, '/' | '=' | ':' | ','))
+    }
+
+    fn reading(pieces: &[Piece], alternates: bool) -> String {
+        /// `stem`: a value the text does not show stands right in front.
+        fn read(pieces: &[Piece], alternates: bool, out: &mut String, stem: &mut bool) {
+            for piece in pieces {
+                match piece {
+                    Piece::Text(text) => {
+                        // `$stage.env`: the value is the stem of the name.
+                        if *stem && text.starts_with('.') && name_starts(out) {
+                            out.push(FILLER);
+                        }
+                        out.push_str(text);
+                        *stem &= text.is_empty();
+                    }
+                    Piece::Filled => {
+                        out.push(FILLER);
+                        *stem = false;
+                    }
+                    Piece::Default { word, .. } => {
+                        // A default is written out, stem and all: `.env` in
+                        // `$dir${file:-.env}` is the whole name.
+                        let before = out.len();
+                        let mut inner = false;
+                        read(word, alternates, out, &mut inner);
+                        if out.len() > before {
+                            *stem = inner;
+                        }
+                    }
+                    Piece::Alternate { word, .. } if alternates => {
+                        let before = out.len();
+                        let mut inner = false;
+                        read(word, alternates, out, &mut inner);
+                        if out.len() > before {
+                            *stem = inner;
+                        }
+                    }
+                    // Nothing when `x` is not set, and no stem either.
+                    Piece::Alternate { .. } => {}
+                    Piece::Value | Piece::Command { .. } => *stem = true,
+                }
+            }
+        }
+        let mut out = String::new();
+        read(pieces, alternates, &mut out, &mut false);
+        out
+    }
+
+    struct Reader<'c> {
+        text: &'c str,
+        chars: &'c [(usize, char)],
+        ansi_c: bool,
+        /// The byte spans of the command substitutions read so far, bodies
+        /// not included: `$(…)` and backtick substitutions that are closed.
+        spans: RefCell<Vec<(usize, usize)>>,
+    }
+
+    /// Where a run of pieces ends.
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Stop {
+        /// At a blank or an operator.
+        Word,
+        /// At the `}` of a `${…}`.
+        Brace,
+        /// At the closing double quote.
+        DoubleQuote,
+    }
+
+    impl Reader<'_> {
+        fn at(&self, index: usize) -> Option<char> {
+            self.chars.get(index).map(|(_, ch)| *ch)
+        }
+
+        fn byte(&self, index: usize) -> usize {
+            self.chars
+                .get(index)
+                .map_or(self.text.len(), |(offset, _)| *offset)
+        }
+
+        fn slice(&self, start: usize, end: usize) -> &str {
+            &self.text[self.byte(start)..self.byte(end.max(start))]
+        }
+
+        /// Reads pieces from `index` on and returns them with the index of
+        /// the character that ends them, or the length of the text.
+        /// `quoted`: inside double quotes.
+        fn pieces(&self, mut index: usize, stop: Stop, quoted: bool) -> (Vec<Piece>, usize) {
+            fn flush(pieces: &mut Vec<Piece>, text: &mut String) {
+                if !text.is_empty() {
+                    pieces.push(Piece::Text(std::mem::take(text)));
+                }
+            }
+            let mut pieces = Vec::new();
+            let mut text = String::new();
+            while let Some(ch) = self.at(index) {
+                match ch {
+                    '"' if stop == Stop::DoubleQuote => break,
+                    '}' if stop == Stop::Brace => break,
+                    _ if stop == Stop::Word
+                        && (ch.is_whitespace()
+                            || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>')) =>
+                    {
+                        break;
+                    }
+                    '\\' => {
+                        match self.at(index + 1) {
+                            // An escaped line break joins the lines.
+                            Some('\n') => {}
+                            Some(next)
+                                if !quoted || matches!(next, '$' | '`' | '"' | '\\' | '}') =>
+                            {
+                                text.push(next);
+                            }
+                            Some(next) => {
+                                text.push('\\');
+                                text.push(next);
+                            }
+                            None => text.push('\\'),
+                        }
+                        index += 2;
+                    }
+                    '\'' if !quoted => {
+                        index += 1;
+                        while let Some(inner) = self.at(index) {
+                            index += 1;
+                            if inner == '\'' {
+                                break;
+                            }
+                            text.push(inner);
+                        }
+                    }
+                    '"' => {
+                        let (inner, end) = self.pieces(index + 1, Stop::DoubleQuote, true);
+                        flush(&mut pieces, &mut text);
+                        pieces.extend(inner);
+                        index = end + 1;
+                    }
+                    HELD_OPEN => {
+                        let held = (index + 1..self.chars.len())
+                            .find(|close| self.at(*close) == Some(HELD_CLOSE))
+                            .and_then(|close| {
+                                Some((held_text(self.slice(index + 1, close))?, close))
+                            });
+                        let Some((held, close)) = held else {
+                            text.push(ch);
+                            index += 1;
+                            continue;
+                        };
+                        let chars = held.char_indices().collect::<Vec<_>>();
+                        let reader = Reader {
+                            text: &held,
+                            chars: &chars,
+                            ansi_c: self.ansi_c,
+                            spans: RefCell::default(),
+                        };
+                        // The whole of it: a substitution holds no quote
+                        // that would end it.
+                        let (inner, _) = reader.pieces(0, Stop::DoubleQuote, quoted);
+                        flush(&mut pieces, &mut text);
+                        pieces.extend(inner);
+                        index = close + 1;
+                    }
+                    '$' if !quoted && self.ansi_c && self.at(index + 1) == Some('\'') => {
+                        index += 2;
+                        while let Some(inner) = self.at(index) {
+                            index += 1;
+                            match inner {
+                                '\'' => break,
+                                '\\' => {
+                                    text.extend(self.at(index));
+                                    index += 1;
+                                }
+                                _ => text.push(inner),
+                            }
+                        }
+                    }
+                    // `$"…"` is a double-quoted string.
+                    '$' if !quoted && self.at(index + 1) == Some('"') => index += 1,
+                    '$' => {
+                        let (expansion, end) = self.expansion(index, quoted);
+                        if expansion.is_empty() {
+                            text.push('$');
+                        } else {
+                            flush(&mut pieces, &mut text);
+                            pieces.extend(expansion);
+                        }
+                        index = end;
+                    }
+                    '`' => {
+                        let closing = closing_backtick(self.chars, index + 1);
+                        let end = closing.unwrap_or(self.chars.len());
+                        if closing.is_some() {
+                            let span = (self.byte(index), self.byte(end + 1));
+                            self.spans.borrow_mut().push(span);
+                        }
+                        // A backslash in front of a backtick, a dollar sign
+                        // or a backslash is taken off before the body runs.
+                        let mut body = String::new();
+                        let mut inner = self.slice(index + 1, end).chars().peekable();
+                        while let Some(ch) = inner.next() {
+                            match (ch, inner.peek()) {
+                                ('\\', Some(next @ ('`' | '$' | '\\'))) => {
+                                    body.push(*next);
+                                    inner.next();
+                                }
+                                _ => body.push(ch),
+                            }
+                        }
+                        flush(&mut pieces, &mut text);
+                        pieces.push(Piece::Command { body, quoted });
+                        index = end + 1;
+                    }
+                    _ => {
+                        text.push(ch);
+                        index += 1;
+                    }
+                }
+            }
+            flush(&mut pieces, &mut text);
+            (pieces, index.min(self.chars.len()))
+        }
+
+        /// Reads the expansion whose `$` is at `index` and returns its
+        /// pieces with the index behind it. No pieces: the `$` is text.
+        fn expansion(&self, index: usize, quoted: bool) -> (Vec<Piece>, usize) {
+            let length = self.chars.len();
+            if let Some(end) = shell_arithmetic_end(self.chars, index) {
+                let mut pieces = vec![Piece::Filled];
+                // `$((a); (b))` is a substitution that starts with a
+                // subshell; which of the two the shell takes it for is not
+                // worked out.
+                if self.at(index + 1) == Some('(') {
+                    let body = self.slice(index + 2, end.saturating_sub(1)).to_string();
+                    pieces.push(Piece::Command { body, quoted });
+                }
+                return (pieces, end.min(length));
+            }
+            match self.at(index + 1) {
+                Some('(') => {
+                    let end = substitution_end(self.chars, index + 2, self.ansi_c);
+                    let body = self.slice(index + 2, end).to_string();
+                    if self.at(end) == Some(')') {
+                        let span = (self.byte(index), self.byte(end + 1));
+                        self.spans.borrow_mut().push(span);
+                    }
+                    (vec![Piece::Command { body, quoted }], (end + 1).min(length))
+                }
+                Some('{') => self.parameter(index, quoted),
+                Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+                    let mut end = index + 1;
+                    while self
+                        .at(end)
+                        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    {
+                        end += 1;
+                    }
+                    (vec![Piece::Value], end)
+                }
+                Some('?' | '$' | '#') => (vec![Piece::Filled], index + 2),
+                Some(other) if other.is_ascii_digit() || matches!(other, '@' | '*' | '!' | '-') => {
+                    (vec![Piece::Value], index + 2)
+                }
+                _ => (Vec::new(), index + 1),
+            }
+        }
+
+        /// Reads the `${…}` whose `$` is at `index`.
+        fn parameter(&self, index: usize, quoted: bool) -> (Vec<Piece>, usize) {
+            #[derive(Eq, PartialEq)]
+            enum Kind {
+                Default,
+                Alternate,
+                Other,
+            }
+            let name_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+            let mut at = index + 2;
+            // zsh flags: `${(f)x}`.
+            if self.at(at) == Some('(') {
+                while self.at(at).is_some_and(|ch| ch != ')' && ch != '}') {
+                    at += 1;
+                }
+                if self.at(at) == Some(')') {
+                    at += 1;
+                }
+            }
+            if self.at(at) == Some('!') && self.at(at + 1).is_some_and(name_char) {
+                at += 1;
+            }
+            // `${#x}` is a length, `${#}` and `${#:-word}` the parameter `#`.
+            let mut filled = self.at(at) == Some('#')
+                && self
+                    .at(at + 1)
+                    .is_some_and(|next| name_char(next) || matches!(next, '@' | '*'));
+            match self.at(at) {
+                Some(first) if name_char(first) => {
+                    while self.at(at).is_some_and(name_char) {
+                        at += 1;
+                    }
+                }
+                Some('?' | '$' | '#') => {
+                    filled = true;
+                    at += 1;
+                }
+                Some('@' | '*' | '!') => at += 1,
+                Some('-') if self.at(at + 1) == Some('}') => at += 1,
+                // zsh reads `${:-word}` as `word`.
+                _ => {}
+            }
+            if self.at(at) == Some('[') {
+                while self.at(at).is_some_and(|ch| ch != ']' && ch != '}') {
+                    at += 1;
+                }
+                if self.at(at) == Some(']') {
+                    at += 1;
+                }
+            }
+            let (kind, start) = match (self.at(at), self.at(at + 1), self.at(at + 2)) {
+                (Some(':'), Some(':'), Some('=')) => (Kind::Default, at + 3),
+                (Some(':'), Some('-' | '='), _) => (Kind::Default, at + 2),
+                (Some(':'), Some('+'), _) => (Kind::Alternate, at + 2),
+                (Some('-' | '='), _, _) => (Kind::Default, at + 1),
+                (Some('+'), _, _) => (Kind::Alternate, at + 1),
+                _ => (Kind::Other, at),
+            };
+            let (word, end) = self.pieces(start, Stop::Brace, quoted);
+            let end = (end + 1).min(self.chars.len());
+            let piece = match kind {
+                _ if filled => Piece::Filled,
+                Kind::Default => Piece::Default { word, quoted },
+                Kind::Alternate => Piece::Alternate { word, quoted },
+                Kind::Other => Piece::Value,
+            };
+            (vec![piece], end)
+        }
+    }
+
+    /// Splits `text` into the words of its commands. The body of a heredoc
+    /// is left out: it is what a command reads, not a word of it.
+    pub(super) fn words(text: &str, ansi_c: bool) -> Vec<Word> {
+        read(text, ansi_c, false).words
+    }
+
+    /// What `read` finds in a text.
+    struct Read {
+        words: Vec<Word>,
+        /// The byte spans of the command substitutions in the words.
+        spans: Vec<(usize, usize)>,
+        /// The bodies of the heredocs.
+        heredocs: Vec<String>,
+    }
+
+    /// Reads the words of `text`.
+    fn read(text: &str, ansi_c: bool, comments: bool) -> Read {
+        let chars = text.char_indices().collect::<Vec<_>>();
+        let reader = Reader {
+            text,
+            chars: &chars,
+            ansi_c,
+            spans: RefCell::default(),
+        };
+        let mut words = Vec::new();
+        let mut heredocs = Vec::<(String, bool)>::new();
+        let mut bodies = Vec::new();
+        let mut begins = true;
+        let mut redirection = None;
+        let mut index = 0;
+        while let Some(ch) = reader.at(index) {
+            match ch {
+                '\n' => {
+                    index += 1;
+                    for (delimiter, strip_tabs) in heredocs.drain(..) {
+                        let end = heredoc_body_end(&chars, index, &delimiter, strip_tabs);
+                        let body = reader.slice(index, end);
+                        // Without the line of the delimiter.
+                        let body = match end < chars.len() {
+                            true => body.rsplit_once('\n').map_or("", |(body, _)| body),
+                            false => body,
+                        };
+                        bodies.push(body.to_string());
+                        index = end + 1;
+                    }
+                    begins = true;
+                    redirection = None;
+                }
+                _ if ch.is_whitespace() => index += 1,
+                '#' if comments => {
+                    while reader.at(index).is_some_and(|ch| ch != '\n') {
+                        index += 1;
+                    }
+                }
+                // `&>file`.
+                '&' if reader.at(index + 1) == Some('>') => index += 1,
+                ';' | '|' | '&' | '(' | ')' => {
+                    begins = true;
+                    redirection = None;
+                    index += 1;
+                }
+                '<' | '>' => {
+                    let mut end = index;
+                    while matches!(reader.at(end), Some('<' | '>')) {
+                        end += 1;
+                    }
+                    let operator = reader.slice(index, end);
+                    if operator.len() == 1 && reader.at(end) == Some('(') {
+                        // A process substitution: its body is commands.
+                        index = end;
+                    } else if operator == "<<" {
+                        let (delimiter, next) = heredoc_delimiter_word(&chars, end);
+                        heredocs.extend(delimiter);
+                        index = next;
+                    } else {
+                        let duplicates = reader.at(end) == Some('&');
+                        let clobbers = operator == ">" && reader.at(end) == Some('|');
+                        redirection = Some(match operator {
+                            _ if duplicates => Redirection::Other,
+                            "<" | "<>" => Redirection::Input,
+                            _ if operator.starts_with('>') => Redirection::Output,
+                            _ => Redirection::Other,
+                        });
+                        index = end + usize::from(duplicates || clobbers);
+                    }
+                }
+                _ => {
+                    let (pieces, end) = reader.pieces(index, Stop::Word, false);
+                    let written = reader.slice(index, end);
+                    // A number in front of a redirection is its descriptor.
+                    let descriptor = matches!(reader.at(end), Some('<' | '>'))
+                        && written.bytes().all(|byte| byte.is_ascii_digit());
+                    if !descriptor {
+                        let name = written.split('=').next().unwrap_or_default();
+                        let name = name.strip_suffix('+').unwrap_or(name);
+                        words.push(Word {
+                            pieces,
+                            end: reader.byte(end),
+                            redirection: redirection.take(),
+                            assignment: written.contains('=')
+                                && name
+                                    .starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+                                && name
+                                    .chars()
+                                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+                            begins: std::mem::take(&mut begins),
+                        });
+                    }
+                    // A lone quote that ends the text reads nothing.
+                    index = end.max(index + usize::from(end == index));
+                }
+            }
+        }
+        Read {
+            words,
+            spans: reader.spans.into_inner(),
+            heredocs: bodies,
+        }
+    }
+
+    /// True when a word reads as a path that `names` knows.
+    fn reads_as(word: &Word, split: bool, names: &dyn Fn(&str) -> bool) -> bool {
+        word.readings().iter().any(|reading| {
+            names(reading)
+                || ((split || word.splits())
+                    && reading.contains(char::is_whitespace)
+                    && reading.split_whitespace().any(names))
+        })
+    }
+
+    /// True when a word that holds an expansion reads as a path that
+    /// `names` knows.
+    pub(super) fn word_reads_as(word: &Word, names: &dyn Fn(&str) -> bool) -> bool {
+        word.expands() && reads_as(word, false, names)
+    }
+
+    /// The command substitutions in `pieces`, with whether the shell splits
+    /// what each prints into words.
+    fn substitutions<'p>(pieces: &'p [Piece], found: &mut Vec<(&'p str, bool)>) {
+        for piece in pieces {
+            match piece {
+                Piece::Command { body, quoted } => found.push((body, !quoted)),
+                Piece::Default { word, .. } | Piece::Alternate { word, .. } => {
+                    substitutions(word, found);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// True when a command substitution in `word` holds a word that reads
+    /// as a path that `names` knows: whatever prints it there (`echo`, `ls`,
+    /// `find`, `realpath`), the path is what the substitution may stand
+    /// for. Text nested deeper than `MAX_DEPTH` is taken to hold one.
+    /// `heredocs`: the body of a heredoc in the substitution counts as what
+    /// it prints (`cat $(cat <<EOF … EOF)`).
+    pub(super) fn word_runs_text_naming(
+        word: &Word,
+        ansi_c: bool,
+        names: &dyn Fn(&str) -> bool,
+        heredocs: bool,
+    ) -> bool {
+        fn runs(
+            pieces: &[Piece],
+            ansi_c: bool,
+            names: &dyn Fn(&str) -> bool,
+            heredocs: bool,
+            depth: usize,
+        ) -> bool {
+            let mut found = Vec::new();
+            substitutions(pieces, &mut found);
+            found.into_iter().any(|(body, split)| {
+                // Every path the callers look for holds a dot.
+                if !body.contains('.') {
+                    return false;
+                }
+                if depth >= MAX_DEPTH {
+                    return true;
+                }
+                let read = read(body, ansi_c, false);
+                let printed = |text: &String| {
+                    names(text.trim()) || (split && text.split_whitespace().any(names))
+                };
+                (heredocs && read.heredocs.iter().any(printed))
+                    || read.words.iter().any(|word| {
+                        reads_as(word, split, names)
+                            || runs(&word.pieces, ansi_c, names, heredocs, depth + 1)
+                    })
+            })
+        }
+        runs(&word.pieces, ansi_c, names, heredocs, 0)
+    }
+
+    /// The words of each command in `words`: a control operator or a line
+    /// break starts the next one.
+    fn commands(words: &[Word]) -> impl Iterator<Item = &[Word]> {
+        words.chunk_by(|_, next| !next.begins)
+    }
+
+    /// The word that names the command: the first that is neither the
+    /// target of a redirection nor an assignment.
+    pub(super) fn command_word(words: &[Word]) -> Option<&Word> {
+        commands(words)
+            .next()?
+            .iter()
+            .find(|word| word.redirection.is_none() && !word.assignment)
+    }
+
+    /// Words that run the command behind them, in a substitution's body.
+    const PREFIX_WORDS: &[&str] = &[
+        "then", "do", "else", "elif", "if", "while", "until", "{", "!", "time", "command",
+        "builtin", "exec",
+    ];
+
+    /// Commands that print their arguments.
+    const PRINTERS: &[&str] = &["echo", "printf", "print"];
+
+    /// Appends what the commands in `body` print, as far as the text shows
+    /// it: the arguments of `echo` and `printf`, and the body of a heredoc,
+    /// which the command it is handed to (`cat`) prints. All as plain words.
+    fn printed(body: &str, ansi_c: bool, depth: usize, out: &mut String) -> Result<(), TooDeep> {
+        if depth >= MAX_DEPTH {
+            return Err(TooDeep);
+        }
+        let Read {
+            words, heredocs, ..
+        } = read(body, ansi_c, false);
+        for heredoc in &heredocs {
+            out.push(' ');
+            plain_words(heredoc, out);
+        }
+        for command in commands(&words) {
+            let mut arguments = command
+                .iter()
+                .filter(|word| word.redirection.is_none())
+                .skip_while(|word| {
+                    word.assignment
+                        || word
+                            .literal()
+                            .is_some_and(|text| PREFIX_WORDS.contains(&text))
+                });
+            let prints = arguments
+                .next()
+                .and_then(Word::literal)
+                .is_some_and(|name| PRINTERS.contains(&command_basename(name)));
+            if !prints {
+                continue;
+            }
+            for argument in arguments {
+                out.push(' ');
+                command_text(&argument.pieces, true, ansi_c, depth, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends `text` with every character that quotes, separates commands
+    /// or expands as a blank.
+    fn plain_words(text: &str, out: &mut String) {
+        out.extend(text.chars().map(|ch| match ch {
+            '\'' | '"' | '\\' | '`' | '$' | '#' | ';' | '|' | '&' | '(' | ')' | '<' | '>'
+            | HELD_OPEN | HELD_CLOSE => ' ',
+            _ if ch.is_whitespace() => ' ',
+            _ => ch,
+        }));
+    }
+
+    /// Appends `pieces` as the command text the shell makes of them when no
+    /// variable is set: defaults filled in, and a substitution replaced by
+    /// what its commands print (`printed`). The text is plain words
+    /// (`plain_words`). Returns whether an expansion added text.
+    fn command_text(
+        pieces: &[Piece],
+        alternates: bool,
+        ansi_c: bool,
+        depth: usize,
+        out: &mut String,
+    ) -> Result<bool, TooDeep> {
+        let mut added = false;
+        for piece in pieces {
+            match piece {
+                Piece::Text(text) => plain_words(text, out),
+                Piece::Filled => out.push(FILLER),
+                Piece::Value => {}
+                Piece::Alternate { .. } if !alternates => {}
+                Piece::Default { word, .. } | Piece::Alternate { word, .. } => {
+                    let before = out.len();
+                    command_text(word, alternates, ansi_c, depth, out)?;
+                    added |= out[before..].contains(|ch: char| !ch.is_whitespace());
+                }
+                Piece::Command { body, .. } => {
+                    let before = out.len();
+                    printed(body, ansi_c, depth + 1, out)?;
+                    added |= out[before..].contains(|ch: char| !ch.is_whitespace());
+                }
+            }
+        }
+        Ok(added)
+    }
+
+    /// The command texts an expansion in the command word of `segment` may
+    /// make of it, each followed by the rest of the segment, with the byte
+    /// offsets of the words that may be the command: `$(echo cat .env)` is
+    /// `cat .env`, `${x:-curl} -s URL` is `curl -s URL`. Empty when the
+    /// command word is written out or its expansions add no text.
+    pub(super) fn expanded_commands(
+        segment: &str,
+        ansi_c: bool,
+    ) -> Result<Vec<(String, Vec<usize>)>, TooDeep> {
+        let words = words(segment, ansi_c);
+        let Some(command) = command_word(&words).filter(|word| word.expands()) else {
+            return Ok(Vec::new());
+        };
+        let rest = segment[command.end..].trim_start();
+        let mut expanded = Vec::<(String, Vec<usize>)>::new();
+        for alternates in [true, false] {
+            let mut text = String::new();
+            if !command_text(&command.pieces, alternates, ansi_c, 0, &mut text)? {
+                continue;
+            }
+            let mut starts = Vec::new();
+            let mut inside = false;
+            for (offset, ch) in text.char_indices() {
+                if !ch.is_whitespace() && !inside {
+                    starts.push(offset);
+                }
+                inside = !ch.is_whitespace();
+            }
+            text.push(' ');
+            text.push_str(rest);
+            if !expanded.iter().any(|(known, _)| *known == text) {
+                expanded.push((text, starts));
+            }
+        }
+        Ok(expanded)
+    }
+}
+
 /// One policy list with every entry normalised once.
 ///
 /// The entries are indexed by the literal text they start with (everything
@@ -8366,6 +9355,14 @@ fn sensitive_file_access_command(
         && !listed_reader
         && last_dotenv_like(command).is_some()
         && !dotenv_argument_safe_command(cmd, words);
+    // A word may name the file through an expansion as well.
+    if command_typed
+        && expansions::may_expand(command)
+        && command.contains(['.', expansions::HELD_OPEN])
+        && names_secret_through_expansion(command, cmd, words, ansi_c, listed_reader)
+    {
+        return true;
+    }
     // Nearly every command ends here, before its words are read again.
     if !listed_reader && !any_command && !redirection {
         return false;
@@ -8398,6 +9395,87 @@ fn sensitive_file_access_command(
                 .iter()
                 .any(|form| is_secret_path(form) || (word.glob && dotenv_glob_word(form)))
         })
+}
+
+/// True when a word of `command` names a sensitive file once the shell has
+/// expanded it, going by what is written out in the word
+/// (`expansions`): a default (`cat ${x:-.env}`), a name with an expansion
+/// glued to it (`cat .env$c`), or a command substitution that holds the
+/// name (`cat $(echo .env)`, `$(echo cat .env)`).
+///
+/// A word is judged like the same word written out. A listed reader is
+/// denied every secret path, and the files that are secret by what they are
+/// inside a substitution; another command that may not be handed a dotenv
+/// file is denied dotenv files; an input redirection is denied the files
+/// that are secret by what they are, whatever the command. An assignment in
+/// front of a command, or handed to `export` and its like, only stores the
+/// name (`ENV_FILE=${ENV_FILE:-.env}`), and where an output redirection
+/// writes is not a read.
+fn names_secret_through_expansion(
+    command: &str,
+    cmd: &str,
+    words: &[&str],
+    ansi_c: bool,
+    listed_reader: bool,
+) -> bool {
+    use expansions::{Redirection, word_reads_as, word_runs_text_naming};
+
+    fn forms(text: &str, names: impl Fn(&str) -> bool) -> bool {
+        brace_expansions(text)
+            .iter()
+            .any(|form| names(form) || (form.contains(['*', '?', '[']) && dotenv_glob_word(form)))
+    }
+    // The value of `--option=VALUE` and of `if=VALUE` counts.
+    fn with_value(text: &str, names: impl Fn(&str) -> bool + Copy) -> bool {
+        let value = text.rsplit_once('=').map(|(_, value)| value);
+        [Some(text), value]
+            .into_iter()
+            .flatten()
+            .any(|candidate| forms(candidate, names))
+    }
+    let secret = |text: &str| with_value(text, is_secret_path);
+    let dotenv = |text: &str| with_value(text, is_dotenv_path);
+    let always_secret = |text: &str| forms(text, is_always_secret_path);
+
+    let parsed = expansions::words(command, ansi_c);
+    let safe = !listed_reader && dotenv_argument_safe_command(cmd, words);
+    let assigns = ASSIGNMENT_BUILTINS.contains(&cmd);
+    // Still in front of the word that names the command.
+    let mut prefix = true;
+    for word in &parsed {
+        let stored = word.redirection.is_none() && word.assignment && (prefix || assigns);
+        let names_command = word.redirection.is_none() && !word.assignment && prefix;
+        prefix &= !names_command;
+        if !word.expands() {
+            continue;
+        }
+        match word.redirection {
+            Some(Redirection::Input) => {
+                if word_reads_as(word, &always_secret)
+                    || word_runs_text_naming(word, ansi_c, &always_secret, true)
+                {
+                    return true;
+                }
+                continue;
+            }
+            Some(_) if !listed_reader => continue,
+            _ => {}
+        }
+        let named = if listed_reader {
+            !names_command
+                && (word_reads_as(word, &secret)
+                    || word_runs_text_naming(word, ansi_c, &always_secret, true))
+        } else {
+            !safe
+                && !stored
+                && (word_reads_as(word, &dotenv)
+                    || word_runs_text_naming(word, ansi_c, &dotenv, false))
+        };
+        if named {
+            return true;
+        }
+    }
+    false
 }
 
 /// True when the word at `index` is where an output redirection writes
@@ -17740,5 +18818,363 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn defaults_that_name_a_secret_file_are_denied() {
+        // The shell reads `${x:-word}` as `word` when `x` is not set, and a
+        // dotenv file written there is read like one written out.
+        assert_categories(&[
+            ("cat ${x:-.env}", "secret_dump_command"),
+            ("cat ${x-.env}", "secret_dump_command"),
+            ("cat ${x:=.env}", "secret_dump_command"),
+            ("cat ${x=.env}", "secret_dump_command"),
+            ("cat \"${x:-.env}\"", "secret_dump_command"),
+            ("cat ${x:- .env}", "secret_dump_command"),
+            ("cat ${x:-${y:-.env}}", "secret_dump_command"),
+            ("cat ${x:-.env.local}", "secret_dump_command"),
+            ("cat ${x:-secrets.json}", "secret_dump_command"),
+            ("grep KEY ${x:-.env}", "secret_dump_command"),
+            ("FOO=1 head -n 1 ${ENV_FILE:-.env}", "secret_dump_command"),
+            // `${x:+word}` is `word` when `x` is set.
+            ("x=1; cat ${x:+.env}", "secret_dump_command"),
+            ("x=1; cat ${x+.env}", "secret_dump_command"),
+            // zsh only: an assignment in passing, and a default without a
+            // name.
+            ("cat ${x::=.env}", "secret_dump_command"),
+            ("cat ${:-.env}", "secret_dump_command"),
+            // A value in front does not make the default another name.
+            ("cat $dir${file:-.env}", "secret_dump_command"),
+            ("cat ${a:-}${b:-.env}", "secret_dump_command"),
+            // Where the file is redirected from, whatever reads it.
+            ("cat < ${x:-.env}", "secret_dump_command"),
+            ("wc -l <${x:-.env}", "secret_dump_command"),
+            (
+                "while read l; do echo $l; done < ${x:-.env}",
+                "secret_dump_command",
+            ),
+            // A command that is denied the file written out is denied it
+            // as a default as well.
+            (
+                "docker compose --env-file ${ENV_FILE:-.env} up",
+                "secret_dump_command",
+            ),
+            (
+                "node --env-file=${ENV_FILE:-.env} app.js",
+                "secret_dump_command",
+            ),
+            ("cp .env.example ${target:-.env}", "secret_dump_command"),
+            ("source ${ENV_FILE:-.env}", "secret_dump_command"),
+        ]);
+        assert_unguarded(&[
+            // Commands that only pass the name on, or look at the file
+            // without reading it.
+            "echo ${x:-.env}",
+            "ENV_FILE=${ENV_FILE:-.env}; echo \"$ENV_FILE\"",
+            "ENV_FILE=${ENV_FILE:-.env} npm start",
+            "export ENV_FILE=${ENV_FILE:-.env}",
+            ": ${ENV_FILE:=.env}",
+            "test -f \"${ENV_FILE:-.env}\" && echo present",
+            "ls -la ${x:-.env}",
+            "chmod 600 ${ENV_FILE:-.env}",
+            "dotenvx run -f ${ENV_FILE:-.env} -- node app.js",
+            "echo hi > ${x:-.env}",
+            // Other files.
+            "cat ${x:-.env.example}",
+            "cat ${x:-notes.txt}",
+            "cat ${STAGE:-dev}.env",
+            "cp .env.example ${x:-.env.sample}",
+            "docker run --env-file ${ENV_FILE:-.env.example} img",
+            // `${x:?word}` prints `word` and stops; quotes keep the text.
+            "cat ${x:?.env}",
+            "cat '${x:-.env}'",
+            "python3 -c \"print('${x:-.env}')\"",
+        ]);
+    }
+
+    #[test]
+    fn expansions_glued_to_a_secret_file_name_are_denied() {
+        // An expansion that is empty leaves the name that is written.
+        assert_categories(&[
+            ("cat .env$c", "secret_dump_command"),
+            ("cat .env${c}", "secret_dump_command"),
+            ("cat .env${x:-}", "secret_dump_command"),
+            ("cat \".env$c\"", "secret_dump_command"),
+            ("cat ./.env$c", "secret_dump_command"),
+            ("cat config/.env$c", "secret_dump_command"),
+            ("cat .env$(true)", "secret_dump_command"),
+            ("cat .env$@", "secret_dump_command"),
+            ("cat .env$1", "secret_dump_command"),
+            ("cat .env${x#y}", "secret_dump_command"),
+            ("cat .env${x/a/b}", "secret_dump_command"),
+            ("head -1 .env$c", "secret_dump_command"),
+            ("cat <.env$c", "secret_dump_command"),
+            // Inside the name, and the name in two parts.
+            ("cat .en${c}v", "secret_dump_command"),
+            ("cat .e$c''nv", "secret_dump_command"),
+            ("cat .e${x:-n}v", "secret_dump_command"),
+            ("cat ${x:-.}env", "secret_dump_command"),
+            ("cat .${x:-env}", "secret_dump_command"),
+            // An empty default in front is no stem for the name.
+            ("cat ${x:-}.env", "secret_dump_command"),
+        ]);
+        assert_unguarded(&[
+            "cat notes.txt$c",
+            "echo .env$c",
+            "printf '%s\\n' .env${x:-}",
+            // Never empty, so the name is another one.
+            "cat .env$((0))",
+            "cat .env$?",
+            "cat ${#x}.env",
+            // A value in front of the dot is taken to be the stem of the
+            // name: `prod.env` is no dotenv file to the guard.
+            "cat $STAGE.env",
+            "cat ${STAGE}.env",
+            "cat config/$STAGE.env",
+            "docker compose --env-file $STAGE.env up",
+            "cat .env$c.example",
+        ]);
+    }
+
+    #[test]
+    fn substitutions_that_print_a_secret_file_name_are_denied() {
+        // Whatever prints the name inside the substitution, the command
+        // around it is handed that file.
+        assert_categories(&[
+            ("cat $(echo .env)", "secret_dump_command"),
+            ("cat `echo .env`", "secret_dump_command"),
+            ("cat \"$(echo .env)\"", "secret_dump_command"),
+            ("cat $(echo .env) | head", "secret_dump_command"),
+            ("grep SECRET $(echo .env)", "secret_dump_command"),
+            ("cat $(ls .env)", "secret_dump_command"),
+            ("cat $(find . -name .env)", "secret_dump_command"),
+            // What an unquoted substitution prints is split into words.
+            ("cat $(echo 'x .env')", "secret_dump_command"),
+            ("cat $(echo $(echo .env))", "secret_dump_command"),
+            ("cat $(echo ${x:-.env})", "secret_dump_command"),
+            ("cat ${x:-$(echo .env)}", "secret_dump_command"),
+            ("cat < $(echo .env)", "secret_dump_command"),
+            ("tr a b < $(echo .env)", "secret_dump_command"),
+            // The body of a heredoc is what its command prints.
+            ("cat $(cat <<EOF\n.env\nEOF\n)", "secret_dump_command"),
+            // A command that is denied the file written out.
+            (
+                "docker compose --env-file $(echo .env) up",
+                "secret_dump_command",
+            ),
+            ("git commit -m \"$(echo .env)\"", "secret_dump_command"),
+        ]);
+        assert_unguarded(&[
+            "echo $(echo .env)",
+            "ls $(echo .env)",
+            "test -f $(echo .env) && echo yes",
+            "x=$(echo .env)",
+            "cat $(echo notes.txt)",
+            "tr a b < $(echo notes.txt)",
+            "cat $(git ls-files | head -1)",
+            "wc -l $(git ls-files)",
+            "head -n 5 \"$(ls -t *.log | head -1)\"",
+            // One quoted word that holds the name is no file name.
+            "git commit -m \"$(echo 'never cat .env')\"",
+            "git commit -m \"$(printf 'fix: %s' 'load .env')\"",
+            // A message written as a heredoc is not read for names.
+            "git commit -m \"$(cat <<'EOF'\nfix .env loading\n\nnever cat .env in CI\nEOF\n)\"",
+            "echo \"$(echo cat .env)\"",
+        ]);
+    }
+
+    #[test]
+    fn commands_printed_by_a_substitution_are_scanned() {
+        // The shell runs what the substitution prints. `echo` and `printf`
+        // print their arguments, a heredoc is printed by its command.
+        assert_categories(&[
+            ("$(echo cat .env)", "secret_dump_command"),
+            ("`echo cat .env`", "secret_dump_command"),
+            (
+                "$(case x in x) echo \"cat .env\";; esac)",
+                "secret_dump_command",
+            ),
+            ("$(printf \"%s \" cat; echo .env)", "secret_dump_command"),
+            ("$(printf '%s %s' cat .env)", "secret_dump_command"),
+            ("$(echo \"cat\" \".env\")", "secret_dump_command"),
+            ("$(echo -n cat .env)", "secret_dump_command"),
+            ("$(/bin/echo cat .env)", "secret_dump_command"),
+            ("$(true && echo cat .env)", "secret_dump_command"),
+            ("$(echo $(echo cat .env))", "secret_dump_command"),
+            ("$(echo ${x:-cat .env})", "secret_dump_command"),
+            ("$(tr a a <<< \"cat .env\")", "secret_dump_command"),
+            ("$(cat <<EOF\ncat .env\nEOF\n)", "secret_dump_command"),
+            // Part of the command name, and the command without its file.
+            ("c$(echo at .env)", "secret_dump_command"),
+            ("$(echo cat) $(echo .env)", "secret_dump_command"),
+            ("`echo cat` .env", "secret_dump_command"),
+            // Wherever a command may stand.
+            ("if $(echo cat .env); then :; fi", "secret_dump_command"),
+            ("true && $(echo cat .env)", "secret_dump_command"),
+            ("x=1 $(echo cat .env)", "secret_dump_command"),
+            ("{ $(echo cat .env); }", "secret_dump_command"),
+            ("echo hi | $(echo cat .env)", "secret_dump_command"),
+            ("time $(echo cat .env)", "secret_dump_command"),
+            ("eval \"$(echo cat .env)\"", "secret_dump_command"),
+            ("sh -c \"$(echo cat .env)\"", "secret_dump_command"),
+            // Denied although the quotes make one word of it, which names
+            // no command: the guard does not tell the two apart here.
+            ("\"$(echo cat .env)\"", "secret_dump_command"),
+            // Every category, not only file reads.
+            ("$(echo curl) https://example.com", "external_transfer"),
+            (
+                "$(cat <<EOF\ncurl https://example.com\nEOF\n)",
+                "external_transfer",
+            ),
+            ("$(echo rm -rf /)", "destructive_filesystem"),
+            ("$(echo sudo) ls", "privilege_system_change"),
+            // A default at command position is the command.
+            ("${x:-cat .env}", "secret_dump_command"),
+            ("${x:-cat} .env", "secret_dump_command"),
+            ("x=1; ${x:+cat .env}", "secret_dump_command"),
+            ("eval \"${x:-cat .env}\"", "secret_dump_command"),
+            ("${x:-curl} https://example.com", "external_transfer"),
+            ("${SUDO:-sudo} apt-get update", "privilege_system_change"),
+        ]);
+        assert_unguarded(&[
+            "$(echo ls) -la",
+            "$(echo echo hi)",
+            "`echo ls`",
+            "$(cat <<EOF\nls -l\nEOF\n)",
+            "$(which python3) script.py",
+            "$(go env GOPATH)/bin/tool --version",
+            "$(git rev-parse --show-toplevel)/scripts/build.sh",
+            "\"$(dirname \"$0\")/build.sh\" --release",
+            "eval \"$(ssh-agent -s)\"",
+            "eval \"$(direnv hook bash)\"",
+            // An argument of a command that only prints it.
+            "echo $(echo cat .env)",
+            "echo \"$(echo cat .env)\"",
+            "echo '$(echo cat .env)'",
+            "${PYTHON:-python3} -m pytest",
+            "${CC:-gcc} -o app main.c",
+            "${x:-cat notes.txt}",
+            "eval \"${CMD:-ls}\"",
+            "sh -c \"${CMD:-make test}\"",
+        ]);
+    }
+
+    #[test]
+    fn wrapper_text_is_read_with_its_expansions_live() {
+        // The backslash keeps the `$` from the shell outside; the shell
+        // that runs the text expands it.
+        assert_categories(&[
+            ("bash -c \"cat \\${x:-.env}\"", "secret_dump_command"),
+            ("bash -c \"cat .env\\$c\"", "secret_dump_command"),
+            ("bash -c \"cat \\$(echo .env)\"", "secret_dump_command"),
+            ("bash -c \"\\$(echo cat .env)\"", "secret_dump_command"),
+            ("eval cat \\${x:-.env}", "secret_dump_command"),
+            ("eval cat .env\\$c", "secret_dump_command"),
+            ("eval \"\\$(echo cat .env)\"", "secret_dump_command"),
+            ("bash -c 'cat ${x:-.env}'", "secret_dump_command"),
+            ("bash -c 'cat $(echo .env)'", "secret_dump_command"),
+            ("sh -c \"echo \\`cat .en?\\`\"", "secret_dump_command"),
+        ]);
+        assert_unguarded(&[
+            "bash -c \"cat \\${x:-notes.txt}\"",
+            "bash -c \"echo \\$(echo cat .env)\"",
+            "eval echo \\${x:-.env}",
+            "sh -c \"echo \\${x:-.env}\"",
+            "sh -c \"echo costs \\$5 > notes.txt\"",
+            "bash -c \"for f in a b; do echo \\$f; done\"",
+            "bash -c \"x=\\$(date); echo \\$x\"",
+        ]);
+    }
+
+    #[test]
+    fn expanded_commands_follow_the_policy_lists() {
+        let category = |command: &str, config: &ActionGuardConfig| {
+            detect_dangerous_action_with_config(&bash_payload(command), config)
+                .unwrap()
+                .map(|matched| matched.category)
+        };
+        // An allow entry matches the command as it was written.
+        let allowed = ActionGuardConfig {
+            allow: vec![
+                "Bash(cp .env.example *)".into(),
+                "Bash(docker compose --env-file *)".into(),
+                "Bash(cat $(echo .env))".into(),
+            ],
+            ..ActionGuardConfig::default()
+        };
+        assert_eq!(category("cp .env.example ${target:-.env}", &allowed), None);
+        assert_eq!(
+            category("docker compose --env-file ${ENV_FILE:-.env} up", &allowed),
+            None
+        );
+        assert_eq!(category("cat $(echo .env)", &allowed), None);
+        assert_eq!(
+            category("cat ${x:-.env}", &allowed),
+            Some("secret_dump_command")
+        );
+        // It does not cover what a substitution in the command runs.
+        let echo = ActionGuardConfig {
+            allow: vec!["Bash(echo:*)".into()],
+            ..ActionGuardConfig::default()
+        };
+        assert_eq!(category("echo $(echo .env)", &echo), None);
+        assert_eq!(
+            category("echo $(cat ${x:-.env})", &echo),
+            Some("secret_dump_command")
+        );
+        // A deny entry matches the command an expansion makes.
+        let denied = ActionGuardConfig {
+            deny: vec!["Bash(kubectl delete:*)".into()],
+            ..ActionGuardConfig::default()
+        };
+        assert_eq!(
+            category("$(echo kubectl delete pod web)", &denied),
+            Some("custom_policy")
+        );
+        assert_eq!(
+            category("${KUBECTL:-kubectl} delete pod web", &denied),
+            Some("custom_policy")
+        );
+        assert_eq!(category("$(echo kubectl get pods)", &denied), None);
+    }
+
+    #[test]
+    fn substitutions_nested_too_deep_to_read_are_denied() {
+        let nested = |depth: usize, inner: &str| {
+            format!(
+                "cat {}{inner}{}",
+                "$(echo ".repeat(depth),
+                ")".repeat(depth)
+            )
+        };
+        assert_eq!(category_of(&nested(8, ".env")), Some("secret_dump_command"));
+        assert_eq!(category_of(&nested(8, "notes.txt")), None);
+        // Deeper than the guard follows: not read, so not allowed.
+        assert!(category_of(&nested(24, "a.txt")).is_some());
+    }
+
+    #[test]
+    fn what_an_expansion_computes_stays_out_of_reach() {
+        // Not a promise: these read the file and are allowed, because the
+        // name or the command is not written where the guard reads it.
+        // `docs/commands.md` lists them; when one of them is denied, the
+        // list there changes with it.
+        assert_unguarded(&[
+            // A value assigned earlier and expanded later.
+            "x='cat .env'; $x",
+            ": ${x:=.env}; cat $x",
+            "f=.e; cat ${f}nv",
+            // A name that is not written out.
+            "cat $(echo .e)nv",
+            "cat .e$(echo n)v",
+            "cat $(printf '.%s' env)",
+            "cat $(ls -a | grep '^.env$')",
+            // Text made by a program the guard does not know.
+            "$(echo tac .vne | rev)",
+            // A value in front of the dot is taken to be the stem.
+            "cat $c.env",
+            // zsh keeps the default one word; the guard reads `sh -c cat`.
+            "sh -c ${x:-cat .env}",
+        ]);
     }
 }
