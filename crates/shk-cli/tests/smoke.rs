@@ -6863,6 +6863,26 @@ fn doctor_json_reports_env_schema_apart_from_env_files() {
     let clean = report();
     assert_eq!(clean["envSchema"]["name"], ".env.schema");
     assert_eq!(clean["envSchema"]["findingCount"], 0);
+
+    std::fs::write(
+        dir.path().join(".env.schema"),
+        "DB_PASSWORD=pass(\"actual-password\")\n",
+    )
+    .unwrap();
+    assert_eq!(report()["envSchema"]["findingCount"], 1);
+    std::fs::write(
+        dir.path().join("shk.toml"),
+        "[rules]\ntrusted_resolvers = [\"pass\"]\n",
+    )
+    .unwrap();
+    assert_eq!(report()["envSchema"]["findingCount"], 0);
+    std::fs::write(
+        dir.path().join(".env.schema"),
+        "DB_PASSWORD=exec(\"echo secret\")\n",
+    )
+    .unwrap();
+    assert_eq!(report()["envSchema"]["findingCount"], 1);
+    std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     assert!(
         clean["envFiles"]
             .as_array()
@@ -6951,6 +6971,39 @@ fn hook_read_of_env_schema_blocks_real_secrets_at_every_threshold() {
     ] {
         allowed(run(level), "clean schema");
     }
+
+    std::fs::write(
+        dir.path().join(".env.schema"),
+        "DB_PASSWORD=pass(\"actual-password\")\n",
+    )
+    .unwrap();
+    for level in [None, Some("high"), Some("critical")] {
+        blocked(run(level), "untrusted pass()");
+    }
+    std::fs::write(
+        dir.path().join("shk.toml"),
+        "[rules]\ntrusted_resolvers = [\"pass\", \"op\"]\n",
+    )
+    .unwrap();
+    for level in [None, Some("high"), Some("critical")] {
+        allowed(run(level), "trusted pass()");
+    }
+    std::fs::write(
+        dir.path().join(".env.schema"),
+        "DB_PASSWORD=exec(\"echo secret\")\n",
+    )
+    .unwrap();
+    blocked(run(Some("critical")), "exec is not listed");
+    std::fs::write(
+        dir.path().join(".env.schema"),
+        "DB_PASSWORD=op(\"correct-horse-battery-staple\")\n",
+    )
+    .unwrap();
+    blocked(
+        run(Some("critical")),
+        "op literal stays blocked when listed",
+    );
+    std::fs::write(dir.path().join("shk.toml"), "").unwrap();
 
     let key = synthetic_openai_key('z');
     for body in [

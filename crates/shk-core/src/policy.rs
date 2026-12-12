@@ -1495,6 +1495,22 @@ trusted_resolvers = [" pass ", "awsSecret", "Pass", "exec"]
                 .warnings
                 .is_empty()
         );
+
+        let explicit_empty: Policy = toml::from_str("[rules]\ntrusted_resolvers = []\n").unwrap();
+        assert!(explicit_empty.rules.trusted_resolvers.is_empty());
+        assert!(
+            explicit_empty
+                .rule_engine_config()
+                .trusted_resolvers
+                .is_empty()
+        );
+        // A misspelled key is ignored, like any other unknown `[rules]` key,
+        // and the list stays empty so calls stay findings.
+        let misspelled: Policy =
+            toml::from_str("[rules]\ntrusted_resolver = [\"pass\"]\n").unwrap();
+        assert!(misspelled.rules.trusted_resolvers.is_empty());
+        assert!(toml::from_str::<Policy>("[rules]\ntrusted_resolvers = \"pass\"\n").is_err());
+        assert!(toml::from_str::<Policy>("[rules]\ntrusted_resolvers = [1]\n").is_err());
     }
 
     #[test]

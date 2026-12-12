@@ -1,6 +1,6 @@
 ## Read before upgrading
 
-Existing projects: follow [Migrating to deny-by-default credential guards](../migration/deny-by-default.md) for `[action_guard].allow`, the `shk doctor --json` move from `envFiles` to `envSchema`, and why a pre-hook read of `.env.schema` blocks below `--fail-on`.
+Existing projects: follow [Migrating to deny-by-default credential guards](../migration/deny-by-default.md) for `[action_guard].allow`, the `shk doctor --json` move from `envFiles` to `envSchema`, why a pre-hook read of `.env.schema` blocks below `--fail-on`, and `[rules] trusted_resolvers` (empty by default).
 
 ### The action guard denies more commands
 
