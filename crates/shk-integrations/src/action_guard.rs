@@ -7469,6 +7469,18 @@ fn shell_tokens(command: &str) -> Vec<String> {
 /// `ansi_c` only says how `$(…)` bodies are read; `$'…'` strings have been
 /// written out by then where the reading has them (`CommentReading::decoded`).
 fn shell_words_handed_over(command: &str, ansi_c: bool) -> Vec<String> {
+    // A `${` that nothing closes is no expansion a shell goes on from. Read
+    // as one it would take the blanks behind it for its own and make one
+    // word of the rest of the command, so it is read as text then.
+    match shell_words_with_expansions(command, ansi_c, true) {
+        (words, false) => words,
+        (_, true) => shell_words_with_expansions(command, ansi_c, false).0,
+    }
+}
+
+/// The words `shell_words_handed_over` reads, and whether a `${` was left
+/// open at the end. With `braces` off, `${` is text.
+fn shell_words_with_expansions(command: &str, ansi_c: bool, braces: bool) -> (Vec<String>, bool) {
     #[derive(Eq, PartialEq)]
     enum Open {
         DoubleQuote,
@@ -7513,6 +7525,13 @@ fn shell_words_handed_over(command: &str, ansi_c: bool) -> Vec<String> {
                 index += 2;
                 continue;
             }
+            // The shell's process id: its second `$` opens nothing.
+            '$' if at(index + 1) == Some('$') => {
+                word.push_str("$$");
+                started = true;
+                index += 2;
+                continue;
+            }
             '$' | '`' => {
                 started = true;
                 let opens_piece = ch == '`' || matches!(at(index + 1), Some('(' | '['));
@@ -7524,7 +7543,7 @@ fn shell_words_handed_over(command: &str, ansi_c: bool) -> Vec<String> {
                     }
                     pieces_close = false;
                 }
-                if ch == '$' && at(index + 1) == Some('{') {
+                if braces && ch == '$' && at(index + 1) == Some('{') {
                     open.push(Open::Brace);
                     word.push_str("${");
                     index += 2;
@@ -7565,13 +7584,15 @@ fn shell_words_handed_over(command: &str, ansi_c: bool) -> Vec<String> {
                     words.push(std::mem::take(&mut word));
                 }
             }
-            // A redirection starts a word of its own, unless it follows the
-            // number of a file descriptor (`2>`) or goes on an operator.
+            // A redirection starts a word of its own, unless it goes on an
+            // operator or follows the number of a file descriptor (`2>`).
+            // The operator is asked for first: a word is then read through
+            // for digits once, not at every `<` of a run behind a number.
             '<' | '>' if open.is_empty() => {
                 if started
                     && !word.is_empty()
-                    && !word.chars().all(|c| c.is_ascii_digit())
                     && !word.ends_with(['<', '>', '&'])
+                    && !word.chars().all(|c| c.is_ascii_digit())
                 {
                     words.push(std::mem::take(&mut word));
                 }
@@ -7588,7 +7609,7 @@ fn shell_words_handed_over(command: &str, ansi_c: bool) -> Vec<String> {
     if started {
         words.push(word);
     }
-    words
+    (words, open.contains(&Open::Brace))
 }
 
 /// Where the piece ends that starts at `index` with a `$` or a backtick,
@@ -14977,6 +14998,17 @@ mod tests {
                 "env bash -c \"env bash -c \\\"echo \\\\\\\"\\\\\\$(cat .env)\\\\\\\"\\\"\"",
                 "env bash -c \"env bash -c \\\"echo \\\\\\\"\\\\\\$(echo hi)\\\\\\\"\\\"\"",
             ),
+            // The process id in front of a `{` opens no expansion, so the
+            // words behind it are the wrapper's (not in zsh, which takes
+            // `$${` for a syntax error).
+            (
+                "FOO=$${ sh -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "FOO=$${ sh -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "FOO=$${ eval \"echo \\\"\\`cat .env\\`\\\"\" }",
+                "FOO=$${ eval \"echo '\\`cat .env\\`'\" }",
+            ),
         ];
         for (runs, mentions) in cases {
             assert_eq!(category_of(runs), Some("secret_dump_command"), "{runs}");
@@ -15026,7 +15058,14 @@ mod tests {
             ("\"${x:-\\$y}\"", &["${x:-$y}"]),
             ("\"$(echo \"a b\")\" c", &["$(echo \"a b\")", "c"]),
             ("\"`echo \"a b\"`\" c", &["`echo \"a b\"`", "c"]),
-            ("a>b 2>c d<<<e", &["a", ">b", "2>c", "d", "<<<e"]),
+            ("a>b 2>c d<e", &["a", ">b", "2>c", "d", "<e"]),
+            // A here-string, which bash and zsh have.
+            ("a <<<\"b c\"", &["a", "<<<b c"]),
+            // The process id is no `${`, and a `${` that nothing closes is
+            // text: the words behind either are words of their own.
+            ("a=$${ b \"c d\"", &["a=$${", "b", "c d"]),
+            ("a=$${ b } c", &["a=$${", "b", "}", "c"]),
+            ("a=${x:- b \"c d\"", &["a=${x:-", "b", "c d"]),
         ];
         for (command, words) in cases {
             assert_eq!(shell_words_handed_over(command, true), *words, "{command}");
@@ -15179,6 +15218,16 @@ mod tests {
                 assert_eq!(matched.category, "opaque_execution", "{label}");
             }
         }
+        // The words are read in one pass, also where a run of redirections
+        // follows a number that may be a file descriptor's.
+        let numbered = format!("echo \\$ {}{}", "1".repeat(300_000), "<".repeat(300_000));
+        let started = std::time::Instant::now();
+        assert_eq!(shell_words_handed_over(&numbered, true).len(), 3);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < guard_time_limit(),
+            "numbered run took {elapsed:?}"
+        );
     }
 
     #[test]
