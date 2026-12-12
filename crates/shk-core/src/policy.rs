@@ -1523,7 +1523,7 @@ trusted_resolvers = ["", "  ", "aws-secret", "op", "fallback", "pass", "pass", "
         assert!(normalized.warnings[5].contains("repeats"));
         assert!(normalized.warnings[6].contains("`exec()`"));
         let long = "a".repeat(80);
-        let normalized = normalize_trusted_resolvers(&[long.clone()]);
+        let normalized = normalize_trusted_resolvers(std::slice::from_ref(&long));
         assert!(normalized.names.is_empty());
         assert!(
             normalized.warnings[0].contains('…'),
