@@ -3449,7 +3449,15 @@ impl<'a> CommandScan<'a> {
                         (*start, word)
                     })
                     .collect::<Vec<_>>();
-                self.detect_wrapped(&[], text, &starts, depth, false)
+                // What this finds clean goes by the text of the segment
+                // alone, so its own fan-out does not keep the segment from
+                // being remembered as clean. One inside it does.
+                let fan_outs = self.fan_outs.get();
+                let matched = self.detect_wrapped(&[], text, &starts, depth, false);
+                if matched.is_none() && self.fan_outs.get() == fan_outs + 1 {
+                    self.fan_outs.set(fan_outs);
+                }
+                matched
             };
             if matched.is_some() {
                 return matched;
@@ -3988,7 +3996,11 @@ fn detect_command(
     // The splitter cuts a command at the parentheses of a substitution, so
     // no scan above has read the command a substitution stands in together
     // with it. With every substitution held as one word they do.
-    if scan.unwrap_prefixes {
+    // The reader of the release before is there for what that release
+    // denied, which this pass adds nothing to: it leaves out the pass over
+    // the whole text. Inside a segment it makes it like the other readings,
+    // which share what a clean segment was charged.
+    if scan.unwrap_prefixes && !(scan.comments.as_before && depth == 0) {
         let comments = scan.comments.mode != CommentMode::Ignored;
         let held = expansions::hold_substitutions(command, scan.comments.ansi_c, comments);
         if let Some(held) = held {
@@ -8295,7 +8307,7 @@ mod expansions {
         if !text.contains("$(") && !text.contains('`') {
             return None;
         }
-        let spans = read(text, ansi_c, comments).spans;
+        let spans = read(text, ansi_c, comments, false).spans;
         let mut held = String::new();
         let mut from = 0;
         for (start, end) in spans {
@@ -8829,7 +8841,7 @@ mod expansions {
     /// is left out: it is what a command reads, not a word of it. No words
     /// when a `${…}` in the text is nested deeper than `MAX_DEPTH`.
     pub(super) fn words(text: &str, ansi_c: bool) -> Result<Vec<Word>, TooDeep> {
-        let read = read(text, ansi_c, false);
+        let read = read(text, ansi_c, false, false);
         match read.too_deep {
             true => Err(TooDeep),
             false => Ok(read.words),
@@ -8848,8 +8860,9 @@ mod expansions {
         too_deep: bool,
     }
 
-    /// Reads the words of `text`.
-    fn read(text: &str, ansi_c: bool, comments: bool) -> Read {
+    /// Reads the words of `text`. `command_only`: no further than the word
+    /// that names its first command.
+    fn read(text: &str, ansi_c: bool, comments: bool, command_only: bool) -> Read {
         let chars = text.char_indices().collect::<Vec<_>>();
         let reader = Reader {
             text,
@@ -8922,6 +8935,9 @@ mod expansions {
                     }
                 }
                 _ => {
+                    if command_only && begins && !words.is_empty() {
+                        break;
+                    }
                     let (pieces, end) = reader.pieces(index, Stop::Word, false);
                     let written = reader.slice(index, end);
                     // A number in front of a redirection is its descriptor.
@@ -8942,6 +8958,12 @@ mod expansions {
                                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
                             begins: std::mem::take(&mut begins),
                         });
+                        let names_command = words
+                            .last()
+                            .is_some_and(|word| word.redirection.is_none() && !word.assignment);
+                        if command_only && names_command {
+                            break;
+                        }
                     }
                     // A lone quote that ends the text reads nothing.
                     index = end.max(index + usize::from(end == index));
@@ -9010,13 +9032,14 @@ mod expansions {
             found.into_iter().any(|(body, split)| {
                 // Every path the callers look for holds a dot, written
                 // out or spelled by an escape (`$'\x2e'`).
-                if !body.contains('.') && !(ansi_c && body.contains("$'")) {
+                let dotted = body.contains('.') || (ansi_c && body.contains("$'"));
+                if !dotted {
                     return false;
                 }
                 if depth >= MAX_DEPTH {
                     return true;
                 }
-                let read = read(body, ansi_c, false);
+                let read = read(body, ansi_c, false, false);
                 if read.too_deep {
                     return true;
                 }
@@ -9071,7 +9094,7 @@ mod expansions {
             heredocs,
             too_deep,
             ..
-        } = read(body, ansi_c, false);
+        } = read(body, ansi_c, false, false);
         if too_deep {
             return Err(TooDeep);
         }
@@ -9163,7 +9186,14 @@ mod expansions {
         segment: &str,
         ansi_c: bool,
     ) -> Result<Vec<(String, Vec<usize>)>, TooDeep> {
-        let words = words(segment, ansi_c)?;
+        // Only a `${…}` nests too deep to read, and such a segment is read
+        // to its end to find that out. Of any other, the words up to the
+        // one that names the command are all that is needed.
+        let read = read(segment, ansi_c, false, !segment.contains("${"));
+        if read.too_deep {
+            return Err(TooDeep);
+        }
+        let words = read.words;
         let Some(command) = command_word(&words).filter(|word| word.expands()) else {
             return Ok(Vec::new());
         };
@@ -9508,11 +9538,16 @@ fn names_secret_through_expansion(
     let dotenv = |text: &str| with_value(text, is_dotenv_path);
     let always_secret = |text: &str| forms(text, is_always_secret_path);
 
+    let safe = !listed_reader && dotenv_argument_safe_command(cmd, words);
+    // Such a command may be handed any name; only what it reads through an
+    // input redirection counts.
+    if safe && !command.contains('<') {
+        return false;
+    }
     // Nested too deep to read: taken to name one.
     let Ok(parsed) = expansions::words(command, ansi_c) else {
         return true;
     };
-    let safe = !listed_reader && dotenv_argument_safe_command(cmd, words);
     let assigns = ASSIGNMENT_BUILTINS.contains(&cmd);
     // Still in front of the word that names the command.
     let mut prefix = true;
@@ -10587,7 +10622,13 @@ fn environment_dump_command(command: &str, words: &[&str]) -> bool {
 }
 
 fn command_basename(cmd: &str) -> &str {
-    let basename = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+    // One search for each separator: a word may be as long as the command,
+    // and a search for a single character is the fast one.
+    let start = cmd
+        .rfind('/')
+        .max(cmd.rfind('\\'))
+        .map_or(0, |separator| separator + 1);
+    let basename = &cmd[start..];
     // Windows launches `op.cmd` / `npm.cmd` / `gh.ps1` by those names. The
     // command word is already lowercased. One suffix, so `tool.cmd.exe` is
     // not peeled twice.
@@ -19402,5 +19443,23 @@ mod tests {
             category_of(&behind("1 2 3 4 5 6 7 8 cat .env")),
             Some("secret_dump_command")
         );
+    }
+    #[test]
+    fn a_repeated_segment_with_an_expansion_is_scanned_once() {
+        // A command word that an expansion puts together has each of its
+        // words tried as the command. That used to count as a fan-out
+        // behind a wrapper, whose segment is scanned again every time it
+        // comes: several times the work for a long script.
+        let segments_scanned = |unit: &str, count: usize| {
+            let command = unit.replace("{}", &"$(echo \"a;b\") ".repeat(count));
+            let command = command.replace("[]", &"${x:-true} a; ".repeat(count));
+            segment_cost::take();
+            assert_eq!(category_of(&command), None, "{unit}");
+            segment_cost::take()
+        };
+        for unit in ["echo \"{}\"", "[]true"] {
+            let (few, many) = (segments_scanned(unit, 20), segments_scanned(unit, 2_000));
+            assert!(many < few + 20, "{unit}: {many} segments for {few}");
+        }
     }
 }
