@@ -3093,6 +3093,8 @@ type SharedCleanSegments = RefCell<HashMap<String, Vec<(usize, usize)>>>;
 /// (`<<`, which quotes may stand between), on `$'…'` and `$"…"`, and, for
 /// the reader of the release before, on escaped line breaks.
 fn read_alike_by_every_reading(segment: &str) -> bool {
+    // What a held substitution holds is read as well.
+    let segment = expansions::written(segment);
     let bytes = segment.as_bytes();
     !bytes.iter().any(|byte| matches!(byte, b'#' | b'\\'))
         && bytes.iter().filter(|byte| **byte == b'<').count() < 2
@@ -3433,7 +3435,7 @@ impl<'a> CommandScan<'a> {
         };
         for (text, starts) in &expanded {
             let matched = if shallow {
-                if starts.len() > MAX_AMBIGUOUS_COMMAND_STARTS {
+                if starts.len() > MAX_EXAMINED_COMMAND_STARTS {
                     return Some(too_many_words_after_wrapper());
                 }
                 starts
@@ -4144,9 +4146,12 @@ fn detect_segment(
         // Policy entries may spell ANSI-C quoting (`$'…'`) as typed or as the
         // text it denotes, so both forms of the segment are matched. Each
         // form is normalised once for both lists.
-        let typed = (raw_segment != segment).then_some(raw_segment);
-        // A held substitution is matched as it was written.
-        let segment_action = normalized_bash_action(&expansions::written(&segment));
+        // A held substitution is matched, and reported, as it was written.
+        let written = expansions::written(&segment);
+        let typed = (raw_segment != segment).then(|| expansions::written(raw_segment));
+        let typed = typed.as_deref();
+        let canonical = canonical.as_deref().map(expansions::written);
+        let segment_action = normalized_bash_action(&written);
         let typed_action = typed.map(normalized_bash_action);
         let allowed = |action: &String| policy.allow.matches(action, scan.budget);
         if allowed(&segment_action)
@@ -4157,7 +4162,7 @@ fn detect_segment(
         }
         let canonical_action = canonical.as_deref().map(normalized_bash_action);
         let forms = [
-            (Some(segment.as_str()), Some(&segment_action)),
+            (Some(&*written), Some(&segment_action)),
             (canonical.as_deref(), canonical_action.as_ref()),
             (typed, typed_action.as_ref()),
         ];
@@ -8253,10 +8258,10 @@ fn closing_parentheses_of(chars: &[(usize, char)]) -> Vec<Option<usize>> {
 mod expansions {
     use super::{
         closing_backtick, command_basename, heredoc_body_end, heredoc_delimiter_word,
-        shell_arithmetic_end, substitution_end,
+        push_ansi_c_escape, shell_arithmetic_end, substitution_end,
     };
     use std::borrow::Cow;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// In front of and behind a held substitution.
     pub(super) const HELD_OPEN: char = '\u{e000}';
@@ -8267,6 +8272,11 @@ mod expansions {
     /// True when `text` may hold an expansion.
     pub(super) fn may_expand(text: &str) -> bool {
         text.contains(['$', '`', HELD_OPEN])
+    }
+
+    /// True for a character that stands for a byte of a held substitution.
+    fn holds_byte(ch: char) -> bool {
+        (HELD_BYTES..HELD_BYTES + 0x100).contains(&u32::from(ch))
     }
 
     /// The text a held substitution stands for.
@@ -8327,12 +8337,16 @@ mod expansions {
         let mut rest = text;
         while let Some(open) = rest.find(HELD_OPEN) {
             let behind = &rest[open + HELD_OPEN.len_utf8()..];
-            let held = behind
-                .find(HELD_CLOSE)
-                .and_then(|close| Some((held_text(&behind[..close])?, close)));
+            // Only the characters that stand for bytes are looked at: a
+            // stray `HELD_OPEN` costs no search through the text behind it.
+            let close = behind.find(|ch| !holds_byte(ch)).unwrap_or(behind.len());
+            let held = behind[close..]
+                .starts_with(HELD_CLOSE)
+                .then(|| held_text(&behind[..close]))
+                .flatten();
             written.push_str(&rest[..open]);
             match held {
-                Some((held, close)) => {
+                Some(held) => {
                     written.push_str(&held);
                     rest = &behind[close + HELD_CLOSE.len_utf8()..];
                 }
@@ -8346,7 +8360,8 @@ mod expansions {
         Cow::Owned(written)
     }
 
-    /// Substitutions are followed this deep. Text nested deeper is not read.
+    /// Substitutions are followed this deep, and a `${…}` is read this deep
+    /// in others. Text nested deeper is not read.
     pub(super) const MAX_DEPTH: usize = 16;
 
     /// Stands for an expansion that is never empty.
@@ -8502,6 +8517,11 @@ mod expansions {
         /// The byte spans of the command substitutions read so far, bodies
         /// not included: `$(…)` and backtick substitutions that are closed.
         spans: RefCell<Vec<(usize, usize)>>,
+        /// How many `${…}` the text being read is nested in.
+        depth: Cell<usize>,
+        /// A `${…}` nested deeper than `MAX_DEPTH` was left unread, and the
+        /// text behind it with it.
+        too_deep: Cell<bool>,
     }
 
     /// Where a run of pieces ends.
@@ -8585,12 +8605,17 @@ mod expansions {
                         index = end + 1;
                     }
                     HELD_OPEN => {
-                        let held = (index + 1..self.chars.len())
-                            .find(|close| self.at(*close) == Some(HELD_CLOSE))
-                            .and_then(|close| {
-                                Some((held_text(self.slice(index + 1, close))?, close))
-                            });
-                        let Some((held, close)) = held else {
+                        // Only the characters that stand for bytes are
+                        // looked at: a stray `HELD_OPEN` costs no search
+                        // through the text behind it.
+                        let mut close = index + 1;
+                        while self.at(close).is_some_and(holds_byte) {
+                            close += 1;
+                        }
+                        let held = (self.at(close) == Some(HELD_CLOSE))
+                            .then(|| held_text(self.slice(index + 1, close)))
+                            .flatten();
+                        let Some(held) = held else {
                             text.push(ch);
                             index += 1;
                             continue;
@@ -8601,27 +8626,36 @@ mod expansions {
                             chars: &chars,
                             ansi_c: self.ansi_c,
                             spans: RefCell::default(),
+                            depth: Cell::new(self.depth.get()),
+                            too_deep: Cell::new(false),
                         };
                         // The whole of it: a substitution holds no quote
                         // that would end it.
                         let (inner, _) = reader.pieces(0, Stop::DoubleQuote, quoted);
+                        if reader.too_deep.get() {
+                            self.too_deep.set(true);
+                        }
                         flush(&mut pieces, &mut text);
                         pieces.extend(inner);
                         index = close + 1;
                     }
                     '$' if !quoted && self.ansi_c && self.at(index + 1) == Some('\'') => {
-                        index += 2;
-                        while let Some(inner) = self.at(index) {
-                            index += 1;
-                            match inner {
-                                '\'' => break,
-                                '\\' => {
-                                    text.extend(self.at(index));
-                                    index += 1;
-                                }
-                                _ => text.push(inner),
+                        let start = index + 2;
+                        let mut end = start;
+                        while let Some(inner) = self.at(end).filter(|inner| *inner != '\'') {
+                            end += 1 + usize::from(inner == '\\');
+                        }
+                        let end = end.min(self.chars.len());
+                        // The characters its escapes spell: `$'\x2eenv'`
+                        // is `.env`.
+                        let mut inner = self.slice(start, end).char_indices().peekable();
+                        while let Some((_, ch)) = inner.next() {
+                            match ch {
+                                '\\' => push_ansi_c_escape(&mut inner, &mut text),
+                                _ => text.push(ch),
                             }
                         }
+                        index = end + 1;
                     }
                     // `$"…"` is a double-quoted string.
                     '$' if !quoted && self.at(index + 1) == Some('"') => index += 1,
@@ -8771,7 +8805,15 @@ mod expansions {
                 (Some('+'), _, _) => (Kind::Alternate, at + 1),
                 _ => (Kind::Other, at),
             };
+            // Each `${…}` in the word of another is read by a call inside
+            // the call that reads that one.
+            if self.depth.get() >= MAX_DEPTH {
+                self.too_deep.set(true);
+                return (vec![Piece::Value], self.chars.len());
+            }
+            self.depth.set(self.depth.get() + 1);
             let (word, end) = self.pieces(start, Stop::Brace, quoted);
+            self.depth.set(self.depth.get() - 1);
             let end = (end + 1).min(self.chars.len());
             let piece = match kind {
                 _ if filled => Piece::Filled,
@@ -8784,9 +8826,14 @@ mod expansions {
     }
 
     /// Splits `text` into the words of its commands. The body of a heredoc
-    /// is left out: it is what a command reads, not a word of it.
-    pub(super) fn words(text: &str, ansi_c: bool) -> Vec<Word> {
-        read(text, ansi_c, false).words
+    /// is left out: it is what a command reads, not a word of it. No words
+    /// when a `${…}` in the text is nested deeper than `MAX_DEPTH`.
+    pub(super) fn words(text: &str, ansi_c: bool) -> Result<Vec<Word>, TooDeep> {
+        let read = read(text, ansi_c, false);
+        match read.too_deep {
+            true => Err(TooDeep),
+            false => Ok(read.words),
+        }
     }
 
     /// What `read` finds in a text.
@@ -8796,6 +8843,9 @@ mod expansions {
         spans: Vec<(usize, usize)>,
         /// The bodies of the heredocs.
         heredocs: Vec<String>,
+        /// A `${…}` nested deeper than `MAX_DEPTH` was left unread, and the
+        /// text behind it with it.
+        too_deep: bool,
     }
 
     /// Reads the words of `text`.
@@ -8806,6 +8856,8 @@ mod expansions {
             chars: &chars,
             ansi_c,
             spans: RefCell::default(),
+            depth: Cell::new(0),
+            too_deep: Cell::new(false),
         };
         let mut words = Vec::new();
         let mut heredocs = Vec::<(String, bool)>::new();
@@ -8898,6 +8950,7 @@ mod expansions {
         }
         Read {
             words,
+            too_deep: reader.too_deep.get(),
             spans: reader.spans.into_inner(),
             heredocs: bodies,
         }
@@ -8955,14 +9008,18 @@ mod expansions {
             let mut found = Vec::new();
             substitutions(pieces, &mut found);
             found.into_iter().any(|(body, split)| {
-                // Every path the callers look for holds a dot.
-                if !body.contains('.') {
+                // Every path the callers look for holds a dot, written
+                // out or spelled by an escape (`$'\x2e'`).
+                if !body.contains('.') && !(ansi_c && body.contains("$'")) {
                     return false;
                 }
                 if depth >= MAX_DEPTH {
                     return true;
                 }
                 let read = read(body, ansi_c, false);
+                if read.too_deep {
+                    return true;
+                }
                 let printed = |text: &String| {
                     names(text.trim()) || (split && text.split_whitespace().any(names))
                 };
@@ -9002,16 +9059,30 @@ mod expansions {
 
     /// Appends what the commands in `body` print, as far as the text shows
     /// it: the arguments of `echo` and `printf`, and the body of a heredoc,
-    /// which the command it is handed to (`cat`) prints. All as plain words.
+    /// which the command it is handed to (`cat`) prints. All as plain
+    /// words with a blank between them, and none in front of the first: the
+    /// text in front of the substitution is glued to it (`c$(echo url)`).
     fn printed(body: &str, ansi_c: bool, depth: usize, out: &mut String) -> Result<(), TooDeep> {
         if depth >= MAX_DEPTH {
             return Err(TooDeep);
         }
         let Read {
-            words, heredocs, ..
+            words,
+            heredocs,
+            too_deep,
+            ..
         } = read(body, ansi_c, false);
+        if too_deep {
+            return Err(TooDeep);
+        }
+        let mut first = true;
+        let mut separate = |out: &mut String| {
+            if !std::mem::take(&mut first) {
+                out.push(' ');
+            }
+        };
         for heredoc in &heredocs {
-            out.push(' ');
+            separate(out);
             plain_words(heredoc, out);
         }
         for command in commands(&words) {
@@ -9032,7 +9103,7 @@ mod expansions {
                 continue;
             }
             for argument in arguments {
-                out.push(' ');
+                separate(out);
                 command_text(&argument.pieces, true, ansi_c, depth, out)?;
             }
         }
@@ -9092,7 +9163,7 @@ mod expansions {
         segment: &str,
         ansi_c: bool,
     ) -> Result<Vec<(String, Vec<usize>)>, TooDeep> {
-        let words = words(segment, ansi_c);
+        let words = words(segment, ansi_c)?;
         let Some(command) = command_word(&words).filter(|word| word.expands()) else {
             return Ok(Vec::new());
         };
@@ -9437,7 +9508,10 @@ fn names_secret_through_expansion(
     let dotenv = |text: &str| with_value(text, is_dotenv_path);
     let always_secret = |text: &str| forms(text, is_always_secret_path);
 
-    let parsed = expansions::words(command, ansi_c);
+    // Nested too deep to read: taken to name one.
+    let Ok(parsed) = expansions::words(command, ansi_c) else {
+        return true;
+    };
     let safe = !listed_reader && dotenv_argument_safe_command(cmd, words);
     let assigns = ASSIGNMENT_BUILTINS.contains(&cmd);
     // Still in front of the word that names the command.
@@ -19176,5 +19250,157 @@ mod tests {
             // zsh keeps the default one word; the guard reads `sh -c cat`.
             "sh -c ${x:-cat .env}",
         ]);
+    }
+
+    #[test]
+    fn parameters_nested_too_deep_to_read_are_denied() {
+        let nested = |command: &str, depth: usize, inner: &str| {
+            format!(
+                "{command} {}{inner}{}",
+                "${a:-".repeat(depth),
+                "}".repeat(depth)
+            )
+        };
+        let deepest = expansions::MAX_DEPTH;
+        for depth in [1, 3, deepest] {
+            assert_eq!(
+                category_of(&nested("cat", depth, ".env")),
+                Some("secret_dump_command"),
+                "{depth}"
+            );
+            assert_eq!(category_of(&nested("cat", depth, "notes.txt")), None);
+            assert_eq!(category_of(&nested("echo", depth, ".env")), None);
+        }
+        // Deeper than the guard reads: not read, so not allowed.
+        let unread = detect_dangerous_action(&bash_payload(&nested("cat", deepest + 1, "a.txt")))
+            .unwrap()
+            .expect("denied");
+        assert!(unread.reason.contains("parsing depth"), "{}", unread.reason);
+        // However deep, the guard answers. It used to read each `${…}` in a
+        // call of its own inside the last one, and ran out of stack.
+        for command in ["ls", "cat", "echo \"$(echo", "${x:-ls}"] {
+            let text = nested(command, 50_000, "a");
+            let payload = serde_json::json!({ "tool_input": { "command": text } });
+            assert!(
+                guard_within_time_limit(command, &payload).is_some(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn stray_marker_characters_cost_no_search() {
+        // The characters a held substitution is written in, typed into the
+        // command itself. Each used to start a search through the rest of
+        // the text for the one that closes it.
+        let open = "\u{e000}";
+        let texts = [
+            ("opened", format!("ls a.b {}", open.repeat(60_000))),
+            (
+                "opened and filled",
+                format!("ls a.b {}\u{e001}", "\u{e000}\u{e100}".repeat(30_000)),
+            ),
+            (
+                "in a substitution",
+                format!("ls a.b $(echo {})", open.repeat(60_000)),
+            ),
+        ];
+        for (label, text) in texts {
+            let payload = serde_json::json!({ "tool_input": { "command": text } });
+            assert_eq!(guard_within_time_limit(label, &payload), None, "{label}");
+        }
+        // They hide nothing: the commands around them are read as before.
+        let stray = "\u{e000}\u{e163}\u{e161}\u{e174}\u{e001} \u{e000} \u{e100}\u{e001}";
+        assert_eq!(
+            category_of(&format!("cat $(echo .env) {stray}")),
+            Some("secret_dump_command")
+        );
+        assert_eq!(
+            category_of(&format!("echo {stray}; cat ${{x:-.env}}")),
+            Some("secret_dump_command")
+        );
+        assert_eq!(
+            category_of(&format!("echo {stray} $(echo notes.txt)")),
+            None
+        );
+    }
+
+    #[test]
+    fn escapes_in_a_substitution_are_read_as_the_text_they_spell() {
+        assert_categories(&[
+            ("cat $(echo $'\\x2eenv')", "secret_dump_command"),
+            ("cat \"$(echo $'\\56env')\"", "secret_dump_command"),
+            ("cat `echo $'\\x2eenv'`", "secret_dump_command"),
+            ("$(echo $'c\\x61t .e\\x6ev')", "secret_dump_command"),
+            (
+                "$(echo $'cu\\x72l') https://example.com",
+                "external_transfer",
+            ),
+            ("${x:-$'cu\\x72l'} https://example.com", "external_transfer"),
+        ]);
+        assert_unguarded(&[
+            "cat $(echo $'notes\\x2etxt')",
+            "echo $(echo $'\\x2eenv')",
+            "$(echo $'l\\x73') -la",
+            "git commit -m \"$(echo $'never c\\x61t .env')\"",
+        ]);
+    }
+
+    #[test]
+    fn text_glued_to_a_substitution_is_one_command_word() {
+        assert_categories(&[
+            ("c$(echo url) https://example.com", "external_transfer"),
+            ("cu$(echo r)l https://example.com", "external_transfer"),
+            ("$(echo cu)rl https://example.com", "external_transfer"),
+            ("c`echo url` https://example.com", "external_transfer"),
+            ("c$(echo at) .env", "secret_dump_command"),
+            ("c$(echo at .env)", "secret_dump_command"),
+        ]);
+        assert_unguarded(&[
+            "c$(echo at) notes.txt",
+            "e$(echo cho) hello",
+            "l$(echo s) -la",
+            // The words a substitution prints stay apart.
+            "$(echo c url) https://example.com",
+        ]);
+    }
+
+    #[test]
+    fn a_policy_denial_reports_the_command_as_it_was_written() {
+        let config = ActionGuardConfig {
+            deny: vec!["Bash(kubectl delete * --force)".into()],
+            ..ActionGuardConfig::default()
+        };
+        let matched = |command: &str| {
+            detect_dangerous_action_with_config(&bash_payload(command), &config).unwrap()
+        };
+        // Only the reading that keeps the substitution in one piece matches
+        // this entry.
+        let denied = matched("ls; kubectl delete $(echo pod) --force").expect("denied");
+        assert_eq!(denied.category, "custom_policy");
+        assert!(
+            denied
+                .reason
+                .contains("`Bash(kubectl delete $(echo pod) --force)`"),
+            "{}",
+            denied.reason
+        );
+        assert_eq!(matched("ls; kubectl delete $(echo pod)"), None);
+    }
+
+    #[test]
+    fn a_long_substitution_behind_an_unknown_wrapper_option_is_read() {
+        // Behind an option the guard does not know, every word may be the
+        // command; the later ones get one pass each. What a substitution
+        // among them prints is read the same way, however many words it is.
+        let behind = |printed: &str| {
+            format!("xargs --zz printf '%s\\n' a b c d e f g h \"$(echo {printed})\"")
+        };
+        assert_eq!(category_of(&behind("1 2 3 4 5 6 7 8 9")), None);
+        assert_eq!(category_of(&behind(&"word ".repeat(200))), None);
+        assert_eq!(
+            category_of(&behind("1 2 3 4 5 6 7 8 cat .env")),
+            Some("secret_dump_command")
+        );
     }
 }
