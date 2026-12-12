@@ -238,6 +238,31 @@ fn secret_store_command(name: &str) -> bool {
         || name.starts_with(GIT_CREDENTIAL_HELPER_PREFIX)
 }
 
+/// Text a command of `name` holds whenever `secret_store_read_command` denies
+/// it, in lower case (checked by a test): part of a subcommand each denied
+/// form has. `None` for a store whose denied forms share no such text
+/// (`pass NAME`, `kubectl get secret …`).
+fn secret_store_read_markers(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "op" => &["read", "inject", "get", "run"],
+        "secret-tool" => &["lookup", "search"],
+        "keyring" => &["get"],
+        "varlock" => &["reveal", "printenv", "load", "run"],
+        "aws" => &["get-"],
+        "gcloud" => &["access", "print-"],
+        "az" => &["show", "download", "get-access-token"],
+        "vault" => &["read", "get"],
+        "doppler" => &["get", "download"],
+        "infisical" => &["export", "get"],
+        "gh" => &["token", "status"],
+        "git" => &["credential"],
+        "security" => &["find-", "dump-keychain"],
+        "kubectl" | "oc" => &["get"],
+        _ if name.starts_with(GIT_CREDENTIAL_HELPER_PREFIX) => &["get"],
+        _ => return None,
+    })
+}
+
 /// `pass` subcommands that do not print an entry. Any other first argument
 /// names an entry to show (`pass work/api-key`).
 const PASS_QUIET_SUBCOMMANDS: &[&str] = &[
@@ -2432,6 +2457,12 @@ struct PlainTailScreen {
     deny_needles: Vec<usize>,
     /// Offset in the base text of the last word that may name a dotenv file.
     last_dotenv_like: Option<usize>,
+    /// Where the screened words start in the base text.
+    tail_start: usize,
+    /// The screened words in lower case, and where the last of each list of
+    /// markers asked for so far begins in them: built when first needed.
+    lower_tail: std::cell::OnceCell<String>,
+    last_markers: RefCell<Vec<(&'static [&'static str], Option<usize>)>>,
 }
 
 impl PlainTailScreen {
@@ -2448,6 +2479,9 @@ impl PlainTailScreen {
             deny_prefixes: Vec::new(),
             deny_needles: Vec::new(),
             last_dotenv_like: last_dotenv_like(tail).map(|offset| tail_start + offset),
+            tail_start,
+            lower_tail: std::cell::OnceCell::new(),
+            last_markers: RefCell::default(),
         };
         for pattern in &scan.policy.deny.patterns {
             if screen.every_word {
@@ -2507,7 +2541,8 @@ impl PlainTailScreen {
             || word.contains([',', '=', '*'])
             // Any command may be denied a dotenv argument behind it.
             || self.last_dotenv_like.is_some_and(|last| last >= start)
-            || guarded_command_word(word, self.unwrap_prefixes)
+            || always_guarded_command_word(word, self.unwrap_prefixes)
+            || (marker_guarded_command_word(word) && self.may_hold_marker(word, base, start))
         {
             return true;
         }
@@ -2522,6 +2557,50 @@ impl PlainTailScreen {
             .flatten()
             .any(|command| command.starts_with(prefix.as_str()))
         }) || self.deny_needles.iter().any(|last| *last >= start)
+    }
+}
+
+impl PlainTailScreen {
+    /// False only when the command that starts with `word`, at byte `start`
+    /// of `base`, holds none of the text every command has that is denied
+    /// for reading a credential store or for going around a proxy. Asked
+    /// for a word list without quoting, where a marker is not split.
+    fn may_hold_marker(&self, word: &str, base: &str, start: usize) -> bool {
+        let name = command_basename(word);
+        let store_markers = match secret_store_command(name) {
+            true => match secret_store_read_markers(name) {
+                Some(markers) => markers,
+                // No text is common to what is denied of this store.
+                None => return true,
+            },
+            false => &[],
+        };
+        [BROKER_BYPASS_MARKERS, store_markers]
+            .into_iter()
+            .any(|markers| self.last_marker(markers, base) >= Some(start))
+    }
+
+    /// The offset in `base` where the last of `markers` begins among the
+    /// screened words. A command that starts behind it holds none of them.
+    fn last_marker(&self, markers: &'static [&'static str], base: &str) -> Option<usize> {
+        let known = self
+            .last_markers
+            .borrow()
+            .iter()
+            .find(|(asked, _)| std::ptr::eq(*asked, markers))
+            .map(|(_, last)| *last);
+        known.unwrap_or_else(|| {
+            let lower = self
+                .lower_tail
+                .get_or_init(|| base[self.tail_start..].to_ascii_lowercase());
+            let last = markers
+                .iter()
+                .filter_map(|marker| lower.rfind(marker))
+                .max()
+                .map(|offset| self.tail_start + offset);
+            self.last_markers.borrow_mut().push((markers, last));
+            last
+        })
     }
 }
 
@@ -2540,7 +2619,14 @@ fn pass_as_argument(word: &str, candidate: &str) -> bool {
 /// True when a bare word names a command the guard may flag or unwrap:
 /// anything `detect_builtin_command` keys on, the nested-command wrappers
 /// and, where they are unwrapped, reserved words and exec-style wrappers.
+#[cfg(test)]
 fn guarded_command_word(word: &str, unwrap_prefixes: bool) -> bool {
+    always_guarded_command_word(word, unwrap_prefixes) || marker_guarded_command_word(word)
+}
+
+/// The words of `guarded_command_word` whose commands may be denied
+/// whatever their arguments look like.
+fn always_guarded_command_word(word: &str, unwrap_prefixes: bool) -> bool {
     let name = command_basename(word);
     let listed = |commands: &[&str]| commands.contains(&name);
     listed(SENSITIVE_FILE_ACCESS_COMMANDS)
@@ -2550,15 +2636,26 @@ fn guarded_command_word(word: &str, unwrap_prefixes: bool) -> bool {
         || listed(PACKAGE_MANAGER_COMMANDS)
         || listed(DB_CLIENT_COMMANDS)
         || listed(NESTED_COMMAND_WRAPPERS)
-        || listed(&["export", "set", "rm", "chmod", "unset"])
-        || listed(ASSIGNMENT_BUILTINS)
-        || listed(STRICT_SSL_COMMANDS)
-        || secret_store_command(name)
+        || listed(&["export", "set", "rm", "chmod"])
         || name.starts_with("python")
         || (unwrap_prefixes
             && (listed(EXEC_WRAPPER_COMMANDS)
                 || listed(SHELL_RESERVED_PREFIX_WORDS)
                 || listed(&["function", "coproc", "find", "dotenvx", "shk"])))
+}
+
+/// The words of `guarded_command_word` whose commands are only denied for
+/// reading a credential store or for going around a proxy
+/// (`secret_store_read_command`, `broker_bypass_command`): `git`, `npm`,
+/// `declare`, `op`. Every command denied for that holds one of a few
+/// markers, so a word list without any needs no pass per word
+/// (`PlainTailScreen::may_hold_marker`).
+fn marker_guarded_command_word(word: &str) -> bool {
+    let name = command_basename(word);
+    name == "unset"
+        || ASSIGNMENT_BUILTINS.contains(&name)
+        || STRICT_SSL_COMMANDS.contains(&name)
+        || secret_store_command(name)
 }
 
 fn detect_command_at_depth(
@@ -15484,6 +15581,160 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn credential_store_markers_cover_every_denied_command() {
+        // Every listed subcommand path holds a marker of its command.
+        for (command, paths) in SECRET_STORE_READ_SUBCOMMANDS {
+            let markers = secret_store_read_markers(command).expect(command);
+            for path in *paths {
+                assert!(
+                    path.iter().any(|word| contains_any(word, markers)),
+                    "{command} {path:?}"
+                );
+            }
+        }
+        // So does every word list that is denied, whatever the form.
+        const WORDS: &[&str] = &[
+            "read",
+            "inject",
+            "item",
+            "document",
+            "get",
+            "run",
+            "--no-masking",
+            "lookup",
+            "search",
+            "reveal",
+            "printenv",
+            "load",
+            "--format",
+            "-f",
+            "--agent",
+            "--no-redact-stdout",
+            "secretsmanager",
+            "get-secret-value",
+            "batch-get-secret-value",
+            "ssm",
+            "get-parameter",
+            "get-parameters-by-path",
+            "--with-decryption",
+            "secrets",
+            "versions",
+            "access",
+            "auth",
+            "print-access-token",
+            "application-default",
+            "beta",
+            "keyvault",
+            "secret",
+            "show",
+            "download",
+            "account",
+            "get-access-token",
+            "kv",
+            "export",
+            "token",
+            "status",
+            "--show-token",
+            "-t",
+            "credential",
+            "fill",
+            "credential-store",
+            "find-generic-password",
+            "find-internet-password",
+            "dump-keychain",
+            "-w",
+            "-g",
+            "-d",
+            "--profile",
+            "x",
+            "--",
+            "list",
+            "-o",
+            "yaml",
+        ];
+        let commands = SECRET_STORE_READ_SUBCOMMANDS
+            .iter()
+            .map(|(command, _)| *command)
+            .chain(SECRET_STORE_OPTION_COMMANDS.iter().copied())
+            .chain(["git-credential-store", "git-credential-osxkeychain"])
+            .collect::<Vec<_>>();
+        let mut rng = Rng(0x57a7_e0f5_ec2e);
+        let mut denied = 0;
+        for _ in 0..60_000 {
+            let command = rng.pick(&commands);
+            let mut text = command.to_string();
+            for _ in 0..1 + rng.next() % 5 {
+                text.push(' ');
+                text.push_str(rng.pick(WORDS));
+            }
+            if !secret_store_read_command(command, &text, true) {
+                continue;
+            }
+            denied += 1;
+            if let Some(markers) = secret_store_read_markers(command) {
+                assert!(contains_any(&text[command.len()..], markers), "{text}");
+            }
+        }
+        assert!(denied > 1_000, "{denied}");
+    }
+
+    #[test]
+    fn words_behind_a_wrapper_that_hold_no_marker_are_not_examined() {
+        // `git`, `npm` and the like are only denied for reading a credential
+        // store or going around a proxy. A long word list without the text
+        // such a command holds is not examined once per word.
+        let repeated = |wrapper: &str, word: &str, last: &str| {
+            format!("{wrapper} {}{last}", format!("{word} ").repeat(300))
+        };
+        assert_unguarded(&[
+            &repeated("nice --zz", "git", "status"),
+            &repeated("nice --zz", "npm", "test"),
+            &repeated("nice --zz", "declare", "x"),
+            &repeated("nice --zz", "unset", "x"),
+            &repeated("nice --zz", "gh", "pr list"),
+            &(0..600)
+                .map(|index| format!("xargs --zz npm run task{index} b c\n"))
+                .collect::<String>(),
+        ]);
+        // With a marker behind them the words are examined as before, and a
+        // denied command at the end is found.
+        let few = |wrapper: &str, word: &str, last: &str| {
+            format!("{wrapper} {}{last}", format!("{word} ").repeat(5))
+        };
+        assert_categories(&[
+            (
+                &few("nice --zz", "git", "credential fill"),
+                "secret_dump_command",
+            ),
+            (
+                &few("nice --zz", "x", "gh auth token"),
+                "secret_dump_command",
+            ),
+            (
+                &few("nice --zz", "x", "npm config set strict-ssl false"),
+                "broker_bypass",
+            ),
+            (&few("nice --zz", "x", "unset HTTPS_PROXY"), "broker_bypass"),
+            (
+                &few("nice --zz", "x", "op read op://v/i/f"),
+                "secret_dump_command",
+            ),
+            (
+                &few("nice --zz", "x", "pass show work/api"),
+                "secret_dump_command",
+            ),
+            (
+                &few("nice --zz", "x", "kubectl get secret db -o yaml"),
+                "secret_dump_command",
+            ),
+            (
+                &repeated("nice --zz", "git", "credential fill"),
+                "opaque_execution",
+            ),
+        ]);
     }
 
     #[test]
