@@ -6056,17 +6056,36 @@ fn read_shell_line(
 /// whatever that reader denied stays denied whatever the newer one makes of
 /// the same text. It is not to be improved.
 ///
-/// Kept, because it is not yet shown that no denial rests on it alone. The
-/// one form known to (a heredoc whose delimiter holds a backtick
-/// substitution, which BusyBox `sh` reads as quoted) has a reading of its
-/// own now (`busybox_reads_a_backtick_delimiter_as_quoted`). With the
-/// readings that use this module left out, 222,476 generated commands were
-/// compared with the release before: none was denied there and is allowed
-/// with these readings, and 91 were denied there and are allowed without
-/// them. None of the 91 runs its denied part in bash 5.2.21 or dash
-/// 0.5.12; they have not been run in zsh and BusyBox `sh` yet. The module
-/// can go once they have been and none runs there either. `ScanBudget.before`
-/// and `what_the_reader_before_denies_stays_denied` go with it.
+/// Kept, because a denial still rests on it alone
+/// (`reader_before_still_carries_a_heredoc_form`). It is a heredoc opened
+/// inside a backtick substitution whose operator and delimiter an escaped
+/// line break parts, with the denied command on the lines behind:
+///
+/// ```text
+/// `echo
+/// cat <<\
+/// OF
+/// <a denied command>
+/// cat <<X `cat <<EOF`
+/// '
+/// EOF;
+/// ```
+///
+/// dash 0.5.12 runs the fourth line; bash 5.2.21 does not. No other reading
+/// denies it. The form this note named before (a heredoc whose delimiter
+/// holds a backtick substitution, which BusyBox `sh` reads as quoted) has a
+/// reading of its own now (`busybox_reads_a_backtick_delimiter_as_quoted`).
+///
+/// With the readings that use this module left out, 222,476 generated
+/// commands were compared with the release before: none was denied there
+/// and is allowed with these readings, and 91 were denied there and are
+/// allowed without them. None of the 91 runs its denied part in bash
+/// 5.2.21, dash 0.5.12, zsh 5.9 or BusyBox `sh` 1.36.1. The form above was
+/// not among them: generated commands do not show that nothing depends on
+/// this module, and the tests of this file have to pass without it as
+/// well. The module can go once a reading of its own covers that form and
+/// they do. `ScanBudget.before` and
+/// `what_the_reader_before_denies_stays_denied` go with it.
 mod reading_before {
     use super::{
         CommentMode, CommentReading, HeredocDelimiter, ShellLineState, embedded_shell_commands,
@@ -14662,6 +14681,26 @@ mod tests {
             "cat > notes.md <<EOF\nnever cat .env\nx\\\nEOF\necho done\n",
             "git commit -F - <<EOF\nkeep .env out of the image\nEOF\n",
         ]);
+    }
+
+    #[test]
+    fn reader_before_still_carries_a_heredoc_form() {
+        // dash 0.5.12 runs the fourth line of this command (the escaped
+        // line break joins its two halves); bash does not. Only the reader
+        // of the release before denies it; the note on `reading_before`
+        // says why that reader is kept for it.
+        let command = "`echo\ncat <<\\\nOF\ncat .e\\\nnv\ncat <<X `cat <<EOF`\n'\nEOF;";
+        assert_eq!(category_of(command), Some("secret_dump_command"));
+        assert_eq!(
+            category_reading_before(command, CommentMode::Words, true),
+            Some("secret_dump_command")
+        );
+        assert_eq!(category_reading_shells(command), None);
+        for mode in [CommentMode::Words, CommentMode::Eager, CommentMode::Ignored] {
+            assert_eq!(category_reading(command, mode, true), None);
+        }
+        // The same text around a harmless line.
+        assert_unguarded(&["`echo\ncat <<\\\nOF\necho do\\\nne\ncat <<X `cat <<EOF`\n'\nEOF;"]);
     }
 
     #[test]
