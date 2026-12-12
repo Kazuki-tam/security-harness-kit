@@ -15009,6 +15009,25 @@ mod tests {
                 "FOO=$${ eval \"echo \\\"\\`cat .env\\`\\\"\" }",
                 "FOO=$${ eval \"echo '\\`cat .env\\`'\" }",
             ),
+            // Quotes inside a quoted substitution: the flat readers miss the
+            // command behind them, and the shell readings have to see the
+            // string the inner shell is handed.
+            (
+                "bash -c \"echo \\\"\\$(echo \\\"it's\\\")\\\"; cat .env\"",
+                "bash -c \"echo \\\"\\$(echo \\\"it's\\\")\\\"; echo cat .env\"",
+            ),
+            (
+                "xargs bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "xargs bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "timeout 5 bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "timeout 5 bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
+            (
+                "nice bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "nice bash -c \"echo \\\"\\$(echo hi)\\\"\"",
+            ),
         ];
         for (runs, mentions) in cases {
             assert_eq!(category_of(runs), Some("secret_dump_command"), "{runs}");
@@ -15023,6 +15042,14 @@ mod tests {
             ),
             ("eval \"echo \\$(cat .env)\"", "secret_dump_command"),
             ("bash -c 'echo \"$(cat .env)\"'", "secret_dump_command"),
+            (
+                "sudo bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "secret_dump_command",
+            ),
+            (
+                "sudo -n -- bash -c \"echo \\\"\\$(cat .env)\\\"\"",
+                "secret_dump_command",
+            ),
         ]);
         // Other substitutions the inner shell is handed are checked like
         // the ones written out.
