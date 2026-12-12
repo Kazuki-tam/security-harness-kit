@@ -1,5 +1,7 @@
 ## Read before upgrading
 
+Existing projects: follow [Migrating to deny-by-default credential guards](../migration/deny-by-default.md) for `[action_guard].allow`, the `shk doctor --json` move from `envFiles` to `envSchema`, and why a pre-hook read of `.env.schema` blocks below `--fail-on`.
+
 ### The action guard denies more commands
 
 Blocking pre hooks now deny two more groups of shell commands. If a project's agent workflow runs one of them on purpose, add an `[action_guard].allow` entry before upgrading, for example `allow = ["Bash(op read op://dev/*)"]`.

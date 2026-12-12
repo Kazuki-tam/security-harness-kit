@@ -200,6 +200,7 @@ shk doctor ignore
 - [Commands](docs/commands.md)
 - [Configuration](docs/configuration.md)
 - [Detection Model](docs/detection-model.md)
+- [Migrating to deny-by-default credential guards](docs/migration/deny-by-default.md)
 - [GitHub Actions Integration](docs/ci.md)
 
 ## Common Commands
