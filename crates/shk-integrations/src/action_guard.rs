@@ -6071,8 +6071,8 @@ fn read_shell_line(
 /// EOF;
 /// ```
 ///
-/// dash 0.5.12 runs the fourth line; bash 5.2.21 does not. No other reading
-/// denies it. The form this note named before (a heredoc whose delimiter
+/// dash 0.5.12 and BusyBox `sh` 1.36.1 run the fourth line; bash 5.2.21
+/// and zsh 5.9 do not. No other reading denies it. The form this note named before (a heredoc whose delimiter
 /// holds a backtick substitution, which BusyBox `sh` reads as quoted) has a
 /// reading of its own now (`busybox_reads_a_backtick_delimiter_as_quoted`).
 ///
@@ -14685,8 +14685,9 @@ mod tests {
 
     #[test]
     fn reader_before_still_carries_a_heredoc_form() {
-        // dash 0.5.12 runs the fourth line of this command (the escaped
-        // line break joins its two halves); bash does not. Only the reader
+        // dash 0.5.12 and BusyBox sh 1.36.1 run the fourth line of this
+        // command (the escaped line break joins its two halves); bash and
+        // zsh do not. Only the reader
         // of the release before denies it; the note on `reading_before`
         // says why that reader is kept for it.
         let command = "`echo\ncat <<\\\nOF\ncat .e\\\nnv\ncat <<X `cat <<EOF`\n'\nEOF;";
