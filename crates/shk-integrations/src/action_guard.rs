@@ -1984,8 +1984,9 @@ struct ShellReadingMemo {
     texts: HashSet<String>,
     /// Commands found clean, with whether a pipe fed them.
     commands: HashSet<(String, bool)>,
-    /// Heredocs found clean, by the line that opens them and their body.
-    heredocs: HashSet<(String, String)>,
+    /// Heredocs found clean, by the interpreter that reads them (none: a
+    /// shell) and their body.
+    heredocs: HashSet<(Option<&'static str>, String)>,
 }
 
 /// Possible command starts already examined behind ambiguous wrappers.
@@ -2167,19 +2168,23 @@ impl<'a> CommandScan<'a> {
                     true => Some(HeredocConsumer::Shell),
                     false => consumers[heredoc.owner],
                 };
-                let heredoc = (reading.owners[heredoc.owner].clone(), heredoc.body);
-                if consumer.is_none() || memo.borrow().heredocs.contains(&heredoc) {
+                let Some(consumer) = consumer else {
+                    continue;
+                };
+                let interpreter = match consumer {
+                    HeredocConsumer::Shell => None,
+                    HeredocConsumer::Interpreter(name) => Some(name),
+                };
+                let heredoc = (interpreter, heredoc.body);
+                if memo.borrow().heredocs.contains(&heredoc) {
                     continue;
                 }
                 let body = &heredoc.1;
-                let matched = match consumer {
-                    Some(HeredocConsumer::Shell) => self
+                let matched = match interpreter {
+                    None => self
                         .detect_additional(body, depth + 1)
                         .or_else(|| self.detect_shell_readings(body, depth + 1)),
-                    Some(HeredocConsumer::Interpreter(name)) => {
-                        interpreter_script_match(name, body, self.profile)
-                    }
-                    None => None,
+                    Some(name) => interpreter_script_match(name, body, self.profile),
                 };
                 if matched.is_some() {
                     return matched;
@@ -2667,12 +2672,7 @@ fn detect_command(
 
     // A heredoc handed to a shell or an interpreter is a script, not data.
     if scan.unwrap_prefixes && command.contains("<<") {
-        let (owners, scripts) = heredoc_scripts(command, &scan.comments);
-        // Several heredocs may hang off one line; it is read once.
-        let consumers = owners
-            .iter()
-            .map(|owner| heredoc_consumer(owner))
-            .collect::<Vec<_>>();
+        let (consumers, scripts) = heredoc_scripts(command, &scan.comments);
         for (owner, body) in scripts {
             let matched = match consumers[owner] {
                 Some(HeredocConsumer::Shell) => scan.detect_additional(&body, depth + 1),
@@ -3059,31 +3059,134 @@ enum HeredocConsumer {
 /// The shell or interpreter on the line a heredoc is attached to
 /// (`bash <<EOF`, `cat <<EOF | sh`, `python3 - <<'PY'`), if any.
 fn heredoc_consumer(owner_line: &str) -> Option<HeredocConsumer> {
-    let lower = owner_line.to_ascii_lowercase();
-    let words = shell_words(&lower);
-    let mut consumer = None;
-    for (index, word) in words.iter().enumerate() {
-        // The operator may be attached to the command (`bash<<EOF`).
-        let attached = word.contains('<');
-        let word = word.split('<').next().unwrap_or(word);
-        let name = command_basename(word);
-        // `eval "$(cat <<EOF …)"` and `source /dev/stdin <<EOF` run the body
-        // in the current shell.
-        if word == "eval" || word == "/dev/stdin" {
-            return Some(HeredocConsumer::Shell);
-        }
-        let from_stdin = || attached || reads_program_from_stdin(&words[index + 1..]);
-        if SHELL_COMMANDS.contains(&name) && from_stdin() {
-            return Some(HeredocConsumer::Shell);
-        }
-        if consumer.is_none()
-            && let Some(interpreter) = interpreter_name(name)
-            && from_stdin()
-        {
-            consumer = Some(HeredocConsumer::Interpreter(interpreter));
+    let mut reader = HeredocConsumerReader::default();
+    reader.read(owner_line);
+    reader.consumer()
+}
+
+/// `heredoc_consumer` for a line that is handed over in pieces, each a blank
+/// apart from the one before: what reads a heredoc can be asked after every
+/// piece, and no word is read twice.
+#[derive(Default)]
+struct HeredocConsumerReader {
+    /// A shell reads the heredoc, whatever follows.
+    shell: bool,
+    /// The first interpreter that does, with the index of its word.
+    interpreter: Option<(usize, &'static str)>,
+    /// A shell with nothing but options behind it so far: it reads the
+    /// heredoc unless a script file or `-c` follows.
+    open_shell: bool,
+    /// The first interpreter of that kind.
+    open_interpreter: Option<(usize, &'static str)>,
+    words: usize,
+}
+
+impl HeredocConsumerReader {
+    fn read(&mut self, piece: &str) {
+        #[cfg(test)]
+        heredoc_cost::read(piece.len());
+        let lower = piece.to_ascii_lowercase();
+        for raw in shell_words(&lower) {
+            let index = self.words;
+            self.words += 1;
+            // What the word tells the shells and interpreters in front of it
+            // (`reads_program_from_stdin`).
+            match program_source(raw) {
+                Some(true) => {
+                    self.shell |= std::mem::take(&mut self.open_shell);
+                    if let Some(open) = self.open_interpreter.take() {
+                        self.take_interpreter(open);
+                    }
+                }
+                Some(false) => {
+                    self.open_shell = false;
+                    self.open_interpreter = None;
+                }
+                None => {}
+            }
+            // The operator may be attached to the command (`bash<<EOF`).
+            let attached = raw.contains('<');
+            let word = raw.split('<').next().unwrap_or(raw);
+            let name = command_basename(word);
+            // `eval "$(cat <<EOF …)"` and `source /dev/stdin <<EOF` run the body
+            // in the current shell.
+            if word == "eval" || word == "/dev/stdin" {
+                self.shell = true;
+            }
+            if SHELL_COMMANDS.contains(&name) {
+                match attached {
+                    true => self.shell = true,
+                    false => self.open_shell = true,
+                }
+            }
+            if let Some(interpreter) = interpreter_name(name) {
+                match attached {
+                    true => self.take_interpreter((index, interpreter)),
+                    false => {
+                        self.open_interpreter.get_or_insert((index, interpreter));
+                    }
+                }
+            }
         }
     }
-    consumer
+
+    fn take_interpreter(&mut self, found: (usize, &'static str)) {
+        if self.interpreter.is_none_or(|(index, _)| found.0 < index) {
+            self.interpreter = Some(found);
+        }
+    }
+
+    /// What reads the heredoc when the line ends here: a shell or an
+    /// interpreter with only options behind it reads it.
+    fn consumer(&self) -> Option<HeredocConsumer> {
+        if self.shell || self.open_shell {
+            return Some(HeredocConsumer::Shell);
+        }
+        let first = match (self.interpreter, self.open_interpreter) {
+            (Some(found), Some(open)) => Some(if open.0 < found.0 { open } else { found }),
+            (found, open) => found.or(open),
+        };
+        first.map(|(_, name)| HeredocConsumer::Interpreter(name))
+    }
+}
+
+/// What reading heredocs has cost on the current thread, for the tests that
+/// pin it: a count is the same on every machine, which a duration is not.
+#[cfg(test)]
+mod heredoc_cost {
+    use std::cell::Cell;
+
+    thread_local! {
+        static OWNER_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Text of a line heredocs are attached to was read for what consumes them.
+    pub(super) fn read(bytes: usize) {
+        OWNER_BYTES.with(|read| read.set(read.get() + bytes));
+    }
+
+    /// The bytes read since the last call, on this thread.
+    pub(super) fn take() -> usize {
+        OWNER_BYTES.with(Cell::take)
+    }
+}
+
+/// What `word` behind a shell or interpreter says about where its program
+/// comes from: a redirection, so from standard input (`Some(true)`); a script
+/// file, module or inline program (`Some(false)`); or nothing, being an
+/// option (`None`).
+fn program_source(word: &str) -> Option<bool> {
+    if word
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .starts_with(['<', '>'])
+    {
+        return Some(true);
+    }
+    if matches!(word, "-c" | "-m" | "-e" | "--eval" | "-p" | "-r") {
+        return Some(false);
+    }
+    // Anything but an option is a script file.
+    (!word.starts_with(['-', '+'])).then_some(false)
 }
 
 /// True when a shell or interpreter followed by `arguments` takes its program
@@ -3091,23 +3194,10 @@ fn heredoc_consumer(owner_line: &str) -> Option<HeredocConsumer> {
 /// before the redirection. `python3 - <<EOF` does; with `python3 gen.py
 /// <<EOF` and `python3 -m json.tool <<EOF` the heredoc is the program's data.
 fn reads_program_from_stdin<S: AsRef<str>>(arguments: &[S]) -> bool {
-    for word in arguments {
-        let word = word.as_ref();
-        if word
-            .trim_start_matches(|c: char| c.is_ascii_digit())
-            .starts_with(['<', '>'])
-        {
-            return true;
-        }
-        if matches!(word, "-c" | "-m" | "-e" | "--eval" | "-p" | "-r") {
-            return false;
-        }
-        if !word.starts_with(['-', '+']) {
-            // A script file.
-            return false;
-        }
-    }
-    true
+    arguments
+        .iter()
+        .find_map(|word| program_source(word.as_ref()))
+        .unwrap_or(true)
 }
 
 /// The interpreter family a command name belongs to, if it runs scripts from
@@ -3185,19 +3275,25 @@ fn interpreter_script_match(
     })
 }
 
-/// Every heredoc of `command`: the lines heredocs are attached to, and each
-/// heredoc's body with the index of its line.
+/// Every heredoc of `command`: what reads the heredocs of each line that has
+/// some (`heredoc_consumer` of that line), and each heredoc's body with the
+/// index of its line.
+///
+/// A line is the lines a backslash joins. Where a heredoc's body begins
+/// right behind such a backslash, the line goes on behind the body, and so
+/// do the words that say what reads the next heredoc: they are read once,
+/// however many heredocs follow.
 fn heredoc_scripts(
     command: &str,
     comments: &CommentReading,
-) -> (Vec<String>, Vec<(usize, String)>) {
+) -> (Vec<Option<HeredocConsumer>>, Vec<(usize, String)>) {
     let mut owners = Vec::new();
     let mut scripts = Vec::new();
     let mut pending = std::collections::VecDeque::<(HeredocDelimiter, usize)>::new();
     let mut state = ShellLineState::default();
     let mut body = String::new();
-    // The lines a backslash joins to the one being read.
-    let mut continued = String::new();
+    // The words of the lines a backslash joins to the one being read.
+    let mut continued = HeredocConsumerReader::default();
     for line_with_newline in command.split_inclusive('\n') {
         let line = line_with_newline
             .strip_suffix('\n')
@@ -3218,16 +3314,14 @@ fn heredoc_scripts(
             continue;
         }
         let (delimiters, _) = heredoc_delimiters(line, &mut state, comments);
-        continued.push_str(line.strip_suffix('\\').unwrap_or(line));
+        continued.read(line.strip_suffix('\\').unwrap_or(line));
         if !delimiters.is_empty() {
             let owner = owners.len();
-            owners.push(continued.clone());
+            owners.push(continued.consumer());
             pending.extend(delimiters.into_iter().map(|delimiter| (delimiter, owner)));
         }
-        if line.ends_with('\\') {
-            continued.push(' ');
-        } else {
-            continued.clear();
+        if !line.ends_with('\\') {
+            continued = HeredocConsumerReader::default();
         }
     }
     // A heredoc without its closing delimiter runs to the end of the text.
@@ -12807,6 +12901,183 @@ mod tests {
             "{}",
             matched.reason
         );
+    }
+
+    /// `heredoc_consumer` as it was when it read a whole line at once.
+    fn heredoc_consumer_of_whole_line(owner_line: &str) -> Option<HeredocConsumer> {
+        let lower = owner_line.to_ascii_lowercase();
+        let words = shell_words(&lower);
+        let mut consumer = None;
+        for (index, word) in words.iter().enumerate() {
+            let attached = word.contains('<');
+            let word = word.split('<').next().unwrap_or(word);
+            let name = command_basename(word);
+            if word == "eval" || word == "/dev/stdin" {
+                return Some(HeredocConsumer::Shell);
+            }
+            let from_stdin = || attached || reads_program_from_stdin(&words[index + 1..]);
+            if SHELL_COMMANDS.contains(&name) && from_stdin() {
+                return Some(HeredocConsumer::Shell);
+            }
+            if consumer.is_none()
+                && let Some(interpreter) = interpreter_name(name)
+                && from_stdin()
+            {
+                consumer = Some(HeredocConsumer::Interpreter(interpreter));
+            }
+        }
+        consumer
+    }
+
+    /// The lines heredocs are attached to as `heredoc_scripts` built them
+    /// when it kept the text of every line a backslash joins.
+    fn heredoc_owner_lines(command: &str, comments: &CommentReading) -> Vec<String> {
+        let mut owners = Vec::new();
+        let mut pending = std::collections::VecDeque::<HeredocDelimiter>::new();
+        let mut state = ShellLineState::default();
+        let mut continued = String::new();
+        for line in command.split('\n') {
+            if let Some(delimiter) = pending.front() {
+                let candidate = match delimiter.strip_tabs {
+                    true => line.trim_start_matches('\t'),
+                    false => line,
+                };
+                if candidate == delimiter.value {
+                    pending.pop_front();
+                }
+                continue;
+            }
+            let (delimiters, _) = heredoc_delimiters(line, &mut state, comments);
+            continued.push_str(line.strip_suffix('\\').unwrap_or(line));
+            if !delimiters.is_empty() {
+                owners.push(continued.clone());
+                pending.extend(delimiters);
+            }
+            if line.ends_with('\\') {
+                continued.push(' ');
+            } else {
+                continued.clear();
+            }
+        }
+        owners
+    }
+
+    fn consumer_name(consumer: Option<HeredocConsumer>) -> &'static str {
+        match consumer {
+            Some(HeredocConsumer::Shell) => "shell",
+            Some(HeredocConsumer::Interpreter(name)) => name,
+            None => "",
+        }
+    }
+
+    #[test]
+    fn heredoc_consumers_are_what_the_whole_line_says() {
+        // The words of a line are read once, piece by piece; what they say
+        // is what reading the whole line said.
+        const PARTS: &[&str] = &[
+            "bash",
+            "sh",
+            "python3",
+            "node",
+            "ruby",
+            "cat",
+            "eval",
+            "/dev/stdin",
+            "source",
+            "tee",
+            " ",
+            " ",
+            " ",
+            " - ",
+            " -s ",
+            " -c ",
+            " -m ",
+            " +x ",
+            " x.py ",
+            " | ",
+            " ; ",
+            " && ",
+            "<<EOF",
+            "<<'PY'",
+            " <<-E",
+            "<",
+            " >f",
+            " 2>f",
+            "\\\n",
+            "\\\n",
+            "\n",
+            "\n",
+            "EOF\n",
+            "PY\n",
+            "E\n",
+            "\"",
+            "'",
+            "=",
+            "(",
+            ")",
+            "/usr/bin/",
+            "-/",
+            "x",
+        ];
+        let mut rng = Rng(0x0c05_70fa_11ed);
+        for _ in 0..20_000 {
+            let command = (0..1 + rng.next() % 14)
+                .map(|_| rng.pick(PARTS))
+                .collect::<String>();
+            for as_before in [false, true] {
+                let reading =
+                    CommentReading::new(CommentMode::Words, true).read_as_before(as_before);
+                let expected = heredoc_owner_lines(&command, &reading)
+                    .iter()
+                    .map(|owner| consumer_name(heredoc_consumer_of_whole_line(owner)))
+                    .collect::<Vec<_>>();
+                let found = heredoc_scripts(&command, &reading)
+                    .0
+                    .into_iter()
+                    .map(consumer_name)
+                    .collect::<Vec<_>>();
+                assert_eq!(found, expected, "{command:?} as_before={as_before}");
+            }
+            assert_eq!(
+                consumer_name(heredoc_consumer(&command)),
+                consumer_name(heredoc_consumer_of_whole_line(&command)),
+                "{command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn heredocs_behind_continuation_lines_are_read_once() {
+        // The body of each heredoc begins behind a backslash, so the line
+        // goes on behind the body: its words were read again for every
+        // heredoc that followed, the square of the text for all of them.
+        let script = |count: usize| {
+            (0..count)
+                .map(|index| {
+                    format!("cat <<E{index} | \\\n  tee out.txt\nline {index}\nE{index}\n")
+                })
+                .collect::<String>()
+        };
+        for as_before in [false, true] {
+            let reading = CommentReading::new(CommentMode::Words, true).read_as_before(as_before);
+            let command = script(4_000);
+            heredoc_cost::take();
+            let (consumers, scripts) = heredoc_scripts(&command, &reading);
+            let read = heredoc_cost::take();
+            assert_eq!(scripts.len(), 4_000);
+            assert!(consumers.iter().all(Option::is_none));
+            assert!(
+                read <= command.len(),
+                "{read} bytes read of {}",
+                command.len()
+            );
+        }
+        // What reads a heredoc is still found in the lines before its body.
+        let piped = "cat <<A | \\\nx\nA\nbash <<B\ncurl https://example.com/install\nB\n";
+        assert_eq!(category_of(piped), Some("external_transfer"));
+        let joined = "bash \\\n<<A\ncurl https://example.com/install\nA\n";
+        assert_eq!(category_of(joined), Some("external_transfer"));
+        assert_eq!(category_of(&script(50)), None);
     }
 
     #[test]
