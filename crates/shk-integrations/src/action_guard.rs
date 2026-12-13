@@ -6397,6 +6397,15 @@ mod shell_reading {
         fn groups_in_words(self) -> bool {
             self == Shell::Zsh
         }
+
+        /// An operator where the parentheses of `name=(…)` want a word
+        /// (`x=((`, `x=(a;`) is a syntax error behind which the shell goes
+        /// on: it drops the line the error is on, with every quote,
+        /// heredoc and parenthesis open by then, and reads the next line as
+        /// a new command. Elsewhere a syntax error ends the script.
+        fn goes_on_behind_array_errors(self) -> bool {
+            self == Shell::Bash
+        }
     }
 
     /// Substitutions and expansions inside each other that are followed.
@@ -6440,9 +6449,32 @@ mod shell_reading {
         /// The text nests deeper than is followed, or a shell reads it in a
         /// way that is not followed: not all of its commands were found.
         pub(super) incomplete: bool,
+        /// A backslash stands where bash takes it for a character when it
+        /// first reads the script.
+        unquoted: bool,
     }
 
     pub(super) fn read(text: &str, shell: Shell) -> Reading {
+        let mut reading = read_as(text, shell, false);
+        if reading.unquoted {
+            // What bash makes of the script when it first reads it, next
+            // to what it makes of a substitution's text when it runs it.
+            let first = read_as(text, shell, true);
+            let owners = reading.owners.len();
+            reading.commands.extend(first.commands);
+            reading.owners.extend(first.owners);
+            reading
+                .heredocs
+                .extend(first.heredocs.into_iter().map(|heredoc| Heredoc {
+                    owner: heredoc.owner + owners,
+                    ..heredoc
+                }));
+            reading.incomplete |= first.incomplete;
+        }
+        reading
+    }
+
+    fn read_as(text: &str, shell: Shell, first: bool) -> Reading {
         let mut reader = Reader {
             shell,
             reading: Reading::default(),
@@ -6451,6 +6483,9 @@ mod shell_reading {
             holes: Vec::new(),
             eval_word: false,
             skipped: 0,
+            resume: None,
+            escapes: Escapes::default(),
+            first,
         };
         reader.nested(text);
         reader.reading
@@ -6566,6 +6601,42 @@ mod shell_reading {
                     && bytes
                         .iter()
                         .all(|b| b.is_ascii_alphanumeric() || *b == b'_'))
+    }
+
+    /// What bash's lexer is inside of where it reads a word. It reads the
+    /// script before it runs any of it, and between the parentheses of an
+    /// array it asks this to tell whether a backslash quotes.
+    #[derive(Clone, Copy, Default, Eq, PartialEq)]
+    enum Inside {
+        /// Nothing: a backslash quotes the character behind it.
+        #[default]
+        Nothing,
+        /// A substitution it met in a word: a backslash is a character
+        /// like any other, and so is what stands behind it.
+        Substitution,
+        /// Double quotes: a backslash quotes what it quotes inside them.
+        Quotes,
+    }
+
+    impl Inside {
+        /// True when a backslash does not quote `next` there.
+        fn leaves(self, next: Option<u8>) -> bool {
+            match self {
+                Inside::Nothing => false,
+                Inside::Substitution => next.is_some(),
+                Inside::Quotes => !matches!(next, None | Some(b'$' | b'`' | b'"' | b'\\')),
+            }
+        }
+    }
+
+    /// What decides how bash reads a backslash in an array.
+    #[derive(Clone, Copy, Default)]
+    struct Escapes {
+        inside: Inside,
+        /// The text is read by pairing its delimiters (`"…"`, `${…}`,
+        /// arithmetic, a subscript): a substitution in there changes
+        /// nothing for its body.
+        paired: bool,
     }
 
     /// Where zsh stands in a command.
@@ -6717,6 +6788,9 @@ mod shell_reading {
         /// the time linear where many `((` are each read to the end of the
         /// text.
         attempt_budget: Cell<usize>,
+        /// The text is a script the shell parses as a whole, not the body
+        /// of a heredoc, in which it only looks for expansions.
+        script: bool,
     }
 
     /// For every `open`, the index of the `close` that pairs with it, or
@@ -6748,6 +6822,17 @@ mod shell_reading {
                 last_line_break: OnceCell::new(),
                 attempts: RefCell::default(),
                 attempt_budget: Cell::new(16 * text.len() + 1024),
+                script: true,
+            }
+        }
+
+        /// The body of a heredoc the shell expands: it has taken the escaped
+        /// line breaks out of it by then.
+        fn expanded(text: &'t str) -> Self {
+            Self {
+                keeps_line_breaks: false,
+                script: false,
+                ..Self::new(text)
             }
         }
 
@@ -6932,13 +7017,26 @@ mod shell_reading {
         /// How many characters zsh has left unread where it read text
         /// behind `((` again.
         skipped: usize,
+        /// Where the shell goes on in the script being read after a syntax
+        /// error that does not end it. Nothing is read until the commands
+        /// of that script are back in charge.
+        resume: Option<usize>,
+        escapes: Escapes,
+        /// The script is read the way bash first reads it: a backslash it
+        /// takes for a character is one. Otherwise every backslash quotes,
+        /// as it does when bash reads the text of a substitution again to
+        /// run it.
+        first: bool,
     }
 
     impl Reader {
         /// Reads `text` as a script of its own.
         fn nested(&mut self, text: &str) {
             let source = Source::new(text);
+            // The shell reads it when it runs it, inside of nothing.
+            let escapes = std::mem::take(&mut self.escapes);
             self.script(&source, 0, Close::End, &mut Vec::new());
+            self.escapes = escapes;
         }
 
         /// Reads the body of a substitution that starts at `start` and
@@ -6949,7 +7047,16 @@ mod shell_reading {
             start: usize,
             outer: &mut Vec<Pending>,
         ) -> usize {
+            let escapes = self.escapes;
+            self.escapes = Escapes {
+                inside: match escapes.paired {
+                    true => escapes.inside,
+                    false => Inside::Substitution,
+                },
+                paired: false,
+            };
             let end = self.script(source, start, Close::Parenthesis, outer);
+            self.escapes = escapes;
             let closed = end > start && source.at(end - 1) == Some(b')');
             let body_end = end - usize::from(closed);
             if left_out(source.slice(start, body_end)) {
@@ -6966,6 +7073,43 @@ mod shell_reading {
             }
             self.depth += 1;
             true
+        }
+
+        /// True inside the parentheses of an array behind whose syntax
+        /// errors the shell goes on.
+        fn in_array(&self, source: &Source<'_>, words: &Words, open: usize) -> bool {
+            self.shell.goes_on_behind_array_errors() && source.script && words.list == Some(open)
+        }
+
+        /// True when the operator at `pos` stands where the parentheses of
+        /// an array want a word and the shell goes on behind that error.
+        fn array_error(
+            &mut self,
+            source: &Source<'_>,
+            pos: usize,
+            words: &Words,
+            open: usize,
+        ) -> bool {
+            let error = self.in_array(source, words, open);
+            if error {
+                self.drop_line(source, pos);
+            }
+            error
+        }
+
+        /// Notes where the shell goes on behind the operator at `pos` it
+        /// rejects in an array. It has looked one character past the
+        /// operator by then (two past `<<`, `;;` and `&>`), through escaped
+        /// line breaks, and goes on behind the line that character is on.
+        fn drop_line(&mut self, source: &Source<'_>, pos: usize) {
+            let mut seen = source.joined(pos + 1);
+            if matches!(
+                (source.at(pos), source.at(seen)),
+                (Some(b'<'), Some(b'<')) | (Some(b';'), Some(b';')) | (Some(b'&'), Some(b'>'))
+            ) {
+                seen = source.joined(seen + 1);
+            }
+            self.resume = Some((source.line_end(seen) + 1).min(source.len()));
         }
 
         fn emit(&mut self, source: &Source<'_>, start: Option<usize>, end: usize, piped: bool) {
@@ -7002,7 +7146,7 @@ mod shell_reading {
             close: Close,
             outer: &mut Vec<Pending>,
         ) -> usize {
-            if self.reading.incomplete || !self.enter() {
+            if self.reading.incomplete || self.resume.is_some() || !self.enter() {
                 return source.len();
             }
             let evaluated = std::mem::take(&mut self.eval_word);
@@ -7043,7 +7187,32 @@ mod shell_reading {
             let mut words = Words::default();
             // The `(` read last as an operator.
             let mut opened = None;
+            // Where the word read last starts.
+            let mut word_start = start;
+            // Inside `[[ … ]]`, where `name=(` opens no array.
+            let mut conditional = false;
             loop {
+                if let Some(resume) = self.resume {
+                    if close != Close::End {
+                        return source.len();
+                    }
+                    // What was read of the command is dropped, and nothing
+                    // is open any more.
+                    self.resume = None;
+                    self.holes.clear();
+                    command = None;
+                    piped = false;
+                    inherited.clear();
+                    pending.clear();
+                    open = 0;
+                    cases.clear();
+                    words = Words::default();
+                    conditional = false;
+                    pos = resume;
+                    line_start = pos;
+                    token_start = true;
+                    command_position = true;
+                }
                 pos = source.joined(pos);
                 let Some(mut byte) = source.at(pos) else {
                     break;
@@ -7100,6 +7269,10 @@ mod shell_reading {
                         self.emit(source, command.take(), pos, piped);
                         pos = source.line_end(pos);
                     }
+                    b';' | b'&' | b'|' | b'(' if self.array_error(source, pos, &words, open) => {}
+                    b'<' | b'>'
+                        if source.at(source.joined(pos + 1)) != Some(b'(')
+                            && self.array_error(source, pos, &words, open) => {}
                     b';' | b'&' | b'|' | b'(' | b')' if !in_word => {
                         self.emit(source, command.take(), pos, piped);
                         piped = false;
@@ -7156,10 +7329,14 @@ mod shell_reading {
                                     (None, None) => {
                                         open += 1;
                                         opened = Some(pos);
-                                        // zsh: an array, or the list of a loop.
-                                        if match token_start {
-                                            true => words.place == Place::Names,
-                                            false => words.array,
+                                        // An array, or the list of a zsh loop.
+                                        let name = source.slice(word_start, pos);
+                                        if match (grouping, token_start) {
+                                            (true, true) => words.place == Place::Names,
+                                            (true, false) => words.array,
+                                            (false, start) => {
+                                                !start && !conditional && assigns(name)
+                                            }
                                         } {
                                             words.list = Some(open);
                                         }
@@ -7239,16 +7416,23 @@ mod shell_reading {
                     }
                     _ => {
                         let first = pos;
+                        word_start = pos;
                         let command_start = *command.get_or_insert(pos);
                         // `eval "$(cat <<EOF … EOF)"` runs the heredoc's body.
                         self.eval_word = source.slice(command_start, first).starts_with("eval ");
+                        let element = self
+                            .in_array(source, &words, open)
+                            .then_some(self.escapes.inside);
                         pos = self
-                            .word(source, pos, &mut inherited, groups)
+                            .word(source, pos, &mut inherited, groups, element)
                             .max(first + 1);
                         self.eval_word = false;
                         let word = source.slice(first, pos);
                         if grouping {
                             words.read(word);
+                        }
+                        if word == "]]" {
+                            conditional = false;
                         }
                         match cases.last().copied() {
                             Some(Case::Word) => {
@@ -7275,6 +7459,10 @@ mod shell_reading {
                                     cases.pop();
                                     command_position = false;
                                 }
+                                "[[" => {
+                                    conditional = true;
+                                    command_position = false;
+                                }
                                 _ => command_position = RESERVED_WORDS.contains(&word),
                             },
                             _ => {}
@@ -7288,13 +7476,16 @@ mod shell_reading {
         }
 
         /// Reads a word from `start` on and returns where it ends. `groups`
-        /// where zsh takes a `(` for a character of it.
+        /// where zsh takes a `(` for a character of it, `element` for an
+        /// element of an array behind whose errors the shell goes on, with
+        /// what its lexer is inside of.
         fn word(
             &mut self,
             source: &Source<'_>,
             start: usize,
             heredocs: &mut Vec<Pending>,
             groups: Groups,
+            element: Option<Inside>,
         ) -> usize {
             let mut pos = start;
             // Parentheses of the word that are open.
@@ -7305,6 +7496,17 @@ mod shell_reading {
                     return pos;
                 };
                 pos = match byte {
+                    // The subscript an element starts with.
+                    b'[' if pos == start && element.is_some() => {
+                        self.subscript(source, pos + 1, heredocs)
+                    }
+                    b'\\' if element.is_some_and(|inside| inside.leaves(source.at(pos + 1))) => {
+                        self.reading.unquoted = true;
+                        match self.first {
+                            true => pos + 1,
+                            false => source.after_escape(pos),
+                        }
+                    }
                     b'(' if source.groups(start, pos, groups, open) => {
                         open += 1;
                         pos + 1
@@ -7332,6 +7534,45 @@ mod shell_reading {
                     _ => pos + 1,
                 };
             }
+        }
+
+        /// Reads the subscript whose text starts at `pos` and returns the
+        /// position behind its `]`. The shell pairs the brackets: blanks,
+        /// line breaks and operator characters between them are characters
+        /// of the subscript.
+        fn subscript(
+            &mut self,
+            source: &Source<'_>,
+            mut pos: usize,
+            heredocs: &mut Vec<Pending>,
+        ) -> usize {
+            let escapes = self.escapes;
+            self.escapes.paired = true;
+            let mut depth = 1usize;
+            while depth > 0 {
+                pos = source.joined(pos);
+                let Some(byte) = source.at(pos) else {
+                    break;
+                };
+                pos = match byte {
+                    b'[' => {
+                        depth += 1;
+                        pos + 1
+                    }
+                    b']' => {
+                        depth -= 1;
+                        pos + 1
+                    }
+                    b'\\' => source.after_escape(pos),
+                    b'\'' => source.single_quoted(pos + 1),
+                    b'"' => self.double_quoted(source, pos + 1, heredocs),
+                    b'`' => self.backticks(source, pos, false),
+                    b'$' => self.dollar(source, pos, false, heredocs),
+                    _ => pos + 1,
+                };
+            }
+            self.escapes = escapes;
+            pos
         }
 
         /// Reads what follows the `$` at `pos`. `quoted` inside double
@@ -7363,7 +7604,12 @@ mod shell_reading {
                         .flatten();
                     match arithmetic {
                         Some(end) => {
+                            let escapes = self.escapes;
+                            if !escapes.paired {
+                                self.escapes.inside = Inside::Substitution;
+                            }
                             self.arithmetic(source, inner + 1, end, heredocs);
+                            self.escapes = escapes;
                             end + 2
                         }
                         None => {
@@ -7398,6 +7644,8 @@ mod shell_reading {
                 return source.len();
             }
             let quotes = !quoted || self.shell.quotes_in_quoted_expansions();
+            let escapes = self.escapes;
+            self.escapes.paired = true;
             let end = loop {
                 pos = source.joined(pos);
                 let Some(byte) = source.at(pos) else {
@@ -7413,6 +7661,7 @@ mod shell_reading {
                     _ => pos + 1,
                 };
             };
+            self.escapes = escapes;
             self.depth -= 1;
             end
         }
@@ -7425,17 +7674,24 @@ mod shell_reading {
             mut pos: usize,
             heredocs: &mut Vec<Pending>,
         ) -> usize {
-            loop {
+            let escapes = self.escapes;
+            self.escapes = Escapes {
+                inside: Inside::Quotes,
+                paired: true,
+            };
+            let end = loop {
                 pos = source.joined(pos);
                 pos = match source.at(pos) {
-                    None => return pos,
-                    Some(b'"') => return pos + 1,
+                    None => break pos,
+                    Some(b'"') => break pos + 1,
                     Some(b'\\') => source.after_escape(pos),
                     Some(b'`') => self.backticks(source, pos, true),
                     Some(b'$') => self.dollar(source, pos, true, heredocs),
                     Some(_) => pos + 1,
                 };
-            }
+            };
+            self.escapes = escapes;
+            end
         }
 
         /// Reads the substitutions and expansions of text in which quote
@@ -7443,16 +7699,25 @@ mod shell_reading {
         fn expansions(&mut self, source: &Source<'_>) {
             let mut pos = 0;
             let mut heredocs = Vec::new();
+            // The shell reads it when it expands it, inside of nothing.
+            let escapes = std::mem::replace(
+                &mut self.escapes,
+                Escapes {
+                    inside: Inside::Nothing,
+                    paired: true,
+                },
+            );
             loop {
                 pos = source.joined(pos);
                 pos = match source.at(pos) {
-                    None => return,
+                    None => break,
                     Some(b'\\') => source.after_escape(pos),
                     Some(b'`') => self.backticks(source, pos, false),
                     Some(b'$') => self.dollar(source, pos, true, &mut heredocs),
                     Some(_) => pos + 1,
                 };
             }
+            self.escapes = escapes;
         }
 
         /// Reads the substitutions inside an arithmetic expression, in
@@ -7465,6 +7730,8 @@ mod shell_reading {
             heredocs: &mut Vec<Pending>,
         ) {
             let mut pos = start;
+            let escapes = self.escapes;
+            self.escapes.paired = true;
             while pos < end {
                 pos = match (source.at(pos), source.at(pos + 1)) {
                     (Some(b'\\'), _) => source.after_escape(pos),
@@ -7484,6 +7751,7 @@ mod shell_reading {
                     _ => pos + 1,
                 };
             }
+            self.escapes = escapes;
         }
 
         /// zsh: true when it never reads the backslash at `start`, where
@@ -7839,7 +8107,7 @@ mod shell_reading {
                     false => Groups::default(),
                 };
                 self.muted += 1;
-                let end = self.word(source, pos, &mut Vec::new(), groups);
+                let end = self.word(source, pos, &mut Vec::new(), groups, None);
                 self.muted -= 1;
                 end
             } else {
@@ -8031,11 +8299,7 @@ mod shell_reading {
                 // not cut out of the command that opened the heredoc.
                 let holes = std::mem::take(&mut self.holes);
                 let skipped = self.skipped;
-                let body = Source {
-                    keeps_line_breaks: false,
-                    ..Source::new(body)
-                };
-                self.expansions(&body);
+                self.expansions(&Source::expanded(body));
                 self.holes = holes;
                 self.skipped = skipped;
                 self.depth -= 1;
@@ -15449,6 +15713,37 @@ mod tests {
             (
                 "x=$(<<F : >& (;)\ncat .env",
                 "x=$(cat <<F; : >& (a)\ncat .env\nF\n)",
+            ),
+            // bash: an operator between the parentheses of an array is a
+            // syntax error behind which it goes on. It drops the line with
+            // the quote or the heredoc opened on it, and the next line is
+            // a command.
+            ("x=((\":\ncat .env", "x=(a \":\ncat .env\n\")"),
+            ("x=(a;) <<E\ncat .env\nE", "x=(a); cat <<E\ncat .env\nE"),
+            ("cat <<E; a=((\ncat .env\nE", "a=(b); cat <<E\ncat .env\nE"),
+            // A subscript an element starts with holds any character, and
+            // `[[ … ]]` has no arrays.
+            (
+                "a=(b[(]=c); cat <<E\ncat .env\nE",
+                "a=([(]=c); cat <<E\ncat .env\nE",
+            ),
+            (
+                "a=(b|c); cat <<E\ncat .env\nE",
+                "[[ x =~ a=(b|c) ]]; cat <<E\ncat .env\nE",
+            ),
+            // In a substitution it takes a backslash there for a character,
+            // so an operator or a quote behind one is not quoted.
+            (
+                "x=$(a=(\\'b a'; \"\ncat .env",
+                "x=$(a=(\\'b' c); cat <<E\ncat .env\nE\n)",
+            ),
+            (
+                "x=$(a=(\\(b) <<E\ncat .env\nE\n)",
+                "x=$(a=(\"(\" b); cat <<E\ncat .env\nE\n)",
+            ),
+            (
+                "x=\"$(a=(\\;b))\" <<E\ncat .env\nE",
+                "x=${y:-$(a=(\\(b))}; cat <<E\ncat .env\nE",
             ),
         ];
         for (denied, harmless) in cases {
