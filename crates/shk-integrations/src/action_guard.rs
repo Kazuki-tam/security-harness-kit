@@ -16658,7 +16658,7 @@ mod tests {
             ),
             (
                 "bash -c \"echo \\\"\\`cat .env\\`\\\"\"",
-                "bash -c 'echo \"\\`cat .env\\`\"'",
+                "bash -c \"echo \\\"\\`echo hi\\`\\\"\"",
             ),
             (
                 "bash -c \"x=\\\"\\$(cat .env)\\\"; echo \\$x\"",
@@ -16674,7 +16674,7 @@ mod tests {
             ),
             (
                 "sh -c \"echo \\\"\\$(cat .env)\\\"\"",
-                "sh -c 'echo \"\\$(cat .env)\"'",
+                "sh -c \"echo \\\"\\$(echo hi)\\\"\"",
             ),
             (
                 "eval \"echo \\\"\\$(cat .env)\\\"\"",
@@ -16834,6 +16834,16 @@ mod tests {
             ),
             ("eval \"echo \\$(cat .env)\"", "secret_dump_command"),
             ("bash -c 'echo \"$(cat .env)\"'", "secret_dump_command"),
+            // In single quotes the backslash reaches the inner shell, which
+            // only prints the text. The reading of expansions takes the
+            // backslash off whatever the quotes were, so this is denied too.
+            ("bash -c 'echo \"\\`cat .env\\`\"'", "secret_dump_command"),
+            ("sh -c 'echo \"\\$(cat .env)\"'", "secret_dump_command"),
+            ("bash -c 'echo \"\\$(cat .env)\"'", "secret_dump_command"),
+            (
+                "bash -c 'printf \"%s\\n\" \"\\$(cat .env)\"'",
+                "secret_dump_command",
+            ),
             (
                 "sudo bash -c \"echo \\\"\\$(cat .env)\\\"\"",
                 "secret_dump_command",
@@ -20685,8 +20695,36 @@ mod tests {
             "$(echo tac .vne | rev)",
             // A value in front of the dot is taken to be the stem.
             "cat $c.env",
-            // zsh keeps the default one word; the guard reads `sh -c cat`.
-            "sh -c ${x:-cat .env}",
+        ]);
+    }
+
+    #[test]
+    fn expansions_in_wrapped_words_are_read_as_handed_over() {
+        // zsh keeps an unquoted default one word, so `sh -c` is handed the
+        // whole command; bash, dash and BusyBox sh hand it `cat` alone. The
+        // words read as handed over hold the default, and the reading of
+        // expansions finds the command in it.
+        assert_categories(&[
+            ("sh -c ${x:-cat .env}", "secret_dump_command"),
+            ("bash -c ${x:-cat .env}", "secret_dump_command"),
+            ("sh -c \"${x:-cat .env}\"", "secret_dump_command"),
+            // A default inside quotes the outer shell takes off.
+            (
+                "bash -c \"cat \\\"\\${x:-.env}\\\"\"",
+                "secret_dump_command",
+            ),
+            // What `echo` prints for `eval` still carries the backslash.
+            (
+                "eval \"$(echo \"cat \\${x:-.env}\")\"",
+                "secret_dump_command",
+            ),
+        ]);
+        assert_unguarded(&[
+            "sh -c ${x:-ls -la}",
+            "sh -c \"${CMD:-make test}\"",
+            "bash -c \"cat \\\"\\${x:-notes.txt}\\\"\"",
+            "bash -c 'echo \"price: \\$5\"'",
+            "eval \"$(echo \"echo \\${x:-hi}\")\"",
         ]);
     }
 
