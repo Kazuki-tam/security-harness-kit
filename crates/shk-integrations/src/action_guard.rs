@@ -14452,9 +14452,8 @@ mod tests {
         for command in ["cd ~/shk-no-such-project && ls", "cat .env.schema"] {
             assert_eq!(category(command, false), None, "{command}");
         }
-        // An absolute path is not behind the `cd`. A temporary directory on
-        // Windows cannot be written out here: its backslashes are escapes
-        // to a shell, and what is left of it is a relative path.
+        // A path the shell reads as absolute does not depend on the `cd`.
+        // (A drive-letter path is not one to the lookup.)
         #[cfg(unix)]
         {
             let absolute = format!(
