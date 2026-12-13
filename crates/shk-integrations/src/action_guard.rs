@@ -13848,16 +13848,18 @@ mod tests {
             );
             assert_eq!(category(command, true), None, "{command}");
         }
-        let absolute = format!(
-            "cd ~/shk-no-such-project && cat {}/.env.schema",
-            root.display()
-        );
-        for command in [
-            "cd ~/shk-no-such-project && ls",
-            "cat .env.schema",
-            absolute.as_str(),
-        ] {
+        for command in ["cd ~/shk-no-such-project && ls", "cat .env.schema"] {
             assert_eq!(category(command, false), None, "{command}");
+        }
+        // A path the shell reads as absolute does not depend on the `cd`.
+        // (A drive-letter path is not one to the lookup.)
+        #[cfg(unix)]
+        {
+            let absolute = format!(
+                "cd ~/shk-no-such-project && cat {}/.env.schema",
+                root.display()
+            );
+            assert_eq!(category(&absolute, false), None, "{absolute}");
         }
     }
 
