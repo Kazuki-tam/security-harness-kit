@@ -14449,16 +14449,19 @@ mod tests {
             );
             assert_eq!(category(command, true), None, "{command}");
         }
-        let absolute = format!(
-            "cd ~/shk-no-such-project && cat {}/.env.schema",
-            root.display()
-        );
-        for command in [
-            "cd ~/shk-no-such-project && ls",
-            "cat .env.schema",
-            absolute.as_str(),
-        ] {
+        for command in ["cd ~/shk-no-such-project && ls", "cat .env.schema"] {
             assert_eq!(category(command, false), None, "{command}");
+        }
+        // An absolute path is not behind the `cd`. A temporary directory on
+        // Windows cannot be written out here: its backslashes are escapes
+        // to a shell, and what is left of it is a relative path.
+        #[cfg(unix)]
+        {
+            let absolute = format!(
+                "cd ~/shk-no-such-project && cat {}/.env.schema",
+                root.display()
+            );
+            assert_eq!(category(&absolute, false), None, "{absolute}");
         }
     }
 
