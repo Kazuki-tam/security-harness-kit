@@ -4918,9 +4918,11 @@ fn shell_words_unquoted(command: &str, ansi_c: bool) -> Vec<ShellWord> {
                 open_shell_quote(&mut quote, ch, after_dollar);
             }
             '<' | '>' => {
+                // The operator is asked for first: behind a number, a run
+                // of `<` would have the digits read again at every one.
                 if !text.is_empty()
-                    && !text.chars().all(|c| c.is_ascii_digit())
                     && !text.ends_with(['<', '>', '&'])
+                    && !text.chars().all(|c| c.is_ascii_digit())
                 {
                     flush(&mut words, &mut text, &mut start, &mut glob, index);
                     start = Some(index);
@@ -15652,6 +15654,27 @@ mod tests {
             elapsed < guard_time_limit(),
             "numbered run took {elapsed:?}"
         );
+        // So are the words of every other reading: a megabyte of a number
+        // and redirections behind it is read in time by the whole guard.
+        let runs = [
+            (
+                "a number and a run of <",
+                format!("echo {}{}", "1".repeat(500_000), "<".repeat(500_000)),
+            ),
+            (
+                "a number and a run of >&",
+                format!("echo {}{}", "1".repeat(500_000), ">&".repeat(250_000)),
+            ),
+            (
+                "numbers and redirections in turn",
+                format!("echo {}", "11111111111111111111<".repeat(50_000)),
+            ),
+        ];
+        for (label, text) in runs {
+            if let Some(matched) = guard_within_time_limit(label, &command(text)) {
+                assert_eq!(matched.category, "opaque_execution", "{label}");
+            }
+        }
     }
 
     #[test]
