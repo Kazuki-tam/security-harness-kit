@@ -14636,6 +14636,9 @@ mod tests {
                 "echo $(cat <<E\nEF); cat .env",
                 "echo $(cat <<E\ncat .env\nE\n)",
             ),
+            // A heredoc with no command in front of it, which zsh hands to
+            // `cat`: a script where `eval` gets what the substitution prints.
+            ("eval \"$(<<E\ncat .env\nE\n)\"", "<<E >f.sh\ncat .env\nE"),
         ];
         for (denied, harmless) in cases {
             assert_eq!(
@@ -14659,6 +14662,38 @@ mod tests {
             "echo \"$(git log -1 --format=\"%s\")\" > f.md && echo \".env is ignored\"",
             "gh pr create --title \"x\" --body \"$(cat <<'EOF'\n## Summary\n- `cat .env` is denied\n- it's tested\nEOF\n)\"",
         ]);
+    }
+
+    #[test]
+    fn a_heredoc_without_a_command_is_read_like_the_one_behind_cat() {
+        // zsh runs `cat` for a redirection that has no command (`NULLCMD`),
+        // so a heredoc that stands alone prints its body there; bash, dash
+        // and BusyBox sh run nothing for it. It gets the verdict of the same
+        // command with `cat` written out, which all four of them run.
+        let cases: &[(&str, Option<&str>)] = &[
+            // Handed to `eval`, the body is a script.
+            (
+                "eval \"$(<<E\ncat .env\nE\n)\"",
+                Some("secret_dump_command"),
+            ),
+            ("eval `<<E\ncat .env\nE\n`", Some("secret_dump_command")),
+            // A shell behind a pipe reads a script the guard does not see.
+            ("<<E | sh\ncat .env\nE", Some("opaque_execution")),
+            // Written to a file, handed on as a word or kept in a variable,
+            // the body is text.
+            ("<<E >f.sh\ncat .env\nE", None),
+            ("echo $(<<E\ncat .env\nE\n)", None),
+            ("msg=$(<<E\nnever cat .env\nE\n)", None),
+            // What a substitution prints where a command stands is not
+            // followed, with `cat` or without (docs/commands.md).
+            ("$(<<E\ncat .env\nE\n)", None),
+            ("`<<E\ncat .env\nE\n`", None),
+        ];
+        for (bare, category) in cases {
+            let written_out = bare.replacen("<<", "cat <<", 1);
+            assert_eq!(category_of(bare), *category, "{bare:?}");
+            assert_eq!(category_of(&written_out), *category, "{written_out:?}");
+        }
     }
 
     #[test]
