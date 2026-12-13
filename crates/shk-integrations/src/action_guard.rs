@@ -6384,6 +6384,10 @@ mod shell_reading {
     /// Substitutions and expansions inside each other that are followed.
     const MAX_DEPTH: usize = 64;
 
+    /// Second readings of the text behind a `((` inside each other that
+    /// are followed: each one reads what it holds once more.
+    const MAX_SECOND_READINGS: usize = 4;
+
     /// The body of a substitution stays in the text of the command around
     /// it up to this many bytes.
     const MAX_KEPT_BODY_BYTES: usize = 64;
@@ -6432,6 +6436,7 @@ mod shell_reading {
             muted: 0,
             holes: Vec::new(),
             eval_word: false,
+            second_readings: 0,
         };
         reader.nested(text);
         reader.reading
@@ -6481,15 +6486,25 @@ mod shell_reading {
         parentheses: OnceCell<Vec<usize>>,
         /// The same for `[` and `]`.
         brackets: OnceCell<Vec<usize>>,
+        /// For every `(` no backslash escapes, the `)` that closes it when
+        /// only those count that no backslash escapes.
+        unescaped_parentheses: OnceCell<Vec<usize>>,
     }
 
     /// For every `open`, the index of the `close` that pairs with it, or
-    /// `usize::MAX`.
-    fn pairs(bytes: &[u8], open: u8, close: u8) -> Vec<usize> {
+    /// `usize::MAX`. With `escapes`, a character behind a backslash is
+    /// neither.
+    fn pairs(bytes: &[u8], open: u8, close: u8, escapes: bool) -> Vec<usize> {
         let mut closing = vec![usize::MAX; bytes.len()];
         let mut opened = Vec::new();
+        let mut escaped = false;
         for (index, byte) in bytes.iter().enumerate() {
-            if *byte == open {
+            if std::mem::take(&mut escaped) {
+                continue;
+            }
+            if *byte == b'\\' {
+                escaped = escapes;
+            } else if *byte == open {
                 opened.push(index);
             } else if *byte == close
                 && let Some(start) = opened.pop()
@@ -6507,6 +6522,7 @@ mod shell_reading {
                 bytes: text.as_bytes(),
                 parentheses: OnceCell::new(),
                 brackets: OnceCell::new(),
+                unescaped_parentheses: OnceCell::new(),
             }
         }
 
@@ -6593,14 +6609,28 @@ mod shell_reading {
         fn arithmetic_end(&self, inner: usize) -> Option<usize> {
             let closing = self
                 .parentheses
-                .get_or_init(|| pairs(self.bytes, b'(', b')'));
-            let end = *closing.get(inner)?;
+                .get_or_init(|| pairs(self.bytes, b'(', b')', false));
+            self.followed_by_parenthesis(*closing.get(inner)?)
+        }
+
+        /// The same when a parenthesis behind a backslash does not count.
+        fn arithmetic_end_unescaped(&self, inner: usize) -> Option<usize> {
+            let closing = self
+                .unescaped_parentheses
+                .get_or_init(|| pairs(self.bytes, b'(', b')', true));
+            self.followed_by_parenthesis(*closing.get(inner)?)
+        }
+
+        /// `end`, when it is the index of a `)` that another one follows.
+        fn followed_by_parenthesis(&self, end: usize) -> Option<usize> {
             (end != usize::MAX && self.at(end + 1) == Some(b')')).then_some(end)
         }
 
         /// The index of the `]` that closes the `[` at `open`.
         fn bracket_end(&self, open: usize) -> Option<usize> {
-            let closing = self.brackets.get_or_init(|| pairs(self.bytes, b'[', b']'));
+            let closing = self
+                .brackets
+                .get_or_init(|| pairs(self.bytes, b'[', b']', false));
             closing.get(open).copied().filter(|end| *end != usize::MAX)
         }
     }
@@ -6617,6 +6647,8 @@ mod shell_reading {
         holes: Vec<(usize, usize)>,
         /// The word being read belongs to an `eval` command.
         eval_word: bool,
+        /// The second readings of the text behind a `((` that are under way.
+        second_readings: usize,
     }
 
     impl Reader {
@@ -6781,17 +6813,21 @@ mod shell_reading {
                             // A pattern list may open with a parenthesis.
                             b'(' if in_patterns => {}
                             b'(' => {
-                                let arithmetic = (token_start
+                                let inner = pos + 1;
+                                let double = token_start
                                     && self.shell.arithmetic_command()
-                                    && source.at(pos + 1) == Some(b'('))
-                                .then(|| source.arithmetic_end(pos + 1))
-                                .flatten();
+                                    && source.at(inner) == Some(b'(');
+                                let arithmetic =
+                                    double.then(|| source.arithmetic_end(inner)).flatten();
                                 match arithmetic {
                                     Some(end) => {
-                                        self.arithmetic(source, pos + 2, end, &mut inherited);
+                                        self.arithmetic(source, inner + 1, end, &mut inherited);
                                         pos = end + 1;
                                     }
                                     None => open += 1,
+                                }
+                                if double {
+                                    self.arithmetic_past_escapes(source, inner, arithmetic);
                                 }
                             }
                             b')' => {
@@ -6917,16 +6953,20 @@ mod shell_reading {
             let next = source.joined(pos + 1);
             match source.at(next) {
                 Some(b'(') => {
-                    let arithmetic = (source.at(next + 1) == Some(b'('))
-                        .then(|| source.arithmetic_end(next + 1))
-                        .flatten();
-                    match arithmetic {
+                    let inner = next + 1;
+                    let double = source.at(inner) == Some(b'(');
+                    let arithmetic = double.then(|| source.arithmetic_end(inner)).flatten();
+                    let end = match arithmetic {
                         Some(end) => {
-                            self.arithmetic(source, next + 2, end, heredocs);
+                            self.arithmetic(source, inner + 1, end, heredocs);
                             end + 2
                         }
-                        None => self.substitution(source, next + 1, heredocs),
+                        None => self.substitution(source, inner, heredocs),
+                    };
+                    if double {
+                        self.arithmetic_past_escapes(source, inner, arithmetic);
                     }
+                    end
                 }
                 Some(b'{') => self.parameter(source, next + 1, quoted, heredocs),
                 Some(b'[') if self.shell.arithmetic_brackets() => {
@@ -7032,6 +7072,40 @@ mod shell_reading {
                     _ => pos + 1,
                 };
             }
+        }
+
+        /// Reads the text behind the `((` whose second parenthesis is at
+        /// `inner` as arithmetic a second time, when it is arithmetic
+        /// further than `read` (how far it was read as such) once the
+        /// parentheses a backslash escapes are left out. The shells leave
+        /// them out when they look for the closing `))` (all four an
+        /// escaped `)`, all but zsh an escaped `(`) and expand every
+        /// substitution up to there, also where the first reading sees a
+        /// quote, a comment or the body of a heredoc. What the first
+        /// reading found stays as it is.
+        fn arithmetic_past_escapes(
+            &mut self,
+            source: &Source<'_>,
+            inner: usize,
+            read: Option<usize>,
+        ) {
+            let Some(end) = source.arithmetic_end_unescaped(inner) else {
+                return;
+            };
+            if read.is_some_and(|read| read >= end) {
+                return;
+            }
+            if self.second_readings >= MAX_SECOND_READINGS {
+                self.reading.incomplete = true;
+                return;
+            }
+            self.second_readings += 1;
+            // The command around keeps the text and the heredocs the first
+            // reading gave it.
+            let holes = std::mem::take(&mut self.holes);
+            self.arithmetic(source, inner + 1, end, &mut Vec::new());
+            self.holes = holes;
+            self.second_readings -= 1;
         }
 
         /// Reads the backtick substitution that opens at `pos` and returns
@@ -14636,6 +14710,18 @@ mod tests {
                 "echo $(cat <<E\nEF); cat .env",
                 "echo $(cat <<E\ncat .env\nE\n)",
             ),
+            // `$((` … `))` with an escaped parenthesis in it: no shell
+            // counts that one, so the text is arithmetic, in which `<<`
+            // opens no heredoc and every substitution runs.
+            (
+                "`$((\\`\\)\\`<<\"F\"\n\\`cat .env\\`F))`",
+                "cat > notes.md <<'EOF'\n`$((\\`\\)\\`<<\"F\"\n\\`cat .env\\`F))`\nEOF",
+            ),
+            // The same for the arithmetic command of bash and zsh.
+            (
+                "`((\\\\)<<\"F\"\n\\`cat .env\\`F))`",
+                "cat > notes.md <<'EOF'\n`((\\\\)<<\"F\"\n\\`cat .env\\`F))`\nEOF",
+            ),
         ];
         for (denied, harmless) in cases {
             assert_eq!(
@@ -14659,6 +14745,52 @@ mod tests {
             "echo \"$(git log -1 --format=\"%s\")\" > f.md && echo \".env is ignored\"",
             "gh pr create --title \"x\" --body \"$(cat <<'EOF'\n## Summary\n- `cat .env` is denied\n- it's tested\nEOF\n)\"",
         ]);
+    }
+
+    #[test]
+    fn escaped_parentheses_do_not_end_arithmetic() {
+        // All four shells run the command in each of these: the escaped
+        // parenthesis does not close the arithmetic.
+        for denied in [
+            "`$((\\`\\) #\\`<<\"F\"\n\\`cat .env\\`F))`",
+            "`$((\\`\\$\\)\\`<<\"F\"\n\\`cat .env\\`F))`",
+            "`: $((\\`\\)\\`<<\"F\"\n\\`cat .env\\`F))`",
+            "`$((\\\\)<<\"F\"\n\\`cat .env\\`F))`",
+            "`echo \"$((\\\\)<<\"F\"\n\\`cat .env\\`F))\"`",
+        ] {
+            assert_eq!(
+                category_reading_shells(denied),
+                Some("secret_dump_command"),
+                "{denied:?}"
+            );
+        }
+        // Arithmetic with escaped parentheses and nothing to deny in it.
+        assert_unguarded(&[
+            "echo $(( \\( 1 + 2 \\) * 3 ))",
+            "echo `echo $((\\\\) 1 ))`",
+            "n=$((find . \\( -name a -o -name b \\)) | wc -l)",
+        ]);
+        // Such text is read twice, and what it holds with it: that is
+        // followed four levels deep, and in any number side by side.
+        let nested = |depth: usize, innermost: &str| {
+            let mut text = innermost.to_string();
+            for _ in 0..depth {
+                text = format!("$((\\) $({text}) ))");
+            }
+            format!("echo {text}")
+        };
+        assert_eq!(category_of(&nested(4, "echo hi")), None);
+        assert_eq!(
+            category_reading_shells(&nested(4, "$(cat .env)")),
+            Some("secret_dump_command")
+        );
+        assert_eq!(category_of(&nested(5, "echo hi")), Some("opaque_execution"));
+        assert_eq!(
+            category_of(&nested(40, "echo hi")),
+            Some("opaque_execution")
+        );
+        let row = format!("echo {}", vec!["$((\\)1))"; 400].join(" "));
+        assert_eq!(category_of(&row), None);
     }
 
     #[test]
