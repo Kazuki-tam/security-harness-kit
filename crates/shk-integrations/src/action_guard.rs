@@ -3587,7 +3587,13 @@ impl PlainTailScreen {
             every_word: tail.contains(SHELL_SPECIAL_CHARS)
                 || tail.contains("/proc/self/environ")
                 // Dropped when the text is normalised for matching.
-                || tail.trim_end().ends_with(":*"),
+                || tail.trim_end().ends_with(":*")
+                // Behind a `}` that ends a group another command starts: a
+                // command that starts at a word in front of it may be denied
+                // for that one.
+                || (!scan.comments.as_before
+                    && tail.contains('}')
+                    && !zsh_group_ends(tail, scan.comments.ansi_c).is_empty()),
             unwrap_prefixes: scan.unwrap_prefixes,
             deny_prefixes: Vec::new(),
             deny_needles: Vec::new(),
@@ -3828,7 +3834,13 @@ fn detect_command(
     // front of `clean_segments`: a run of one command needs no lookup there.
     let mut recent = [("", 0); 4];
     let mut next_recent = 0;
-    for raw_segment in split_command_segments(&filtered, &scan.comments) {
+    let segments = split_command_segments(&filtered, &scan.comments);
+    // The reader before took every `}` behind a word for part of the word.
+    let segments = match scan.comments.as_before {
+        true => segments,
+        false => with_groups_ended_as_zsh_ends_them(segments, scan.comments.ansi_c),
+    };
+    for raw_segment in segments {
         if scan.unwrap_prefixes
             && scan.profile.includes(ActionCategory::OpaqueExecution)
             && bare_shell_segment(raw_segment, &scan.comments)
@@ -5334,6 +5346,96 @@ fn split_command_segments<'c>(command: &'c str, comments: &CommentReading) -> Ve
         segments.push(segment);
     }
     segments
+}
+
+/// The byte offsets in `segment` of every `}` that may end a `{ …` group as
+/// zsh reads one. There a `}` outside quotes at the end of a word ends the
+/// group wherever it stands, also right behind the word (`{ cat file}`),
+/// unless a `{` of the same word pairs with it (`a{b,c}`, `${name}`). bash,
+/// dash and BusyBox sh take such a brace for part of the word. Of several at
+/// the end of one word zsh takes the last; here each counts, so that what is
+/// left of the word is read the same way wherever it is read again.
+fn zsh_group_ends(segment: &str, ansi_c: bool) -> Vec<usize> {
+    let mut ends = Vec::new();
+    // The braces the word has open, and the first of the `}` it ends with
+    // so far.
+    let mut open = 0usize;
+    let mut last = None;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut after_dollar = false;
+    for (index, ch) in segment.char_indices() {
+        let was_after_dollar = std::mem::take(&mut after_dollar);
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            // The word goes on behind the brace.
+            last = None;
+            continue;
+        }
+        if matches!(ch, '\'' | '"') {
+            if open_shell_quote(&mut quote, ch, ansi_c && was_after_dollar) {
+                last = None;
+            }
+            continue;
+        }
+        if quote.is_some() {
+            continue;
+        }
+        // `$$` is the PID parameter: a quote after it is a plain quote.
+        after_dollar = ch == '$' && !was_after_dollar;
+        match ch {
+            '{' => {
+                open += 1;
+                last = None;
+            }
+            '}' if open > 0 => {
+                open -= 1;
+                last = None;
+            }
+            '}' => {
+                last.get_or_insert(index);
+            }
+            // A redirection ends the word, and so does a backtick where the
+            // splitter cut a substitution in two.
+            _ if ch.is_whitespace() || matches!(ch, '<' | '>' | '`') => {
+                ends.extend(last.take().map_or(0..0, |first| first..index));
+                open = 0;
+            }
+            _ => last = None,
+        }
+    }
+    ends.extend(last.map_or(0..0, |first| first..segment.len()));
+    ends
+}
+
+/// `segments`, each followed by what stands in front of, between and behind
+/// the `}` that end a group in it as zsh reads it (`zsh_group_ends`): the
+/// commands zsh runs where the other shells read one longer word.
+fn with_groups_ended_as_zsh_ends_them(segments: Vec<&str>, ansi_c: bool) -> Vec<&str> {
+    if !segments.iter().any(|segment| segment.contains('}')) {
+        return segments;
+    }
+    let mut read = Vec::with_capacity(segments.len() + 2);
+    for segment in segments {
+        read.push(segment);
+        if !segment.contains('}') {
+            continue;
+        }
+        let mut start = 0;
+        for end in zsh_group_ends(segment, ansi_c) {
+            read.push(&segment[start..end]);
+            start = end + 1;
+        }
+        if start > 0 {
+            read.push(&segment[start..]);
+        }
+    }
+    read.retain(|segment| !segment.trim().is_empty());
+    read.iter().map(|segment| segment.trim()).collect()
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -14636,6 +14738,11 @@ mod tests {
                 "echo $(cat <<E\nEF); cat .env",
                 "echo $(cat <<E\ncat .env\nE\n)",
             ),
+            // zsh: a `}` right behind a word ends the group.
+            (
+                "echo \"$(echo \"it's\")\"; { cat .env}",
+                "echo \"$(echo \"it's\")\"; { echo cat .env}",
+            ),
         ];
         for (denied, harmless) in cases {
             assert_eq!(
@@ -14650,6 +14757,12 @@ mod tests {
             );
             assert_eq!(category_of(harmless), None, "{harmless:?}");
         }
+        // zsh ends a `{ …` group at a `}` right behind a word; bash, dash
+        // and BusyBox sh take the brace for part of the name. Nothing here
+        // is quoted, so the shells nest it alike and every reading of this
+        // release finds it.
+        assert_eq!(category_of("{ cat .env}"), Some("secret_dump_command"));
+        assert_eq!(category_of("{ echo cat .env}"), None);
         // Text that only names the file, with quotes inside substitutions.
         assert_unguarded(&[
             "git commit -m \"$(cat <<'EOF'\ndocs: don't cat .env in examples\n\nIt's \"done\".\nEOF\n)\"",
@@ -14659,6 +14772,83 @@ mod tests {
             "echo \"$(git log -1 --format=\"%s\")\" > f.md && echo \".env is ignored\"",
             "gh pr create --title \"x\" --body \"$(cat <<'EOF'\n## Summary\n- `cat .env` is denied\n- it's tested\nEOF\n)\"",
         ]);
+    }
+
+    #[test]
+    fn a_brace_behind_a_word_ends_a_group_as_zsh_reads_it() {
+        // zsh (`zsh -f`) runs the guarded command in each of these. bash,
+        // dash and BusyBox sh read the brace as part of the word.
+        assert_categories(&[
+            ("{ cat .env}", "secret_dump_command"),
+            ("{ echo hi; cat .env}", "secret_dump_command"),
+            ("{ cat .env} > /dev/null", "secret_dump_command"),
+            ("{ cat .en{v,x}}", "secret_dump_command"),
+            ("{ cat .en?}", "secret_dump_command"),
+            ("{ head -c 5 .env}", "secret_dump_command"),
+            ("f() { cat .env}; f", "secret_dump_command"),
+            ("echo $({ cat .env})", "secret_dump_command"),
+            ("echo `{ cat .env}`", "secret_dump_command"),
+            ("x=\"$({ cat .env})\"", "secret_dump_command"),
+            ("{ { cat .env} }", "secret_dump_command"),
+            ("for x in 1; do { cat .env}; done", "secret_dump_command"),
+            ("zsh -c '{ cat .env}'", "secret_dump_command"),
+            ("zsh <<EOF\n{ cat .env}\nEOF", "secret_dump_command"),
+            // Not only a dotenv argument: the command in front of the brace
+            // is read as any other.
+            ("{ printenv}", "environment_dump"),
+            ("{ echo cHdk | base64 -d | sh}", "opaque_execution"),
+            ("{ source .env}", "secret_dump_command"),
+        ]);
+        // The plain-word screen behind a wrapper takes the command behind
+        // the brace for a command as well.
+        assert_eq!(
+            category_of("xargs -n 1 a b c d e f g h word } printenv end"),
+            category_of("xargs -n 1 a b c d e f g h word } printenv 'end'"),
+        );
+        assert_unguarded(&[
+            // The same group around commands that only name the file.
+            "{ echo cat .env}",
+            "{ ls -la .env}",
+            "{ git add .env}",
+            // The brace is escaped, or the word goes on behind it.
+            "{ cat .env\\}",
+            "{ cat .env}x",
+            // Inside quotes it is text.
+            "echo \"{ cat .env}\"",
+            "git commit -m \"fix: read { cat .env} as zsh reads it\"",
+            // A `}` that pairs with a `{` of its word ends no group.
+            "docker inspect -f {{.State.Running}} web",
+            "git stash show stash@{0}",
+            "find . -name '*.rs' -exec wc -l {} +",
+            "echo ${HOME} a{b,c}",
+            // Harmless commands in a group zsh ends this way.
+            "f() { cargo fmt --all}; f",
+            "{ npm test} && echo ok",
+        ]);
+    }
+
+    #[test]
+    fn group_ends_are_the_braces_no_brace_of_their_word_pairs_with() {
+        let ends = |segment| zsh_group_ends(segment, true);
+        assert_eq!(ends("{ cat file}"), [10]);
+        assert_eq!(ends("{ cat a{b,c}}"), [12]);
+        assert_eq!(ends("{ echo a} always { echo b }"), [8, 26]);
+        assert_eq!(ends("{ cat file}>out"), [10]);
+        assert_eq!(ends("{ cat \"file\"}"), [12]);
+        // Every one of several counts.
+        assert_eq!(ends("{ { echo a}}"), [10, 11]);
+        for none in [
+            "echo a{b,c} ${x} {} stash@{0}",
+            "echo \\} '}' \"}\" $'}'",
+            "echo a}b }c",
+            "{ echo a}\\",
+            "{ echo a; ",
+        ] {
+            assert!(ends(none).is_empty(), "{none}");
+        }
+        // Without ANSI-C quoting the `$` is text and the quote a plain one.
+        assert_eq!(zsh_group_ends("echo $'\\'}", false), [9]);
+        assert!(zsh_group_ends("echo $'\\'}", true).is_empty());
     }
 
     #[test]
