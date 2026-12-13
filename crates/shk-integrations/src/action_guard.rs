@@ -7353,6 +7353,10 @@ mod shell_reading {
                                         words.list = None;
                                     } else if opened.is_none_or(|opened| {
                                         !source.slice(opened + 1, pos).trim().is_empty()
+                                            // zsh: `=()` substitutes as `=(…)` does.
+                                            || grouping
+                                                && word_start < opened
+                                                && source.slice(word_start, opened) == "="
                                     }) {
                                         // Not the `()` of a function.
                                         place = Place::Closed;
@@ -15713,6 +15717,11 @@ mod tests {
             (
                 "x=$(<<F : >& (;)\ncat .env",
                 "x=$(cat <<F; : >& (a)\ncat .env\nF\n)",
+            ),
+            // An empty `=()` substitutes as `=(…)` does: the word goes on.
+            (
+                "x=$(<<F : =()(;)\ncat .env",
+                "x=$(cat <<F; : =()(a)\ncat .env\nF\n)",
             ),
             // bash: an operator between the parentheses of an array is a
             // syntax error behind which it goes on. It drops the line with
