@@ -729,6 +729,13 @@ thread_local! {
     static SCHEMA_LOOKUP: RefCell<SchemaLookup> = RefCell::new(SchemaLookup::default());
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Off in the test that looks a directory up as a process does whose
+    /// environment names no home directory.
+    static HOME_IS_KNOWN: Cell<bool> = const { Cell::new(true) };
+}
+
 /// Schema paths of one payload that are looked up; a further one is taken
 /// for a disguise.
 const MAX_SCHEMA_PATHS: usize = 256;
@@ -859,6 +866,17 @@ impl SchemaLookup {
             }
             let toplevels = self.toplevels();
             let home_directory = home.as_ref().ok().map(std::path::PathBuf::from);
+            #[cfg(test)]
+            let home_directory = home_directory.filter(|_| HOME_IS_KNOWN.with(Cell::get));
+            // Where `~` leads is not known here, and the shell may know
+            // (it asks the system for the user's home directory).
+            let homeless = home_directory.is_none()
+                && named
+                    .literal
+                    .iter()
+                    .map(|(start, _)| start)
+                    .chain(named.patterns.iter().map(|(start, _)| start))
+                    .any(|start| *start == schema_words::Start::Home);
             let starts = |start: schema_words::Start, base: Option<&std::path::Path>| {
                 let mut starts = Vec::new();
                 match start {
@@ -876,7 +894,7 @@ impl SchemaLookup {
                 }
                 starts
             };
-            let mut cut = named.too_many || words.len() >= MAX_DIRECTORY_WORDS;
+            let mut cut = named.too_many || homeless || words.len() >= MAX_DIRECTORY_WORDS;
             for (start, path) in &named.literal {
                 let mut spelled = Vec::new();
                 match start {
@@ -3297,7 +3315,16 @@ impl<'a> CommandScan<'a> {
             let consumers = reading
                 .owners
                 .iter()
-                .map(|owner| heredoc_consumer(owner))
+                .map(|owner| {
+                    // The shell drops escaped line breaks before it reads a
+                    // word: a name may be written across one.
+                    heredoc_consumer(owner).or_else(|| {
+                        owner
+                            .contains("\\\n")
+                            .then(|| heredoc_consumer(&without_escaped_line_breaks(owner)))
+                            .flatten()
+                    })
+                })
                 .collect::<Vec<_>>();
             for heredoc in reading.heredocs {
                 let consumer = match heredoc.evaluated {
@@ -4550,6 +4577,28 @@ fn heredoc_consumer(owner_line: &str) -> Option<HeredocConsumer> {
     let mut reader = HeredocConsumerReader::default();
     reader.read(owner_line);
     reader.consumer()
+}
+
+/// `line` without the line breaks a backslash escapes, as the shell reads its
+/// words. A backslash behind another one escapes nothing.
+fn without_escaped_line_breaks(line: &str) -> String {
+    let mut joined = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            joined.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\n') => {}
+            Some(escaped) => {
+                joined.push(ch);
+                joined.push(escaped);
+            }
+            None => joined.push(ch),
+        }
+    }
+    joined
 }
 
 /// `heredoc_consumer` for a line that is handed over in pieces, each a blank
@@ -6210,9 +6259,9 @@ fn read_shell_line(
 /// use it left out, 60,000 generated commands were compared with the
 /// release before: 31 of them were denied there and allowed without these
 /// readings, and one of the 31 runs its denied part in a real shell
-/// (BusyBox `sh` 1.36.1). It
-/// is a heredoc whose delimiter holds a backtick substitution and whose
-/// body has a line that ends in a backslash in front of the closing line:
+/// (BusyBox `sh` 1.36.1). It is a heredoc whose delimiter holds a backtick
+/// substitution and whose body has a line that ends in a backslash in front
+/// of the closing line:
 ///
 /// ```text
 /// echo hi <<E`x`
@@ -14376,6 +14425,44 @@ mod tests {
     }
 
     #[test]
+    fn dotenv_schema_behind_a_home_directory_that_is_not_known_is_not_exempt() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::write(root.join(".env.schema"), "APP_ENV=development\n").unwrap();
+        let category = |command: &str, home_is_known: bool| {
+            HOME_IS_KNOWN.with(|flag| flag.set(home_is_known));
+            let stdin = bash_payload(command);
+            let matched = detect_dangerous_action_in(&stdin, &ActionGuardConfig::default(), root);
+            HOME_IS_KNOWN.with(|flag| flag.set(true));
+            matched.unwrap().map(|matched| matched.category)
+        };
+        // The shell finds the home directory without the environment's help.
+        for command in [
+            "cd ~/shk-no-such-project && cat .env.schema",
+            "cd && cat .env.schema",
+            "cd ~/shk-no-such-*/ && cat .env.schema",
+        ] {
+            assert_eq!(
+                category(command, false),
+                Some("secret_dump_command"),
+                "{command}"
+            );
+            assert_eq!(category(command, true), None, "{command}");
+        }
+        let absolute = format!(
+            "cd ~/shk-no-such-project && cat {}/.env.schema",
+            root.display()
+        );
+        for command in [
+            "cd ~/shk-no-such-project && ls",
+            "cat .env.schema",
+            absolute.as_str(),
+        ] {
+            assert_eq!(category(command, false), None, "{command}");
+        }
+    }
+
+    #[test]
     #[cfg(unix)]
     fn dotenv_schema_behind_a_directory_that_cannot_be_listed_is_not_exempt() {
         use std::os::unix::fs::PermissionsExt;
@@ -15048,6 +15135,16 @@ mod tests {
             (
                 "echo \"$(echo \"it's\")\"; cat .env",
                 "echo \"$(echo \"it's\")\"; echo cat .env",
+            ),
+            // The name of the shell that reads a heredoc, written across an
+            // escaped line break.
+            (
+                "bas\\\nh <<EOF\ncat .env\nEOF",
+                "te\\\ne notes.md <<EOF\nnever cat .env\nEOF",
+            ),
+            (
+                "x=\"a\\\\\n\"; bas\\\nh <<EOF\ncat .env\nEOF",
+                "x=\"a\\\\\n\"; te\\\ne notes.md <<EOF\nnever cat .env\nEOF",
             ),
             // A heredoc opened inside backticks that end before its body.
             (

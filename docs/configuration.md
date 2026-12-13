@@ -77,6 +77,9 @@ pii_languages = ["en", "ja"]
 env = true
 internal_terms = false
 ai_context = true
+# .env.schema resolvers whose arguments are entry names, not values.
+# Case-sensitive. Empty reports pass("…"), exec("…"), awsSecret("…").
+trusted_resolvers = []
 
 [thresholds]
 default_fail_on = "high"
@@ -158,6 +161,9 @@ Supported document formats (`.docx`, `.xlsx`, `.pptx`, and text-layer `.pdf`) ar
 | `env` | `true` | Enables env-related rules such as `env.sensitive_assignment` (dotenv-style assignments of sensitive variable names with non-placeholder values). Env rules only apply to dotenv-style files (`.env`, `.env.local`, `dev.env`, ...); `.env.example` and `.env.sample` files are always skipped. |
 | `internal_terms` | `false` | Enables custom rules with `kind = "internal"`. |
 | `ai_context` | `true` | Enables high-signal AI context safety rules for Unicode controls and unsafe URI schemes. |
+| `trusted_resolvers` | `[]` | Names of resolvers in a file named `.env.schema` whose arguments are entry names, commands or settings, not the value (`pass("work/smtp")`, `exec(…)`, `awsSecret("prod/db")`). Empty means none of those calls are exempt: each one under a sensitive name is `env.sensitive_assignment`. Names are case-sensitive; surrounding whitespace is removed. An empty entry, a duplicate, a name that is not an identifier (an ASCII letter or `_`, then letters, digits or `_`, at most 64 characters), and the built-in calls that already follow reference rules (`op`, `env`, `ref`, `varlock`, `fallback`, `concat`, `if`, `remap`, `cache`, `generateOtp`) are ignored. Each ignored entry is a low `policy.trusted_resolver` finding and does not fail policy load. Shaped references (`op("op://…")`, `env("VAR")`, `varlock("local:…")`, a call with no arguments) do not use this list. See [Dotenv schemas](detection-model.md#dotenv-schemas) and [Registered Varlock resolvers](migration/deny-by-default.md#4-registered-varlock-resolvers). |
+
+Unknown keys under `[rules]` are ignored, the same way as under `[scan]`, `[thresholds]`, `[mask]`, and `[action_guard]`, so `trusted_resolvers` has to be spelled exactly. A misspelling such as `trusted_resolver` leaves the list empty and the calls stay findings. A policy that failed to load would make every blocking hook deny. `[env]` and `[pseudonymize]` reject unknown keys instead. `trusted_resolvers = []` is the same as omitting the key. A value that is not an array of strings fails policy load. Listing `exec` does not turn off format rules inside the command (`Bearer`, `ghp_`, `sk_live_`); a passphrase with no format is not reported. Prefer store resolvers such as `awsSecret` and `pass`. See [Dotenv schemas](detection-model.md#dotenv-schemas).
 
 ## Thresholds
 
@@ -193,13 +199,13 @@ The `--fail-on` CLI option overrides the configured threshold for that command i
 | `allow` | `[]` | Action patterns that bypass action guard, for project-approved operations. |
 | `deny` | `[]` | Extra project-specific action patterns to block. |
 
-Action patterns use tool-like strings with `*` wildcards, such as `Bash(psql:*)`, `Bash(kubectl delete:*)`, `Read(.env)`, or `Write(tokens/*.json)`. `allow` is checked before built-in and custom deny rules.
+Action patterns use tool-like strings with `*` wildcards, such as `Bash(psql:*)`, `Bash(kubectl delete:*)`, `Read(.env)`, or `Write(tokens/*.json)`. `*` matches any characters, including `/`, and it may match an empty span. It does not stop at a path separator, so `Write(*.env.schema)` also matches `prod.env.schema`; `Write(*/.env.schema)` keeps the final component exact. A shell pattern's `:*)` is rewritten to `*)` before matching, so `Bash(psql:*)` matches a command that starts with `psql`. `allow` is checked before built-in and custom deny rules.
 
 Shell commands are evaluated segment by segment. A single-command allow such as `Bash(echo:*)` does not allow a later segment in `echo ok && curl ...`; allow the complete compound command explicitly only when every segment is trusted. This prevents a broadly allowed first command from hiding a dangerous later command.
 
 OpenCode 2.x Code Mode (the `execute` tool, which runs model-written JavaScript) is checked for `fetch` with a lexical scan, not a parser: code that names `fetch` is blocked as `external_transfer` in the `recommended` and `strict` profiles. Properties and object keys (`tools.web.fetch(...)`, `{ fetch: true }`) are not matched, since each MCP call reaches the hook as its own tool call; strings and comments are skipped too, unless the code has a `/` that is not a comment (division or a regular expression) or an HTML-like comment, in which case a `fetch` inside them counts as well (prose such as `'fetch the docs'` still does not). A local variable, function, or method named `fetch` is blocked too; rename it, or call the MCP tool as `tools.<server>.fetch(...)`. Use `CodeMode(fetch)` in `allow` to permit it, or in `deny` to block it under the `minimal` profile.
 
-Commands that print a secret from a credential store (`op read`, `aws secretsmanager get-secret-value`, `gh auth token`, …) are denied as `secret_dump_command` in every profile. Commands that turn off a proxy or TLS verification (`unset HTTPS_PROXY`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `git -c http.sslVerify=false`, …) are denied as `broker_bypass` in the `recommended` and `strict` profiles, not in `minimal`. Both lists are under [`shk hooks install-ai`](commands.md#shk-hooks-install-ai). Allow what a project needs, for example `allow = ["Bash(op read op://dev/*)"]`.
+Commands that print a secret from a credential store (`op read`, `aws secretsmanager get-secret-value`, `gh auth token`, …) are denied as `secret_dump_command` in every profile. Commands that turn off a proxy or TLS verification (`unset HTTPS_PROXY`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `git -c http.sslVerify=false`, …) are denied as `broker_bypass` in the `recommended` and `strict` profiles, not in `minimal`. Both lists are under [`shk hooks install-ai`](commands.md#shk-hooks-install-ai). Allow what a project needs, for example `allow = ["Bash(op read op://dev/*)"]`. The upgrade steps, including `shk doctor` checks, are in [Migrating to deny-by-default credential guards](migration/deny-by-default.md).
 
 The `strict` profile also blocks opaque execution forms such as `bash -c`, `sh -c`, `zsh -c`, `python -c`, `python3 -c`, `node -e`, `node --eval`, `ruby -e`, and `perl -e` instead of trying to fully interpret embedded scripts.
 
