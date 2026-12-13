@@ -6314,7 +6314,8 @@ mod reading_before {
 /// (`ls "$(pwd)/src"`): what it is may decide what the command does.
 mod shell_reading {
     use super::push_ansi_c_escape;
-    use std::cell::OnceCell;
+    use std::cell::{Cell, OnceCell, RefCell};
+    use std::collections::HashMap;
 
     /// The shells whose readings are told apart.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6379,6 +6380,13 @@ mod shell_reading {
         fn delimiter_ends_at_parenthesis(self) -> bool {
             self == Shell::Bash
         }
+
+        /// Text behind `((` that turns out to be no arithmetic is read
+        /// again as a command from further on than where it starts
+        /// (`Reader::arithmetic_attempt`). Elsewhere from where it starts.
+        fn rereads_from_further_on(self) -> bool {
+            self == Shell::Zsh
+        }
     }
 
     /// Substitutions and expansions inside each other that are followed.
@@ -6419,8 +6427,8 @@ mod shell_reading {
         /// The lines that open heredocs.
         pub(super) owners: Vec<String>,
         pub(super) heredocs: Vec<Heredoc>,
-        /// The text nests deeper than is followed: not all of its commands
-        /// were found.
+        /// The text nests deeper than is followed, or a shell reads it in a
+        /// way that is not followed: not all of its commands were found.
         pub(super) incomplete: bool,
     }
 
@@ -6432,6 +6440,7 @@ mod shell_reading {
             muted: 0,
             holes: Vec::new(),
             eval_word: false,
+            skipped: 0,
         };
         reader.nested(text);
         reader.reading
@@ -6473,6 +6482,18 @@ mod shell_reading {
         "then", "do", "else", "elif", "if", "while", "until", "{", "}", "!", "time", "coproc",
     ];
 
+    /// What zsh makes of the text behind a `((`.
+    #[derive(Clone, Copy)]
+    enum Attempt {
+        /// Arithmetic, up to the `))` whose first parenthesis is at `end`.
+        /// `lost` as `Reader::arithmetic_text` counts it.
+        Arithmetic { end: usize, lost: usize },
+        /// No arithmetic: zsh reads on at `start`, as a command.
+        Reread { start: usize },
+        /// The text ends first: zsh runs none of it.
+        Unclosed,
+    }
+
     struct Source<'t> {
         text: &'t str,
         bytes: &'t [u8],
@@ -6481,6 +6502,22 @@ mod shell_reading {
         parentheses: OnceCell<Vec<usize>>,
         /// The same for `[` and `]`.
         brackets: OnceCell<Vec<usize>>,
+        /// In the body of a backtick substitution: where the characters
+        /// stand that the backticks took a backslash off, in rising order.
+        unescaped: Vec<usize>,
+        /// Escaped line breaks are still there when the shell reads the
+        /// text. From the body of a heredoc it has taken them by then.
+        keeps_line_breaks: bool,
+        /// Where the last escaped line break starts; found when first
+        /// asked for.
+        last_line_break: OnceCell<Option<usize>>,
+        /// What zsh makes of the `((` whose second parenthesis is at the
+        /// key.
+        attempts: RefCell<HashMap<usize, Attempt>>,
+        /// How many more characters may be read to find that out. It keeps
+        /// the time linear where many `((` are each read to the end of the
+        /// text.
+        attempt_budget: Cell<usize>,
     }
 
     /// For every `open`, the index of the `close` that pairs with it, or
@@ -6507,6 +6544,46 @@ mod shell_reading {
                 bytes: text.as_bytes(),
                 parentheses: OnceCell::new(),
                 brackets: OnceCell::new(),
+                unescaped: Vec::new(),
+                keeps_line_breaks: true,
+                last_line_break: OnceCell::new(),
+                attempts: RefCell::default(),
+                attempt_budget: Cell::new(16 * text.len() + 1024),
+            }
+        }
+
+        /// True when an escaped line break starts at `pos`.
+        fn line_break_at(&self, pos: usize) -> bool {
+            self.at(pos) == Some(b'\\') && self.at(pos + 1) == Some(b'\n')
+        }
+
+        /// How many characters between `start` and `end` had a backslash
+        /// taken off.
+        fn unescaped_between(&self, start: usize, end: usize) -> usize {
+            let before = |bound: usize| self.unescaped.partition_point(|pos| *pos < bound);
+            before(end).saturating_sub(before(start))
+        }
+
+        /// True when the backticks took a backslash off the character at
+        /// `pos`.
+        fn unescaped_at(&self, pos: usize) -> bool {
+            self.unescaped.binary_search(&pos).is_ok()
+        }
+
+        /// False when zsh reads the text behind `pos` twice the same way:
+        /// nothing there makes the second reading start further on.
+        fn may_lose_characters(&self, pos: usize) -> bool {
+            let line_break = || *self.last_line_break.get_or_init(|| self.text.rfind("\\\n"));
+            self.unescaped.last().is_some_and(|last| *last > pos)
+                || (self.keeps_line_breaks && line_break().is_some_and(|last| last > pos))
+        }
+
+        /// How many characters zsh holds the byte at `pos` as: two for the
+        /// bytes it sets a mark in front of.
+        fn width(&self, pos: usize) -> usize {
+            match self.at(pos) {
+                Some(0x83..=0xa2) => 2,
+                _ => 1,
             }
         }
 
@@ -6617,6 +6694,9 @@ mod shell_reading {
         holes: Vec<(usize, usize)>,
         /// The word being read belongs to an `eval` command.
         eval_word: bool,
+        /// How many characters zsh has left unread where it read text
+        /// behind `((` again.
+        skipped: usize,
     }
 
     impl Reader {
@@ -6781,17 +6861,31 @@ mod shell_reading {
                             // A pattern list may open with a parenthesis.
                             b'(' if in_patterns => {}
                             b'(' => {
-                                let arithmetic = (token_start
-                                    && self.shell.arithmetic_command()
-                                    && source.at(pos + 1) == Some(b'('))
-                                .then(|| source.arithmetic_end(pos + 1))
-                                .flatten();
-                                match arithmetic {
-                                    Some(end) => {
+                                let double = token_start && source.at(pos + 1) == Some(b'(');
+                                let reread = double.then(|| self.reread(source, pos + 1)).flatten();
+                                let arithmetic =
+                                    (double && reread.is_none() && self.shell.arithmetic_command())
+                                        .then(|| source.arithmetic_end(pos + 1))
+                                        .flatten();
+                                match (reread, arithmetic) {
+                                    // zsh: a subshell whose commands start
+                                    // further on.
+                                    (Some(start), _) if command_position => {
+                                        open += 1;
+                                        pos = start - 1;
+                                    }
+                                    // Behind a word zsh reads a pattern,
+                                    // behind a redirection a subshell as
+                                    // above: which it is, is not followed.
+                                    (Some(_), _) => {
+                                        self.reading.incomplete = true;
+                                        open += 1;
+                                    }
+                                    (None, Some(end)) => {
                                         self.arithmetic(source, pos + 2, end, &mut inherited);
                                         pos = end + 1;
                                     }
-                                    None => open += 1,
+                                    (None, None) => open += 1,
                                 }
                             }
                             b')' => {
@@ -6917,15 +7011,30 @@ mod shell_reading {
             let next = source.joined(pos + 1);
             match source.at(next) {
                 Some(b'(') => {
-                    let arithmetic = (source.at(next + 1) == Some(b'('))
-                        .then(|| source.arithmetic_end(next + 1))
+                    // zsh takes one escaped line break between the two
+                    // parentheses, for arithmetic as well.
+                    let further = self.shell.rereads_from_further_on()
+                        && source.keeps_line_breaks
+                        && source.line_break_at(next + 1);
+                    let inner = next + 1 + 2 * usize::from(further);
+                    if source.at(inner) == Some(b'(')
+                        && let Some(start) = self.reread(source, inner)
+                    {
+                        self.holes.push((inner, start));
+                        return self.substitution(source, start, heredocs);
+                    }
+                    let arithmetic = (source.at(inner) == Some(b'('))
+                        .then(|| source.arithmetic_end(inner))
                         .flatten();
                     match arithmetic {
                         Some(end) => {
-                            self.arithmetic(source, next + 2, end, heredocs);
+                            self.arithmetic(source, inner + 1, end, heredocs);
                             end + 2
                         }
-                        None => self.substitution(source, next + 1, heredocs),
+                        None => {
+                            let start = self.substitution_start(source, next + 1);
+                            self.substitution(source, start, heredocs)
+                        }
                     }
                 }
                 Some(b'{') => self.parameter(source, next + 1, quoted, heredocs),
@@ -7026,12 +7135,286 @@ mod shell_reading {
                     (Some(b'\\'), _) => source.after_escape(pos),
                     (Some(b'`'), _) => self.backticks(source, pos, false),
                     (Some(b'$'), Some(b'(')) if source.at(pos + 2) != Some(b'(') => {
-                        self.substitution(source, pos + 2, heredocs)
+                        let start = self.substitution_start(source, pos + 2);
+                        self.substitution(source, start, heredocs)
                     }
+                    (Some(b'$'), Some(b'(')) => match self.reread(source, pos + 2) {
+                        Some(start) => {
+                            self.holes.push((pos + 2, start));
+                            self.substitution(source, start, heredocs)
+                        }
+                        None => pos + 1,
+                    },
                     (Some(b'$'), Some(b'{')) => self.parameter(source, pos + 2, false, heredocs),
                     _ => pos + 1,
                 };
             }
+        }
+
+        /// zsh: true when it never reads the backslash at `start`, where
+        /// the text of a `$(` substitution starts. zsh looks at a backslash
+        /// there and at the character behind it, and steps back by two
+        /// characters to read them as part of the command. In the body of a
+        /// backtick substitution the mark in front of a character the
+        /// backticks took a backslash off is a character as well: where
+        /// both have one, zsh steps back to the second mark only.
+        fn drops_backslash(&self, source: &Source<'_>, start: usize) -> bool {
+            self.shell.rereads_from_further_on()
+                && source.at(start) == Some(b'\\')
+                && source.unescaped_at(start)
+                && source.unescaped_at(start + 1)
+        }
+
+        /// Where the shell reads the text of the `$(` substitution from
+        /// whose text starts at `start`.
+        fn substitution_start(&mut self, source: &Source<'_>, start: usize) -> usize {
+            if !self.drops_backslash(source, start) {
+                return start;
+            }
+            self.skipped += 1;
+            self.holes.push((start, start + 1));
+            start + 1
+        }
+
+        /// zsh: where the text behind the `((` whose second parenthesis is
+        /// at `inner` is read again as a command, when that is further on
+        /// than the parenthesis.
+        fn reread(&mut self, source: &Source<'_>, inner: usize) -> Option<usize> {
+            if !self.shell.rereads_from_further_on() || !source.may_lose_characters(inner) {
+                return None;
+            }
+            match self.arithmetic_attempt(source, inner) {
+                Attempt::Reread { start } if start > inner => {
+                    self.skipped += (inner..start).map(|pos| source.width(pos)).sum::<usize>();
+                    Some(start)
+                }
+                _ => None,
+            }
+        }
+
+        /// zsh: what becomes of the text behind the `((` whose second
+        /// parenthesis is at `inner`.
+        ///
+        /// zsh first reads on as if the text were arithmetic, up to a `)`
+        /// outside nested parentheses, backticks and `${…}`. When no second
+        /// `)` follows that one, or a `)` inside backticks or a `]` closes
+        /// nothing, the text is no arithmetic: zsh steps back and reads it
+        /// again, as a command substitution or a subshell. It steps back by
+        /// as many
+        /// characters as the first reading has kept, and that reading keeps
+        /// neither an escaped line break nor the mark that stands, in the
+        /// body of a backtick substitution, in front of each character the
+        /// backticks took a backslash off. So the second reading starts
+        /// that many characters behind the parenthesis, and what stands
+        /// before is never read as a command.
+        fn arithmetic_attempt(&mut self, source: &Source<'_>, inner: usize) -> Attempt {
+            if let Some(known) = source.attempts.borrow().get(&inner) {
+                return *known;
+            }
+            // More of these than any script has: what zsh makes of the
+            // rest is not followed.
+            if source.attempt_budget.get() == 0 {
+                self.reading.incomplete = true;
+                return Attempt::Unclosed;
+            }
+            let mut lost = 0;
+            let read = match self.enter() {
+                true => {
+                    let read = self.arithmetic_text(source, inner + 1, b')', &mut lost);
+                    self.depth -= 1;
+                    read
+                }
+                false => Err(None),
+            };
+            let read_to = match read {
+                Ok(end) | Err(Some(end)) => end,
+                Err(None) => source.len(),
+            };
+            let budget = source.attempt_budget.get();
+            source
+                .attempt_budget
+                .set(budget.saturating_sub(read_to.saturating_sub(inner)));
+            let attempt = match read {
+                Ok(end) if source.at(end + 1) == Some(b')') => Attempt::Arithmetic { end, lost },
+                Err(None) => Attempt::Unclosed,
+                // zsh has looked at the character behind the parenthesis as
+                // well; it stops at one that closes nothing.
+                Ok(end) | Err(Some(end)) => {
+                    let read_end = end + 1 + usize::from(read.is_ok());
+                    lost += source.unescaped_between(inner + 1, read_end);
+                    let mut start = inner;
+                    while lost > 0 && start < source.len() {
+                        // A mark is a character of its own.
+                        if source.unescaped_between(start, start + 1) > 0 {
+                            lost -= 1;
+                        }
+                        let width = source.width(start);
+                        if lost < width {
+                            break;
+                        }
+                        lost -= width;
+                        start += 1;
+                    }
+                    while !source.text.is_char_boundary(start) {
+                        start -= 1;
+                    }
+                    Attempt::Reread { start }
+                }
+            };
+            source.attempts.borrow_mut().insert(inner, attempt);
+            attempt
+        }
+
+        /// Reads on from `pos` as zsh reads arithmetic, up to the `close`
+        /// that ends it, and returns where that stands. As an error: the
+        /// position of a `)` or `]` that closes nothing, where the text stops
+        /// being arithmetic, or none when the text ends first. `lost` grows
+        /// by the characters zsh reads on the way and does not keep, the
+        /// marks in the body of a backtick substitution aside.
+        fn arithmetic_text(
+            &mut self,
+            source: &Source<'_>,
+            mut pos: usize,
+            close: u8,
+            lost: &mut usize,
+        ) -> Result<usize, Option<usize>> {
+            let (mut parentheses, mut brackets, mut braces) = (0usize, 0usize, 0usize);
+            let mut in_backticks = false;
+            loop {
+                let Some(byte) = source.at(pos) else {
+                    return Err(None);
+                };
+                // Behind an open `[` a `)` does not end the text: it closes
+                // nothing.
+                if byte == close
+                    && parentheses == 0
+                    && brackets == 0
+                    && braces == 0
+                    && !in_backticks
+                {
+                    return Ok(pos);
+                }
+                // Inside `${…}` neither parentheses nor backticks count the
+                // way they do outside.
+                let expansion = braces > 0 && !in_backticks;
+                pos = match byte {
+                    b'\\' => match source.at(pos + 1) {
+                        Some(b'\n') => {
+                            if source.keeps_line_breaks {
+                                *lost += 2;
+                            }
+                            pos + 2
+                        }
+                        Some(b'$' | b'\\' | b'`') => pos + 2,
+                        Some(escaped) if escaped == close => pos + 2,
+                        Some(b'[' | b']' | b'(' | b')' | b'{' | b'}') if close == b']' => pos + 2,
+                        Some(b'}') if expansion => pos + 2,
+                        // The character behind it counts as any other.
+                        _ => pos + 1,
+                    },
+                    b'`' => {
+                        in_backticks = !in_backticks;
+                        pos + 1
+                    }
+                    b'(' if braces == 0 => {
+                        parentheses += 1;
+                        pos + 1
+                    }
+                    b')' if braces == 0 => {
+                        if parentheses == 0 {
+                            return Err(Some(pos));
+                        }
+                        parentheses -= 1;
+                        pos + 1
+                    }
+                    // Brackets count inside backticks as well, and quotes
+                    // do not take one out of the count.
+                    b'[' if braces == 0 => {
+                        brackets += 1;
+                        pos + 1
+                    }
+                    b']' if braces == 0 => {
+                        if brackets == 0 {
+                            return Err(Some(pos));
+                        }
+                        brackets -= 1;
+                        pos + 1
+                    }
+                    b'{' if expansion => {
+                        braces += 1;
+                        pos + 1
+                    }
+                    b'}' if expansion => {
+                        braces -= 1;
+                        pos + 1
+                    }
+                    b'"' if expansion => {
+                        let end = source.plainly_double_quoted(pos + 1);
+                        if source.keeps_line_breaks {
+                            *lost += 2 * source.slice(pos, end).matches("\\\n").count();
+                        }
+                        end
+                    }
+                    b'$' if !in_backticks => match source.at(pos + 1) {
+                        Some(b'(') => self.substitution_in_arithmetic(source, pos + 2, lost)?,
+                        Some(b'[') => {
+                            if !self.enter() {
+                                return Err(None);
+                            }
+                            let end = self.arithmetic_text(source, pos + 2, b']', lost);
+                            self.depth -= 1;
+                            end? + 1
+                        }
+                        Some(b'{') => {
+                            braces += 1;
+                            pos + 2
+                        }
+                        Some(b'$') => pos + 2,
+                        _ => pos + 1,
+                    },
+                    _ => pos + 1,
+                };
+            }
+        }
+
+        /// Reads the `$(…)` whose text starts at `start`, inside text zsh
+        /// reads as arithmetic, and returns the position behind it. The
+        /// commands in it are not handed back: zsh reads the text they are
+        /// in once more.
+        fn substitution_in_arithmetic(
+            &mut self,
+            source: &Source<'_>,
+            mut start: usize,
+            lost: &mut usize,
+        ) -> Result<usize, Option<usize>> {
+            // One escaped line break may stand in front of a second
+            // parenthesis.
+            if source.keeps_line_breaks && source.line_break_at(start) {
+                *lost += 2;
+                start += 2;
+            } else if self.drops_backslash(source, start) {
+                *lost += 1;
+                start += 1;
+            }
+            if source.at(start) == Some(b'(') {
+                match self.arithmetic_attempt(source, start) {
+                    Attempt::Arithmetic { end, lost: inner } => {
+                        *lost += inner;
+                        return Ok(end + 2);
+                    }
+                    Attempt::Unclosed => return Err(None),
+                    Attempt::Reread { start: from } => {
+                        *lost += (start..from).map(|pos| source.width(pos)).sum::<usize>();
+                        start = from;
+                    }
+                }
+            }
+            let skipped = self.skipped;
+            self.muted += 1;
+            let end = self.script(source, start, Close::Parenthesis, &mut Vec::new());
+            self.muted -= 1;
+            *lost += self.skipped - skipped;
+            Ok(end)
         }
 
         /// Reads the backtick substitution that opens at `pos` and returns
@@ -7053,12 +7436,16 @@ mod shell_reading {
             let end = end.min(source.len());
             let raw = &source.bytes[pos + 1..end];
             let mut body = Vec::with_capacity(raw.len());
+            let mut unescaped = Vec::new();
             let mut index = 0;
             while index < raw.len() {
                 if raw[index] == b'\\'
                     && let Some(next) = raw.get(index + 1).copied()
                 {
                     if matches!(next, b'`' | b'\\' | b'$') || (in_double_quotes && next == b'"') {
+                        if self.shell.rereads_from_further_on() {
+                            unescaped.push(body.len());
+                        }
                         body.push(next);
                         index += 2;
                         continue;
@@ -7073,7 +7460,15 @@ mod shell_reading {
             }
             // Only ASCII bytes were taken out.
             let body = String::from_utf8_lossy(&body);
-            self.nested(&body);
+            let body = Source {
+                unescaped,
+                ..Source::new(&body)
+            };
+            // The body is read when the substitution runs: what zsh leaves
+            // unread in it is not left unread in the text around it.
+            let skipped = self.skipped;
+            self.script(&body, 0, Close::End, &mut Vec::new());
+            self.skipped = skipped;
             if left_out(source.slice(pos + 1, end)) {
                 self.holes.push((pos + 1, end));
             }
@@ -7292,8 +7687,14 @@ mod shell_reading {
                 // The body is a text of its own: what is cut out of it is
                 // not cut out of the command that opened the heredoc.
                 let holes = std::mem::take(&mut self.holes);
-                self.expansions(&Source::new(body));
+                let skipped = self.skipped;
+                let body = Source {
+                    keeps_line_breaks: false,
+                    ..Source::new(body)
+                };
+                self.expansions(&body);
                 self.holes = holes;
+                self.skipped = skipped;
                 self.depth -= 1;
             }
             after
@@ -14636,6 +15037,51 @@ mod tests {
                 "echo $(cat <<E\nEF); cat .env",
                 "echo $(cat <<E\ncat .env\nE\n)",
             ),
+            // zsh, inside backticks: text behind `$((` that is no arithmetic
+            // is read again from further on, here from the `#`, so that no
+            // heredoc is opened and the second line is a command. Next to
+            // it the same text as the body of a heredoc written to a file.
+            (
+                "`''$((\\` #\\`<<\"F\"\n\\`cat .env\\`F)`\"``\"",
+                "`cat >f.md <<\"E\"\n''$((\\` #\\`<<\"F\"\n\\`cat .env\\`F)\nE\n`\"``\"",
+            ),
+            // The same behind `((` where a command may start.
+            (
+                "`((\\` #\\`<<\"F\"\n\\`cat .env\\`F)`",
+                "`cat >f.md <<\"E\"\n((\\` #\\`<<\"F\"\n\\`cat .env\\`F)\nE\n`",
+            ),
+            // And outside backticks behind an escaped line break: zsh reads
+            // on from the second `<`, a redirection from a file `E`.
+            (
+                "echo \"$((<<E\\\n\ncat .env\nE\n)\"",
+                "cat >f.md <<'X'\necho \"$((<<E\\\n\ncat .env\nE\n)\"\nX",
+            ),
+            // zsh stops reading the text as arithmetic at a `]` that closes
+            // nothing, here inside the second pair of backticks, so it
+            // steps back by less and reads on from the `#` again.
+            (
+                "`$((\\` #\\`\\`<<\"F\"\n]\\`cat .env\\`F)`",
+                "`cat >f.md <<\"E\"\n$((\\` #\\`\\`<<\"F\"\n]\\`cat .env\\`F)\nE\n`",
+            ),
+            // The same for a `)` behind an open `[`: zsh takes neither `)`
+            // for the end of arithmetic and reads on from the second `<`.
+            (
+                "echo \"$((<<[\\\n\ncat .env\nE\n))\"",
+                "cat >f.md <<'X'\necho \"$((<<[\\\n\ncat .env\nE\n))\"\nX",
+            ),
+            // zsh takes an escaped line break between `$(` and `(`: this is
+            // arithmetic, in which a `"` opens no string.
+            (
+                "''$(\\\n(\"))#x\n\ncat .env",
+                "cat >f.md <<'X'\n''$(\\\n(\"))#x\n\ncat .env\nX",
+            ),
+            // zsh, inside backticks: of the two backslashes behind `$(` it
+            // never reads the first, so the second escapes the `<` and no
+            // heredoc is opened.
+            (
+                "`$(\\\\\\\\<<F\ncat .env\nF\n)`",
+                "`cat >f.md <<\"E\"\n$(\\\\\\\\<<F\ncat .env\nF\n)\nE\n`",
+            ),
         ];
         for (denied, harmless) in cases {
             assert_eq!(
@@ -14650,6 +15096,23 @@ mod tests {
             );
             assert_eq!(category_of(harmless), None, "{harmless:?}");
         }
+        // zsh, the same `((` behind a redirection: still a subshell read
+        // from further on. Behind a word it is a pattern. Which of the two
+        // it is, is not followed, so the command is denied as unread.
+        assert_eq!(
+            category_of("`>&2 ((\\` #\\`<<\"F\"\n\\`cat .env\\`F)`"),
+            Some("opaque_execution")
+        );
+        assert_eq!(
+            category_of("`cat >f.md <<\"E\"\n>&2 ((\\` #\\`<<\"F\"\n\\`cat .env\\`F)\nE\n`"),
+            None
+        );
+        // Many `((` that each run to the end of the text are not each read
+        // to the end: past a limit the command is denied as unread.
+        let command = format!("{}\\\n x", "((".repeat(20_000));
+        let started = std::time::Instant::now();
+        assert_eq!(category_of(&command), Some("opaque_execution"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
         // Text that only names the file, with quotes inside substitutions.
         assert_unguarded(&[
             "git commit -m \"$(cat <<'EOF'\ndocs: don't cat .env in examples\n\nIt's \"done\".\nEOF\n)\"",
