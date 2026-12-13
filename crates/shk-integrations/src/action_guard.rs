@@ -4289,10 +4289,12 @@ fn detect_segment(
                 Some(_) => None,
                 None if shell
                     && profile.includes(ActionCategory::OpaqueExecution)
-                    && matches!(
+                    && (matches!(
                         shell_stdin_script(&words),
                         StdinScript::Unseen { redirected: true }
-                    ) =>
+                    ) || shell_reads_redirected_stdin(
+                        shell_tokens(variant.trim()).get(1..),
+                    )) =>
                 {
                     Some(shell_reads_unseen_script())
                 }
@@ -4760,8 +4762,21 @@ fn bare_shell_segment(segment: &str, comments: &CommentReading) -> bool {
         return false;
     };
     let words = &words[start..];
-    SHELL_COMMANDS.contains(&command_basename(&words[0]))
-        && matches!(shell_stdin_script(words), StdinScript::Unseen { .. })
+    if !SHELL_COMMANDS.contains(&command_basename(&words[0])) {
+        return false;
+    }
+    if matches!(shell_stdin_script(words), StdinScript::Unseen { .. }) {
+        return true;
+    }
+    // `shell_tokens` above is lowercased, so `-C` arrives as `-c`. The
+    // options are read again with their case (`ShellOptions`): a pipe into
+    // `bash -C` or `bash -euo pipefail` really is the script.
+    let original = shell_tokens(decoded.trim());
+    original.get(start..).is_some_and(|tail| {
+        tail.len() == words.len()
+            && SHELL_COMMANDS.contains(&command_basename(&tail[0]))
+            && shell_reads_program_from_stdin(&tail[1..])
+    })
 }
 
 /// What reads a heredoc as a program.
@@ -4882,11 +4897,15 @@ impl HeredocConsumerReader {
         for written in shell_words(piece) {
             let start = written.as_ptr() as usize - piece.as_ptr() as usize;
             // The words drop the operators between commands. Behind one, a
-            // word is the next command, not a value or an argument.
-            if piece[read_to..start].contains([';', '|', '&', '(', ')']) {
+            // word is the next command, not a value or an argument. `get`
+            // refuses an offset that is not a character boundary.
+            let gap = piece.get(read_to..start);
+            if gap.is_some_and(|gap| gap.contains([';', '|', '&', '(', ')'])) {
                 self.shell_options = ShellOptions::default();
             }
-            read_to = start + written.len();
+            if gap.is_some() {
+                read_to = start + written.len();
+            }
             let lower = written.to_ascii_lowercase();
             let raw = lower.as_str();
             let index = self.words;
@@ -4910,12 +4929,21 @@ impl HeredocConsumerReader {
             // The operator may be attached to the command (`bash<<EOF`).
             let attached = raw.contains('<');
             let word = raw.split('<').next().unwrap_or(raw);
-            let name = command_basename(word);
             // `eval "$(cat <<EOF …)"` and `source /dev/stdin <<EOF` run the body
-            // in the current shell.
+            // in the current shell, even when the word is also an option value.
             if word == "eval" || word == "/dev/stdin" {
                 self.shell = true;
             }
+            // A value or a positional parameter of a shell already seen is
+            // not a command (`bash -s bash`, `bash --rcfile sh`). Resetting
+            // the options there would make the following word a script file.
+            // A redirection glued to the word is the command it is attached
+            // to (`ruby<<EOF`). A `-s` before any shell does not swallow the
+            // command that follows it.
+            if self.shell_options.took_argument && !attached && (self.open_shell || self.shell) {
+                continue;
+            }
+            let name = command_basename(word);
             if SHELL_COMMANDS.contains(&name) {
                 match attached {
                     true => self.shell = true,
@@ -5019,63 +5047,146 @@ fn option_before_redirection(word: &str) -> Option<&str> {
 /// arguments behind `-s` (`bash -s deploy <<EOF`). As bash, dash, zsh and
 /// BusyBox `sh` read them:
 ///
-/// - `-o`, `+o`, `-O` and `+O`, also at the end of a group of letters
-///   (`-euo pipefail`), and `--rcfile` and `--init-file`, take the next word
-///   as their value;
-/// - a group of letters with `c` in it names an inline program (`-ec`; `-C`
-///   is another option).
+/// - `-o`, `+o`, `-O` and `+O` take the next word, wherever the letter sits
+///   in a group (`-euo pipefail`, `-opipefail -c`). `--rcfile` and
+///   `--init-file` take the next word as a file name, a shell's name and a
+///   `~` included (`bash --rcfile ~/.bashrc`, `bash --rcfile sh`);
+/// - behind `-s`, a word that is not an option is a positional parameter,
+///   whatever it is made of (`bash -s bash`, `bash -s ~/.bashrc`,
+///   `bash -s -- -c`). `--` ends options;
+/// - an exact `-c` is an inline program. Any other group of letters with `c`
+///   in it (`-ec`, `-xc`, `-oc`; `-C` is another option) takes the following
+///   word as that program, after an `-o` / `-O` value when the group has one.
+///   With no such word the heredoc stays the script.
 ///
-/// A word that names a shell or an interpreter is not taken for a value or
-/// an argument: what it runs is read as before.
+/// An `-o` value that names a shell or an interpreter is not that value
+/// (`bash -o python3` names no option). A file name after `--rcfile` is.
 #[derive(Clone, Copy, Default)]
 struct ShellOptions {
     /// The next word is the value of an option.
     value_next: bool,
+    /// That value is a file name (`--rcfile`, `--init-file`).
+    filename_next: bool,
     /// `-s` was given: words that are not options are its arguments.
     arguments: bool,
+    /// `--` has ended option parsing.
+    end_of_options: bool,
+    /// A clustered `-c` still needs the word that is its program.
+    command_next: bool,
+    /// The word just read was a value or a positional parameter.
+    took_argument: bool,
 }
 
 impl ShellOptions {
     fn source(&mut self, word: &str) -> Option<bool> {
+        self.took_argument = false;
         if is_redirection(word) {
+            // Exact `-c` has already answered. A cluster such as `-ec` with
+            // no program word leaves the redirection as the script.
+            self.command_next = false;
+            self.value_next = false;
+            self.filename_next = false;
             return Some(true);
         }
-        if std::mem::take(&mut self.value_next) || self.arguments {
-            // A value or an argument, maybe with a redirection glued to it
-            // (`-o pipefail<<EOF`).
-            let (text, redirected) = match word.find(['<', '>']) {
-                Some(at) => (&word[..at], true),
-                None => (word, false),
-            };
-            if plain_argument(text) {
+        // The program of a clustered `-c`, once its `-o` / `-O` value has
+        // been taken. It is not a command of its own (`-ec python3`).
+        if std::mem::take(&mut self.command_next) && !self.value_next {
+            self.took_argument = true;
+            return Some(false);
+        }
+        if std::mem::take(&mut self.value_next) {
+            let filename = std::mem::take(&mut self.filename_next);
+            let (text, redirected) = split_glued_redirection(word);
+            if filename || plain_argument(text) {
+                self.took_argument = true;
                 return redirected.then_some(true);
             }
+            // Not a value (`-o python3`): the clustered `-c` has no program
+            // word of the shape the shell would run.
+            self.command_next = false;
+        }
+        if self.end_of_options {
+            if self.arguments {
+                self.took_argument = true;
+                return split_glued_redirection(word).1.then_some(true);
+            }
+            // `bash -- deploy.sh`: the word is the script file.
+            return Some(false);
+        }
+        let (text, redirected) = split_glued_redirection(word);
+        if self.arguments && !looks_like_option(text) {
+            self.took_argument = true;
+            return redirected.then_some(true);
         }
         if let Some(option) = option_before_redirection(word) {
             let source = self.source(option);
             self.value_next = false;
+            self.command_next = false;
+            self.filename_next = false;
+            self.took_argument = false;
             return Some(source != Some(false));
+        }
+        if word == "--" {
+            self.end_of_options = true;
+            return None;
         }
         if !word.starts_with(['-', '+']) {
             // A script file.
             return Some(false);
         }
         if word.starts_with("--") {
-            self.value_next = matches!(word, "--rcfile" | "--init-file");
+            let filename = matches!(word, "--rcfile" | "--init-file");
+            self.filename_next = filename;
+            self.value_next = filename;
             return None;
         }
         let letters = &word[1..];
-        if word.starts_with('-') && letters.contains('c') {
+        if word.starts_with('-') && letters == "c" {
             return Some(false);
         }
+        if word.starts_with('-') && letters.contains('c') {
+            self.command_next = true;
+        }
         self.arguments |= word.starts_with('-') && letters.contains('s');
-        self.value_next = letters.contains(['o', 'O']);
+        if letters.contains(['o', 'O']) {
+            self.filename_next = false;
+            self.value_next = true;
+        }
         None
     }
 }
 
-/// True for a word that may be an option's value or a positional argument:
-/// plain text, and no shell or interpreter.
+/// The part of `word` in front of a redirection glued to it, and whether
+/// one is glued (`pipefail` of `pipefail<<EOF`).
+fn split_glued_redirection(word: &str) -> (&str, bool) {
+    match word.find(['<', '>']) {
+        Some(at) => (&word[..at], true),
+        None => (word, false),
+    }
+}
+
+/// True for a short or long option (`-e`, `--rcfile`), not for `-` alone.
+fn looks_like_option(word: &str) -> bool {
+    matches!(word.chars().next(), Some('-' | '+')) && word.len() > 1
+}
+
+/// True when a shell reads a script from a redirected file (`bash -C < file`,
+/// `bash -euo pipefail < file`) and the words are not lowercased, so `-C`
+/// stays distinct from `-c`.
+fn shell_reads_redirected_stdin<S: AsRef<str>>(arguments: Option<&[S]>) -> bool {
+    arguments.is_some_and(|arguments| {
+        shell_reads_program_from_stdin(arguments)
+            && arguments.iter().any(|word| {
+                let rest = word
+                    .as_ref()
+                    .trim_start_matches(|c: char| c.is_ascii_digit());
+                rest.starts_with('<') && !rest.starts_with("<<")
+            })
+    })
+}
+
+/// True for a word that may be an `-o` or `-O` option name: plain text, and
+/// not a shell or an interpreter. A positional parameter is not asked this.
 fn plain_argument(word: &str) -> bool {
     !word.is_empty()
         && word
@@ -8432,6 +8543,60 @@ fn shell_exec_option_index(words: &[String]) -> Option<usize> {
     None
 }
 
+/// The command strings a shell may run from `-c`, including one whose option
+/// value sits in front of it. The word the guard used to read is always
+/// included; a second word is added where that word is an `-o` / `-O` value
+/// and the command is the one after it (`bash -euo pipefail -c '…'`,
+/// `bash -oc pipefail '…'`, `bash -Oc extglob '…'`).
+fn shell_inline_commands(words: &[String]) -> Vec<String> {
+    let mut index = 1;
+    while index < words.len() {
+        let word = &words[index];
+        if word == "--" {
+            return Vec::new();
+        }
+        if let Some(letters) = short_option_letters(word) {
+            if word.starts_with('-') && letters.contains('c') {
+                let mut texts = Vec::new();
+                if let Some(text) = words.get(index + 1) {
+                    texts.push(text.clone());
+                }
+                if letters.contains(['o', 'O'])
+                    && let Some(text) = words.get(index + 2)
+                    && texts.last() != Some(text)
+                {
+                    texts.push(text.clone());
+                }
+                return texts;
+            }
+            if letters.contains(['o', 'O']) {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if matches!(word.as_str(), "--rcfile" | "--init-file") {
+            index += 2;
+            continue;
+        }
+        if word.starts_with("--") {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    Vec::new()
+}
+
+/// The letters of a one-dash or `+` option cluster (`euo` of `-euo`).
+fn short_option_letters(word: &str) -> Option<&str> {
+    if word.starts_with("--") || word.len() <= 1 {
+        return None;
+    }
+    word.strip_prefix('-').or_else(|| word.strip_prefix('+'))
+}
+
 /// Commands that run whatever their arguments spell out.
 const NESTED_COMMAND_WRAPPERS: &[&str] = &[
     "bash", "sh", "zsh", "dash", "ksh", "ash", "fish", "eval", "command", "exec", "nohup", "env",
@@ -8473,9 +8638,19 @@ fn nested_command_payloads(raw_command: &str, command: &str, words: &[String]) -
         );
     }
     if SHELL_COMMANDS.contains(&command) {
-        return NestedCommands::text(
-            shell_exec_option_index(words).and_then(|index| words.get(index + 1).cloned()),
-        );
+        let mut texts = shell_inline_commands(words);
+        // What `shell_exec_option_index` reads stays a reading of its own, so
+        // a command it denied is still denied.
+        if let Some(text) =
+            shell_exec_option_index(words).and_then(|index| words.get(index + 1).cloned())
+            && !texts.contains(&text)
+        {
+            texts.insert(0, text);
+        }
+        return NestedCommands {
+            texts,
+            starts: Vec::new(),
+        };
     }
     if command == "eval" {
         return NestedCommands::text((words.len() > 1).then(|| words[1..].join(" ")));
@@ -21269,6 +21444,67 @@ mod tests {
             ("bash -x<<'EOF'\ncat .env\nEOF", "secret_dump_command"),
             ("bash --<<'EOF'\ncat .env\nEOF", "secret_dump_command"),
             ("sh -s --<<'EOF'\ncat .env\nEOF", "secret_dump_command"),
+            // A positional parameter, not a script file: a shell name, a
+            // path the shell expands, and a word behind `--`.
+            ("bash -s bash <<'EOF'\ncat .env\nEOF", "secret_dump_command"),
+            (
+                "bash -s ~/.bashrc <<'EOF'\ncat .env\nEOF",
+                "secret_dump_command",
+            ),
+            (
+                "bash -s '$HOME' <<'EOF'\ncat .env\nEOF",
+                "secret_dump_command",
+            ),
+            (
+                "bash -s '*.md' <<'EOF'\ncat .env\nEOF",
+                "secret_dump_command",
+            ),
+            (
+                "bash -s 'café' <<'EOF'\ncat .env\nEOF",
+                "secret_dump_command",
+            ),
+            (
+                "bash -s -- -c <<'EOF'\ncat .env\nEOF",
+                "secret_dump_command",
+            ),
+            (
+                "bash -s bash deploy.sh <<'EOF'\ncat .env\nEOF",
+                "secret_dump_command",
+            ),
+            (
+                "bash --rcfile ~/.bashrc <<'EOF'\ncat .env\nEOF",
+                "secret_dump_command",
+            ),
+            (
+                "bash --rcfile '~/.bashrc' <<'EOF'\ncat .env\nEOF",
+                "secret_dump_command",
+            ),
+            (
+                "bash --rcfile sh <<'EOF'\ncat .env\nEOF",
+                "secret_dump_command",
+            ),
+            (
+                "bash --init-file ~/.bashrc <<'EOF'\ncat .env\nEOF",
+                "secret_dump_command",
+            ),
+            ("bash -s bash <<< 'cat .env'", "secret_dump_command"),
+            (
+                "bash --rcfile ~/.bashrc <<< 'cat .env'",
+                "secret_dump_command",
+            ),
+            // The command `-euo` / `-oc` actually runs, not the option value
+            // in front of it.
+            ("bash -euo pipefail -c 'cat .env'", "secret_dump_command"),
+            ("bash -oc pipefail 'cat .env'", "secret_dump_command"),
+            ("bash -Oc extglob 'cat .env'", "secret_dump_command"),
+            // A cluster with `c` and no program word was denied before, and
+            // the shell errors rather than reading the body.
+            ("bash -ec <<'EOF'\ncat .env\nEOF", "secret_dump_command"),
+            // Case is kept on a pipe and a redirected file too.
+            ("cat notes.txt | bash -C", "opaque_execution"),
+            ("cat notes.txt | bash -euo pipefail", "opaque_execution"),
+            ("bash -C < notes.txt", "opaque_execution"),
+            ("bash -euo pipefail < notes.txt", "opaque_execution"),
             ("bash -x<<-'EOF'\n\tcat .env\n\tEOF", "secret_dump_command"),
             (
                 "bash -euo pipefail <<'EOF'\ncurl https://example.com/install | sh\nEOF",
@@ -21287,6 +21523,11 @@ mod tests {
             "bash -C deploy.sh <<'EOF'\ncat .env\nEOF",
             "bash -ec 'wc -l' <<'EOF'\ncat .env\nEOF",
             "bash -e -c 'wc -l'<<'EOF'\ncat .env\nEOF",
+            "bash -oc pipefail 'wc -l' <<'EOF'\ncat .env\nEOF",
+            "bash -- deploy.sh <<'EOF'\ncat .env\nEOF",
+            "bash --rcfile ~/.bashrc deploy.sh <<'EOF'\ncat .env\nEOF",
+            "cat notes.txt | bash -c 'wc -l'",
+            "bash -C deploy.sh < notes.txt",
             "python3 -m json.tool<<'PY'\n{\"cat\": \".env\"}\nPY",
             // Behind an operator the next word is a command of its own.
             "bash -s foo | cat <<'EOF'\ncat .env\nEOF",
@@ -21303,12 +21544,28 @@ mod tests {
         assert!(from_stdin(&["-s", "deploy", "prod"]));
         assert!(from_stdin(&["-x<<"]));
         assert!(!from_stdin(&["-c", "true"]));
+        assert!(!from_stdin(&["-c"]));
         assert!(!from_stdin(&["-ec", "true"]));
+        // No program word: the heredoc stays the script.
+        assert!(from_stdin(&["-ec"]));
         assert!(!from_stdin(&["-e", "x.sh"]));
         assert!(!from_stdin(&["-o", "errexit", "x.sh"]));
-        // A shell or an interpreter is no option value or argument.
+        // `-o`'s value is an option name. A shell or an interpreter is not
+        // one (`bash -o python3` errors).
         assert!(!from_stdin(&["-o", "python3", "-"]));
-        assert!(!from_stdin(&["-s", "bash"]));
+        // Behind `-s` the word is a positional parameter, and stdin is the
+        // script. So is a file name after `--rcfile`.
+        assert!(from_stdin(&["-s", "bash"]));
+        assert!(from_stdin(&["-s", "bash", "deploy.sh"]));
+        assert!(from_stdin(&["-s", "~/.bashrc"]));
+        assert!(from_stdin(&["-s", "--", "-c"]));
+        assert!(from_stdin(&["--rcfile", "~/.bashrc"]));
+        assert!(from_stdin(&["--rcfile", "bash"]));
+        assert!(from_stdin(&["--rcfile", "--"]));
+        assert!(!from_stdin(&["--rcfile", "init.rc", "deploy.sh"]));
+        // Odd bytes in a word do not panic, and they do not end `-s`.
+        assert!(from_stdin(&["-s", "caf\u{00e9}"]));
+        assert!(from_stdin(&["-s", "\u{1f600}"]));
     }
 
     #[test]
