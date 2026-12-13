@@ -2950,7 +2950,8 @@ fn detect_candidate_command(
             CommentReading::new(mode, ansi_c)
                 .with_heredocs(heredocs)
                 .read_as_before(as_before),
-        );
+        )
+        .of_candidate(text);
         let scan = match as_before && policy.has_lists() {
             true => scan,
             false => scan.sharing(&shared),
@@ -3044,7 +3045,8 @@ fn detect_shell_readings(
                 true,
                 budget,
                 CommentReading::new(CommentMode::Ignored, ansi_c),
-            );
+            )
+            .of_candidate(text);
             scan.shell_readings = Some(RefCell::default());
             scan.detect_shell_readings(text, 0)
         })
@@ -3170,6 +3172,10 @@ struct CommandScan<'a> {
     /// upon that is a command of its own (`bash -c "…"`, a heredoc fed to a
     /// shell) is read as each shell reads it as well.
     shell_readings: Option<RefCell<ShellReadingMemo>>,
+    /// The script the candidate string hands to a shell exactly as it is
+    /// written, when the string is nothing but that
+    /// (`inert_script_as_written`), in lower case.
+    script_as_written: Option<String>,
 }
 
 /// Tells the passes over a segment apart whose verdicts may differ: nested
@@ -3177,6 +3183,112 @@ struct CommandScan<'a> {
 /// does not fan out, and reassembled text has its backslashes read loosely.
 fn pass_kind(depth: usize, shallow: bool, reassembled: bool) -> usize {
     4 * depth + 2 * usize::from(reassembled) + usize::from(shallow)
+}
+
+/// The script of a command that is nothing but a shell or `eval` handed one
+/// script in single quotes, when the script is one command that only prints
+/// or reads what its words name: `bash -c 'echo "\$(date)"'`,
+/// `sh -c 'cat \${x:-notes.txt}'`, `eval 'printf "%s\n" "\`date\`"'`.
+///
+/// Such a script reaches the shell that runs it exactly as it is written,
+/// and that shell reads it once. A `$` or a backtick behind a backslash in
+/// it stays text: bash, dash, zsh and BusyBox `sh` hand `echo`, `printf` and
+/// `cat` the characters and run nothing. `detect_wrapper_text` goes by that
+/// and does not read the script again with the backslashes off.
+///
+/// Every other text keeps that reading, because one of these may hold:
+///
+/// - The backslash is not the one the inner shell reads. Outside single
+///   quotes the shell outside takes backslashes off and fills expansions in
+///   (`bash -c "ls \\${x:-src}"` hands over `ls \src`), and so does what
+///   the command may stand in: a heredoc, a backtick substitution, the text
+///   of another wrapper. Hence one single-quoted word with plain words
+///   around it, and no other command in the string, which could also give
+///   `echo` another meaning.
+/// - The script hands its words on to something that reads them again:
+///   `trap "ls \$(pwd)" EXIT`, `printf -v`, another shell. Hence one
+///   command, by name, with no expansion of its own.
+/// - A shell other than the four reads the script differently (`fish` runs
+///   what stands in unquoted parentheses).
+fn inert_script_as_written(command: &str) -> Option<&str> {
+    const BLANKS: [char; 2] = [' ', '\t'];
+    let plain = |word: &str| {
+        word.chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_./:=@%+,-".contains(ch))
+    };
+    // The plain words, and `None` where the single-quoted one stands.
+    let mut words = Vec::new();
+    let mut script = None;
+    let mut rest = command.trim();
+    while !rest.is_empty() {
+        let behind = match rest.strip_prefix('\'') {
+            Some(quoted) => {
+                let (inner, behind) = quoted.split_once('\'')?;
+                if script.replace(inner).is_some() {
+                    return None;
+                }
+                words.push(None);
+                behind
+            }
+            None => {
+                let (word, behind) = rest.split_at(rest.find(BLANKS).unwrap_or(rest.len()));
+                if !plain(word) {
+                    return None;
+                }
+                words.push(Some(word));
+                behind
+            }
+        };
+        // A quoted string with text glued to it is not the whole word.
+        if !(behind.is_empty() || behind.starts_with(BLANKS)) {
+            return None;
+        }
+        rest = behind.trim_start_matches(BLANKS);
+    }
+    let handed_over = match words.as_slice() {
+        [Some("eval"), None] => true,
+        [Some(shell), Some("-c"), None, ..] => {
+            matches!(
+                command_basename(shell),
+                "bash" | "sh" | "dash" | "zsh" | "ash"
+            )
+        }
+        _ => false,
+    };
+    script.filter(|script| handed_over && only_prints_or_reads_its_words(script))
+}
+
+/// True when `script`, which holds no single quote, is one `echo`, `printf`
+/// or `cat` command in which nothing expands and nothing is redirected:
+/// outside double quotes no operator, and nowhere a `$` or a backtick
+/// without a backslash in front.
+fn only_prints_or_reads_its_words(script: &str) -> bool {
+    let mut words = script.split([' ', '\t']).filter(|word| !word.is_empty());
+    let inert = match words.next() {
+        Some("echo" | "cat") => true,
+        // `printf -v name` assigns, and bash computes the index of a
+        // `name[…]`. The format comes first here, however it is quoted.
+        Some("printf") => words
+            .next()
+            .is_some_and(|format| !format.trim_start_matches(['"', '\\']).starts_with('-')),
+        _ => false,
+    };
+    let mut quoted = false;
+    let mut escaped = false;
+    inert
+        && script.chars().all(|ch| {
+            if std::mem::take(&mut escaped) {
+                return true;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => quoted = !quoted,
+                '$' | '`' => return false,
+                ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\n' if !quoted => return false,
+                _ => {}
+            }
+            true
+        })
 }
 
 /// The fail-closed answer when a payload needs more analysis than its budget
@@ -3220,7 +3332,15 @@ impl<'a> CommandScan<'a> {
             reassembled: Cell::new(false),
             repeat_pass: Cell::new(false),
             shell_readings: None,
+            script_as_written: None,
         }
+    }
+
+    /// As `new`, for a scan of the candidate string `text` itself.
+    fn of_candidate(mut self, text: &str) -> Self {
+        self.script_as_written =
+            inert_script_as_written(text).map(|script| script.to_ascii_lowercase());
+        self
     }
 
     /// As `new`, sharing what it finds clean with the other readings of the
@@ -3248,12 +3368,33 @@ impl<'a> CommandScan<'a> {
     /// Scans the text a wrapper runs, as put together from the wrapper's
     /// words.
     fn detect_reassembled(&self, text: &str, depth: usize) -> Option<ActionGuardMatch> {
+        self.detect_wrapper_text(text, depth, false)
+    }
+
+    /// As `detect_reassembled`. `as_written`: the text is the script the
+    /// candidate string hands over as it is written
+    /// (`inert_script_as_written`). A backslash in it is one the shell that
+    /// runs it reads, and nothing reads the text again, so it is not read
+    /// here with its expansions live.
+    fn detect_wrapper_text(
+        &self,
+        text: &str,
+        depth: usize,
+        as_written: bool,
+    ) -> Option<ActionGuardMatch> {
         let outer = self.reassembled.replace(true);
         let matched = detect_command(text, self, depth, false)
             .or_else(|| self.detect_shell_readings(text, depth))
             .or_else(|| {
+                if as_written {
+                    return None;
+                }
                 // The shell that runs the text expands what the one outside
                 // was kept from: the same text once more, read that way.
+                // Whether a backslash in the text is one that shell reads is
+                // not known here: the shell outside may have read two and
+                // left this one, and the text may hand the expansion on to
+                // a command that reads it again.
                 let live = expansions::live_expansions(text)?;
                 self.repeat_pass.set(true);
                 detect_command(&live, self, depth, false)
@@ -4251,9 +4392,16 @@ fn detect_segment(
             }
         }
         let nested = nested_command_payloads(raw_command, command_name, &words);
-        let matched = match nested.starts.first() {
-            None => scan.detect_wrapped(&nested.texts, "", &[], depth + 1, shallow),
-            Some(&first) => {
+        // The candidate string itself, handing its one script over as it is
+        // written.
+        let as_written = match (depth, nested.texts.as_slice(), &scan.script_as_written) {
+            (0, [text], Some(script)) if nested.starts.is_empty() && text == script => Some(text),
+            _ => None,
+        };
+        let matched = match (as_written, nested.starts.first()) {
+            (Some(text), _) => scan.detect_wrapper_text(text, depth + 1, true),
+            (None, None) => scan.detect_wrapped(&nested.texts, "", &[], depth + 1, shallow),
+            (None, Some(&first)) => {
                 let (joined, offsets) = join_shell_tokens_for_reparse(&words[first..]);
                 let starts = nested
                     .starts
@@ -16834,16 +16982,6 @@ mod tests {
             ),
             ("eval \"echo \\$(cat .env)\"", "secret_dump_command"),
             ("bash -c 'echo \"$(cat .env)\"'", "secret_dump_command"),
-            // In single quotes the backslash reaches the inner shell, which
-            // only prints the text. The reading of expansions takes the
-            // backslash off whatever the quotes were, so this is denied too.
-            ("bash -c 'echo \"\\`cat .env\\`\"'", "secret_dump_command"),
-            ("sh -c 'echo \"\\$(cat .env)\"'", "secret_dump_command"),
-            ("bash -c 'echo \"\\$(cat .env)\"'", "secret_dump_command"),
-            (
-                "bash -c 'printf \"%s\\n\" \"\\$(cat .env)\"'",
-                "secret_dump_command",
-            ),
             (
                 "sudo bash -c \"echo \\\"\\$(cat .env)\\\"\"",
                 "secret_dump_command",
@@ -16852,6 +16990,14 @@ mod tests {
                 "sudo -n -- bash -c \"echo \\\"\\$(cat .env)\\\"\"",
                 "secret_dump_command",
             ),
+        ]);
+        // In single quotes the backslash reaches the inner shell, which only
+        // prints the text (`a_script_in_single_quotes_is_read_as_written`).
+        assert_unguarded(&[
+            "bash -c 'echo \"\\`cat .env\\`\"'",
+            "sh -c 'echo \"\\$(cat .env)\"'",
+            "bash -c 'echo \"\\$(cat .env)\"'",
+            "bash -c 'printf \"%s\\n\" \"\\$(cat .env)\"'",
         ]);
         // Other substitutions, wrappers, here-strings and `$"…"` strings the
         // inner shell or interpreter is handed are checked like the ones
@@ -20713,9 +20859,14 @@ mod tests {
                 "bash -c \"cat \\\"\\${x:-.env}\\\"\"",
                 "secret_dump_command",
             ),
-            // What `echo` prints for `eval` still carries the backslash.
+            // What `echo` prints for `eval` still carries the backslash
+            // (the second not in zsh, which keeps the default one word).
             (
                 "eval \"$(echo \"cat \\${x:-.env}\")\"",
+                "secret_dump_command",
+            ),
+            (
+                "eval \"$(echo \"\\${x:-cat .env}\")\"",
                 "secret_dump_command",
             ),
         ]);
@@ -20726,6 +20877,117 @@ mod tests {
             "bash -c 'echo \"price: \\$5\"'",
             "eval \"$(echo \"echo \\${x:-hi}\")\"",
         ]);
+    }
+
+    #[test]
+    fn a_script_in_single_quotes_is_read_as_written() {
+        // The whole string is one script in single quotes for a shell or
+        // `eval`, and the script one `echo`, `printf` or `cat`. The shell
+        // that runs it reads the backslash and prints the text, or looks
+        // for a file of that name: bash, dash, zsh and BusyBox sh run
+        // nothing.
+        assert_unguarded(&[
+            "bash -c 'echo \"\\$(cat .env)\"'",
+            "sh -c 'echo \"\\$(cat .env)\"'",
+            "zsh -c 'echo \"\\$(cat .env)\"'",
+            "bash -c 'echo \"\\`cat .env\\`\"'",
+            "bash -c 'printf \"%s\\n\" \"\\$(cat .env)\"'",
+            "bash -c 'cat \\${x:-.env}'",
+            "sh -c 'cat .env\\$c'",
+            "dash -c 'cat .env\\$c'",
+            "eval 'echo \"\\$(cat .env)\"'",
+            "bash -c 'echo \"run \\$(cat .env) first\"' note",
+        ]);
+        // Elsewhere the backslash may not be the one that shell reads, or
+        // the text is read once more. Each of these prints the file in the
+        // four shells.
+        assert_categories(&[
+            // The shell outside reads two backslashes and leaves one.
+            ("bash -c \"cat \\\\${x:-.env}\"", "secret_dump_command"),
+            ("sh -c \"cat \\\\$(echo .env)\"", "secret_dump_command"),
+            ("eval \"cat \\\\${x:-.env}\"", "secret_dump_command"),
+            // The script reads two and prints one, in front of a live `$`.
+            ("bash -c 'echo \"\\\\$(cat .env)\"'", "secret_dump_command"),
+            // The script hands its words on to be read again.
+            ("sh -c 'eval \"cat \\${x:-.env}\"'", "secret_dump_command"),
+            (
+                "bash -c 'trap \"cat \\$(echo .env)\" EXIT'",
+                "secret_dump_command",
+            ),
+            // A heredoc or a backtick substitution around it takes the
+            // backslash off first.
+            (
+                "bash <<EOF\nsh -c 'cat .env\\$c'\nEOF",
+                "secret_dump_command",
+            ),
+            ("echo `bash -c 'cat .env\\$c'`", "secret_dump_command"),
+            // Another command in the string gives `echo` another meaning.
+            (
+                "echo() { eval \"$@\"; }; eval 'echo \"\\$(cat .env)\"'",
+                "secret_dump_command",
+            ),
+        ]);
+        // Denied although the four shells run nothing: more than the one
+        // script, or a script that is not known to keep its words as text.
+        for command in [
+            "bash -c 'echo \"\\$(cat .env)\"; echo hi'",
+            "bash -c 'echo $HOME \"\\$(cat .env)\"'",
+            "bash -c 'echo \\$(cat .env)'",
+            "bash -c 'git commit -m \"\\$(cat .env)\"'",
+            "bash -c 'printf -v \"a[\\$(cat .env)]\" x'",
+            "bash -ec 'echo \"\\$(cat .env)\"'",
+            "fish -c 'echo \"\\$(cat .env)\"'",
+            "env bash -c 'echo \"\\$(cat .env)\"'",
+            "command bash -c 'echo \"\\$(cat .env)\"'",
+            "cd app && bash -c 'echo \"\\$(cat .env)\"'",
+            "bash -c 'echo \"\\$(cat .env)\"' 'x'",
+            "bash -c 'echo \"\\$(cat .env)\"'x",
+        ] {
+            assert_eq!(
+                category_of(command),
+                Some("secret_dump_command"),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_lone_printing_script_counts_as_written() {
+        for (command, script) in [
+            ("bash -c 'echo \"\\$(date)\"'", Some("echo \"\\$(date)\"")),
+            ("/bin/sh -c 'cat a\\$b' x y", Some("cat a\\$b")),
+            (
+                "eval 'printf \"%s\\n\" \\`date\\`'",
+                Some("printf \"%s\\n\" \\`date\\`"),
+            ),
+            ("  ash -c\t'echo hi'  ", Some("echo hi")),
+            // Not the whole string, or not as it is written.
+            ("bash -c \"echo \\$(date)\"", None),
+            ("bash -c 'echo hi' \"$x\"", None),
+            ("bash -c 'echo hi' 'x'", None),
+            ("bash -c 'echo hi'x", None),
+            ("bash -c 'echo hi'; ls", None),
+            ("bash -c 'echo hi'\nls", None),
+            ("x=1 eval 'echo hi' y", None),
+            ("eval 'echo hi' y", None),
+            ("sudo bash -c 'echo hi'", None),
+            ("bash -lc 'echo hi'", None),
+            ("fish -c 'echo hi'", None),
+            // Not one command that keeps its words as text.
+            ("bash -c 'echo $x'", None),
+            ("bash -c 'echo `date`'", None),
+            ("bash -c 'echo \\\\$(date)'", None),
+            ("bash -c 'echo hi; ls'", None),
+            ("bash -c 'echo hi > a.txt'", None),
+            ("bash -c 'echo \\$(date)'", None),
+            ("bash -c 'echo hi\nls'", None),
+            ("bash -c 'ls \\$x'", None),
+            ("bash -c 'printf -v a x'", None),
+            ("bash -c 'printf \"-v\" a x'", None),
+            ("bash -c 'printf'", None),
+        ] {
+            assert_eq!(inert_script_as_written(command), script, "{command:?}");
+        }
     }
 
     #[test]
