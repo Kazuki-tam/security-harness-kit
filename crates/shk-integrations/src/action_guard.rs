@@ -6302,7 +6302,7 @@ mod reading_before {
 /// What the shells do was taken from running them (bash 5.2, dash 0.5.12,
 /// zsh 5.9 and BusyBox 1.36 ash), not from their manuals. It is the grammar
 /// they share plus the differences listed at `Shell`; anything else a shell
-/// has of its own (zsh's short loops and glob qualifiers, aliases) is read
+/// has of its own (zsh's short loops, aliases) is read
 /// as the plain words it looks like.
 ///
 /// A command is handed back without the bodies of the substitutions in it
@@ -6385,6 +6385,16 @@ mod shell_reading {
         /// again as a command from further on than where it starts
         /// (`Reader::arithmetic_attempt`). Elsewhere from where it starts.
         fn rereads_from_further_on(self) -> bool {
+            self == Shell::Zsh
+        }
+
+        /// A `(` behind the start of a word, or where an argument starts, is
+        /// a character of that word (`ls *(.)`, `echo (a|b)`), and so is
+        /// what follows it up to its `)`, blanks and line breaks included.
+        /// Only `;`, `&` and a redirection end the word in there, and what
+        /// was open of it is forgotten. Elsewhere it is an operator
+        /// wherever it stands.
+        fn groups_in_words(self) -> bool {
             self == Shell::Zsh
         }
     }
@@ -6492,6 +6502,195 @@ mod shell_reading {
         Reread { start: usize },
         /// The text ends first: zsh runs none of it.
         Unclosed,
+    }
+
+    /// The same for zsh, with the words that close a command.
+    const ZSH_RESERVED_WORDS: [&str; 17] = [
+        "then",
+        "do",
+        "else",
+        "elif",
+        "if",
+        "while",
+        "until",
+        "{",
+        "!",
+        "time",
+        "coproc",
+        "nocorrect",
+        "always",
+        "fi",
+        "done",
+        "esac",
+        "end",
+    ];
+
+    /// Commands among whose arguments zsh reads `name=(…)` as an array.
+    const ZSH_DECLARATIONS: [&str; 7] = [
+        "typeset", "declare", "local", "export", "readonly", "integer", "float",
+    ];
+
+    /// Where a `(` is a character of the word zsh is reading.
+    #[derive(Clone, Copy, Default)]
+    struct Groups {
+        /// Behind the first character of the word.
+        inside: bool,
+        /// As its first character.
+        first: bool,
+        /// Behind `name=`: where that does not open an array.
+        assigned: bool,
+    }
+
+    impl Groups {
+        const ALL: Groups = Groups {
+            inside: true,
+            first: true,
+            assigned: true,
+        };
+    }
+
+    /// True for `name=`, `name[…]=` and `name+=`.
+    fn assigns(word: &str) -> bool {
+        let Some(name) = word.strip_suffix('=') else {
+            return false;
+        };
+        let name = name.strip_suffix('+').unwrap_or(name);
+        let name = match name.find('[') {
+            Some(subscript) if name.ends_with(']') => &name[..subscript],
+            _ => name,
+        };
+        let bytes = name.as_bytes();
+        !bytes.is_empty()
+            && (bytes.iter().all(u8::is_ascii_digit)
+                || !bytes[0].is_ascii_digit()
+                    && bytes
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'_'))
+    }
+
+    /// Where zsh stands in a command.
+    #[derive(Clone, Copy, Default, Eq, PartialEq)]
+    enum Place {
+        /// The command's name is still to come.
+        #[default]
+        Command,
+        /// Behind `repeat`: one word, then a command.
+        Count,
+        /// Behind `for`, `foreach` and `select`: names, up to `in` or the
+        /// `(` of a list.
+        Names,
+        Arguments,
+        /// Behind the `}` or the `)` of a group: the arguments of a function
+        /// without a name, or `always`.
+        Closed,
+    }
+
+    /// What zsh has read of the command it is reading, as far as that
+    /// decides what a `(` is.
+    #[derive(Default)]
+    struct Words {
+        place: Place,
+        /// Inside the parentheses of an array or of the list of a loop, by
+        /// the count of open parentheses in there: what stands in them are
+        /// arguments, which `;` and line breaks separate.
+        list: Option<usize>,
+        /// The command reads `name=(…)` among its arguments as an array.
+        declares: bool,
+        /// The command is `function`: a `{` opens its body.
+        defines: bool,
+        /// Inside `[[ … ]]`, where a `(` that starts a word groups tests.
+        tests: bool,
+        /// The next word is the target of a redirection.
+        target: bool,
+        /// The word read last is `name=` where that opens an array.
+        array: bool,
+    }
+
+    impl Words {
+        /// Where a `(` belongs to the next word. `patterns` in the pattern
+        /// list of a `case` clause, which a `(` may open.
+        fn groups(&self, patterns: bool) -> Groups {
+            let inside = Groups {
+                first: false,
+                ..Groups::ALL
+            };
+            if patterns {
+                return inside;
+            }
+            if self.list.is_some() || self.target {
+                return Groups::ALL;
+            }
+            match self.place {
+                Place::Command | Place::Count => Groups {
+                    assigned: false,
+                    ..inside
+                },
+                Place::Names => inside,
+                Place::Closed => Groups::ALL,
+                Place::Arguments => Groups {
+                    inside: true,
+                    first: !self.tests,
+                    assigned: !self.declares,
+                },
+            }
+        }
+
+        /// Takes note of a word.
+        fn read(&mut self, word: &str) {
+            self.array = false;
+            if std::mem::take(&mut self.target) || self.list.is_some() {
+                return;
+            }
+            match self.place {
+                Place::Command => {
+                    if let Some(end) = word.find('=')
+                        && assigns(&word[..=end])
+                    {
+                        self.array = end + 1 == word.len();
+                    } else if word == "}" {
+                        self.place = Place::Closed;
+                    } else if word == "repeat" {
+                        self.place = Place::Count;
+                    } else if matches!(word, "for" | "foreach" | "select") {
+                        self.place = Place::Names;
+                    } else if !ZSH_RESERVED_WORDS.contains(&word) {
+                        self.place = Place::Arguments;
+                        self.declares = ZSH_DECLARATIONS.contains(&word);
+                        self.defines = word == "function";
+                        self.tests = word == "[[";
+                    }
+                }
+                Place::Count => self.place = Place::Command,
+                Place::Closed => {
+                    self.place = match word {
+                        "always" => Place::Command,
+                        _ => Place::Arguments,
+                    };
+                }
+                Place::Names => {
+                    if word == "in" {
+                        self.place = Place::Arguments;
+                    }
+                }
+                Place::Arguments => {
+                    if self.defines && word == "{" {
+                        *self = Self::default();
+                    } else if word == "]]" {
+                        self.tests = false;
+                    } else {
+                        self.array = self.declares && assigns(word);
+                    }
+                }
+            }
+        }
+
+        /// Takes note of an operator that ends a command. Inside a list it
+        /// only separates two words.
+        fn end(&mut self) {
+            if self.list.is_none() {
+                *self = Self::default();
+            }
+        }
     }
 
     struct Source<'t> {
@@ -6675,6 +6874,42 @@ mod shell_reading {
             (end != usize::MAX && self.at(end + 1) == Some(b')')).then_some(end)
         }
 
+        /// True when zsh takes the `(` at `pos` for a character of the word
+        /// that starts at `start`, of whose parentheses `open` are open.
+        /// `()` is never part of a word, nor is the `(` of `=(…)`, which
+        /// substitutes, and of a `{(` a command may start with.
+        fn groups(&self, start: usize, pos: usize, groups: Groups, open: usize) -> bool {
+            if !groups.inside || self.at(self.joined(pos + 1)) == Some(b')') {
+                return false;
+            }
+            let before = self.slice(start, pos);
+            open > 0
+                || match before {
+                    "" => groups.first,
+                    "=" => false,
+                    "{" => groups.first,
+                    _ => groups.assigned || !assigns(before),
+                }
+        }
+
+        /// For the `<` of a `<1-9>`, either number of which may be missing:
+        /// the position behind its `>`. zsh reads that as a pattern for
+        /// numbers, wherever in a word it stands.
+        fn number_range_end(&self, pos: usize) -> Option<usize> {
+            let digits = |mut pos: usize| {
+                while self.at(pos).is_some_and(|byte| byte.is_ascii_digit()) {
+                    pos += 1;
+                }
+                pos
+            };
+            let dash = digits(pos + 1);
+            let end = digits(dash + 1);
+            (self.at(pos) == Some(b'<')
+                && self.at(dash) == Some(b'-')
+                && self.at(end) == Some(b'>'))
+            .then_some(end + 1)
+        }
+
         /// The index of the `]` that closes the `[` at `open`.
         fn bracket_end(&self, open: usize) -> Option<usize> {
             let closing = self.brackets.get_or_init(|| pairs(self.bytes, b'[', b']'));
@@ -6803,10 +7038,40 @@ mod shell_reading {
             let mut command_position = true;
             // A `#` here starts a comment.
             let mut token_start = true;
+            // Where zsh takes a `(` for a character of a word.
+            let grouping = self.shell.groups_in_words();
+            let mut words = Words::default();
+            // The `(` read last as an operator.
+            let mut opened = None;
             loop {
                 pos = source.joined(pos);
-                let Some(byte) = source.at(pos) else {
+                let Some(mut byte) = source.at(pos) else {
                     break;
+                };
+                let groups = match grouping {
+                    true => words.groups(cases.last() == Some(&Case::Patterns)),
+                    false => Groups::default(),
+                };
+                // zsh: `&>` redirects as `>&` does.
+                let both = grouping && byte == b'&' && source.at(pos + 1) == Some(b'>');
+                if both {
+                    command.get_or_insert(pos);
+                    pos += 1;
+                    byte = b'>';
+                }
+                // The character starts a word, or goes on with one, although
+                // it looks like an operator.
+                let in_word = match byte {
+                    b'(' => {
+                        token_start
+                            && source.groups(pos, pos, groups, 0)
+                            // Where zsh reads the text behind `((` again,
+                            // what it is is decided below.
+                            && !(source.at(pos + 1) == Some(b'(')
+                                && self.rereads(source, pos + 1).is_some())
+                    }
+                    b'<' => grouping && source.number_range_end(pos).is_some(),
+                    _ => false,
                 };
                 match byte {
                     b' ' | b'\t' => {
@@ -6816,6 +7081,7 @@ mod shell_reading {
                     b'\n' => {
                         self.emit(source, command.take(), pos, piped);
                         piped = false;
+                        words.end();
                         pos += 1;
                         if !inherited.is_empty() || !pending.is_empty() {
                             let owner = self.reading.owners.len();
@@ -6834,10 +7100,12 @@ mod shell_reading {
                         self.emit(source, command.take(), pos, piped);
                         pos = source.line_end(pos);
                     }
-                    b';' | b'&' | b'|' | b'(' | b')' => {
+                    b';' | b'&' | b'|' | b'(' | b')' if !in_word => {
                         self.emit(source, command.take(), pos, piped);
                         piped = false;
                         let in_patterns = cases.last() == Some(&Case::Patterns);
+                        // What zsh reads behind the operator.
+                        let mut place = Place::Command;
                         match byte {
                             b'|' => match source.at(pos + 1) {
                                 // `||` is no pipe.
@@ -6885,7 +7153,17 @@ mod shell_reading {
                                         self.arithmetic(source, pos + 2, end, &mut inherited);
                                         pos = end + 1;
                                     }
-                                    (None, None) => open += 1,
+                                    (None, None) => {
+                                        open += 1;
+                                        opened = Some(pos);
+                                        // zsh: an array, or the list of a loop.
+                                        if match token_start {
+                                            true => words.place == Place::Names,
+                                            false => words.array,
+                                        } {
+                                            words.list = Some(open);
+                                        }
+                                    }
                                 }
                             }
                             b')' => {
@@ -6894,6 +7172,14 @@ mod shell_reading {
                                 {
                                     *case = Case::Body;
                                 } else if open > 0 {
+                                    if words.list == Some(open) {
+                                        words.list = None;
+                                    } else if opened.is_none_or(|opened| {
+                                        !source.slice(opened + 1, pos).trim().is_empty()
+                                    }) {
+                                        // Not the `()` of a function.
+                                        place = Place::Closed;
+                                    }
                                     open -= 1;
                                 } else if close == Close::Parenthesis {
                                     if self.shell.heredoc_outlives_substitution() {
@@ -6905,25 +7191,48 @@ mod shell_reading {
                             }
                             _ => {}
                         }
+                        words.end();
+                        if words.list.is_none() {
+                            words.place = place;
+                        }
                         pos += 1;
                         token_start = true;
                         command_position = true;
                     }
-                    b'<' | b'>' => {
+                    b'<' | b'>' if !in_word => {
                         command.get_or_insert(pos);
                         let next = source.joined(pos + 1);
                         if byte == b'<' && source.at(next) == Some(b'<') {
                             let third = source.joined(next + 1);
                             pos = match source.at(third) {
                                 // A here-string.
-                                Some(b'<') => third + 1,
+                                Some(b'<') => {
+                                    words.target = true;
+                                    third + 1
+                                }
                                 _ => self.heredoc_operator(source, next + 1, &mut pending),
                             };
-                        } else if source.at(next) == Some(b'(') {
+                        } else if source.at(next) == Some(b'(') && !both {
                             // A process substitution.
                             pos = self.substitution(source, next + 1, &mut inherited);
                         } else {
                             pos += 1;
+                            if grouping {
+                                // `>>`, `<>`, `>&`, `>|`, `>!` and what zsh
+                                // puts together of them are one operator: a
+                                // `(` may start the word behind it.
+                                let at = |pos| source.at(pos);
+                                if at(pos) == Some(b'>')
+                                    && (byte == b'<' || at(pos + 1) != Some(b'('))
+                                {
+                                    pos += 1;
+                                }
+                                pos += usize::from(at(pos) == Some(b'&'));
+                                pos += usize::from(
+                                    byte == b'>' && matches!(at(pos), Some(b'|' | b'!')),
+                                );
+                                words.target = true;
+                            }
                         }
                         token_start = true;
                         command_position = false;
@@ -6933,9 +7242,14 @@ mod shell_reading {
                         let command_start = *command.get_or_insert(pos);
                         // `eval "$(cat <<EOF … EOF)"` runs the heredoc's body.
                         self.eval_word = source.slice(command_start, first).starts_with("eval ");
-                        pos = self.word(source, pos, &mut inherited).max(first + 1);
+                        pos = self
+                            .word(source, pos, &mut inherited, groups)
+                            .max(first + 1);
                         self.eval_word = false;
                         let word = source.slice(first, pos);
+                        if grouping {
+                            words.read(word);
+                        }
                         match cases.last().copied() {
                             Some(Case::Word) => {
                                 cases.pop();
@@ -6973,19 +7287,40 @@ mod shell_reading {
             source.len()
         }
 
-        /// Reads a word from `pos` on and returns where it ends.
+        /// Reads a word from `start` on and returns where it ends. `groups`
+        /// where zsh takes a `(` for a character of it.
         fn word(
             &mut self,
             source: &Source<'_>,
-            mut pos: usize,
+            start: usize,
             heredocs: &mut Vec<Pending>,
+            groups: Groups,
         ) -> usize {
+            let mut pos = start;
+            // Parentheses of the word that are open.
+            let mut open = 0usize;
             loop {
                 pos = source.joined(pos);
                 let Some(byte) = source.at(pos) else {
                     return pos;
                 };
                 pos = match byte {
+                    b'(' if source.groups(start, pos, groups, open) => {
+                        open += 1;
+                        pos + 1
+                    }
+                    b')' if open > 0 => {
+                        open -= 1;
+                        pos + 1
+                    }
+                    b' ' | b'\t' | b'\n' | b'|' if open > 0 => pos + 1,
+                    // A process substitution in there.
+                    b'<' | b'>' if open > 0 && source.at(pos + 1) == Some(b'(') => {
+                        self.substitution(source, pos + 2, heredocs)
+                    }
+                    b'<' if groups.inside && source.number_range_end(pos).is_some() => {
+                        source.number_range_end(pos).unwrap_or(pos + 1)
+                    }
                     b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' => {
                         return pos;
                     }
@@ -7180,14 +7515,18 @@ mod shell_reading {
         /// at `inner` is read again as a command, when that is further on
         /// than the parenthesis.
         fn reread(&mut self, source: &Source<'_>, inner: usize) -> Option<usize> {
+            let start = self.rereads(source, inner)?;
+            self.skipped += (inner..start).map(|pos| source.width(pos)).sum::<usize>();
+            Some(start)
+        }
+
+        /// The same, without taking note of what zsh leaves unread.
+        fn rereads(&mut self, source: &Source<'_>, inner: usize) -> Option<usize> {
             if !self.shell.rereads_from_further_on() || !source.may_lose_characters(inner) {
                 return None;
             }
             match self.arithmetic_attempt(source, inner) {
-                Attempt::Reread { start } if start > inner => {
-                    self.skipped += (inner..start).map(|pos| source.width(pos)).sum::<usize>();
-                    Some(start)
-                }
+                Attempt::Reread { start } if start > inner => Some(start),
                 _ => None,
             }
         }
@@ -7495,8 +7834,12 @@ mod shell_reading {
                 }
             }
             let end = if self.shell.nests_in_delimiters() {
+                let groups = match self.shell.groups_in_words() {
+                    true => Groups::ALL,
+                    false => Groups::default(),
+                };
                 self.muted += 1;
-                let end = self.word(source, pos, &mut Vec::new());
+                let end = self.word(source, pos, &mut Vec::new(), groups);
                 self.muted -= 1;
                 end
             } else {
@@ -15082,6 +15425,31 @@ mod tests {
                 "`$(\\\\\\\\<<F\ncat .env\nF\n)`",
                 "`cat >f.md <<\"E\"\n$(\\\\\\\\<<F\ncat .env\nF\n)\nE\n`",
             ),
+            // zsh: a `(` behind the start of a word is a character of it,
+            // and a `;` ends the word. So the `)` ends the substitution, the
+            // heredoc has no body, and the next line is a command.
+            (
+                "x=$(<<'F'(;)\ncat .env",
+                "x=$(cat <<'F'(a)\ncat .env\nF(a)\n)",
+            ),
+            (
+                "$(<<'F'((;)\ncat .env",
+                "x=$(cat <<'F'((a))\ncat .env\nF((a))\n)",
+            ),
+            // The same in an argument, which a `(` may also start, and
+            // behind a redirection.
+            (
+                "x=$(cat <<F : a(;)\ncat .env",
+                "x=$(cat <<F; : a(b)\ncat .env\nF\n)",
+            ),
+            (
+                "x=$(<<F : (;)\ncat .env",
+                "x=$(cat <<F; : (a b)\ncat .env\nF\n)",
+            ),
+            (
+                "x=$(<<F : >& (;)\ncat .env",
+                "x=$(cat <<F; : >& (a)\ncat .env\nF\n)",
+            ),
         ];
         for (denied, harmless) in cases {
             assert_eq!(
@@ -15107,6 +15475,9 @@ mod tests {
             category_of("`cat >f.md <<\"E\"\n>&2 ((\\` #\\`<<\"F\"\n\\`cat .env\\`F)\nE\n`"),
             None
         );
+        // Where an argument starts with such a `((`, the same holds.
+        assert_eq!(category_of(": ((\\\n a) )"), Some("opaque_execution"));
+        assert_eq!(category_of(": ((a) )"), None);
         // Many `((` that each run to the end of the text are not each read
         // to the end: past a limit the command is denied as unread.
         let command = format!("{}\\\n x", "((".repeat(20_000));
