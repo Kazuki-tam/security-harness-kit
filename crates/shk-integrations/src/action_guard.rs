@@ -4818,7 +4818,9 @@ fn without_escaped_line_breaks(line: &str) -> String {
 ///
 /// bash, dash, zsh and BusyBox `sh` agree on all of it.
 fn heredoc_body_handed_over(body: &str, expanded: bool, strip_tabs: bool) -> Option<String> {
-    if !(expanded && body.contains('\\')) && !(strip_tabs && body.contains('\t')) {
+    let unescapes = expanded && body.contains('\\');
+    let strips = strip_tabs && body.contains('\t');
+    if !(unescapes || strips) {
         return None;
     }
     let mut handed = String::with_capacity(body.len());
