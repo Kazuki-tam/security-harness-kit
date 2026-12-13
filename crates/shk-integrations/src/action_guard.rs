@@ -6486,6 +6486,7 @@ mod shell_reading {
             resume: None,
             escapes: Escapes::default(),
             first,
+            marked: false,
         };
         reader.nested(text);
         reader.reading
@@ -7027,6 +7028,10 @@ mod shell_reading {
         /// as it does when bash reads the text of a substitution again to
         /// run it.
         first: bool,
+        /// bash dropped a line inside a substitution and still looks for
+        /// the `)` that ends one: where a `)` closes nothing it ends the
+        /// command, and bash reads the rest of that line twice.
+        marked: bool,
     }
 
     impl Reader {
@@ -7035,8 +7040,10 @@ mod shell_reading {
             let source = Source::new(text);
             // The shell reads it when it runs it, inside of nothing.
             let escapes = std::mem::take(&mut self.escapes);
+            let marked = std::mem::take(&mut self.marked);
             self.script(&source, 0, Close::End, &mut Vec::new());
             self.escapes = escapes;
+            self.marked = marked;
         }
 
         /// Reads the body of a substitution that starts at `start` and
@@ -7194,6 +7201,7 @@ mod shell_reading {
             loop {
                 if let Some(resume) = self.resume {
                     if close != Close::End {
+                        self.marked = true;
                         return source.len();
                     }
                     // What was read of the command is dropped, and nothing
@@ -7368,6 +7376,23 @@ mod shell_reading {
                                         outer.append(&mut pending);
                                     }
                                     return pos + 1;
+                                } else if self.marked {
+                                    // bash goes on with the rest of the line
+                                    // and then reads the script from there
+                                    // once more.
+                                    let tail = (source.line_end(pos) + 1).min(source.len());
+                                    let text = [
+                                        source.slice(pos + 1, tail),
+                                        source.slice(pos + 1, source.len()),
+                                    ]
+                                    .concat();
+                                    self.script(
+                                        &Source::new(&text),
+                                        0,
+                                        Close::End,
+                                        &mut Vec::new(),
+                                    );
+                                    return source.len();
                                 }
                             }
                             _ => {}
@@ -15730,6 +15755,13 @@ mod tests {
             ("x=((\":\ncat .env", "x=(a \":\ncat .env\n\")"),
             ("x=(a;) <<E\ncat .env\nE", "x=(a); cat <<E\ncat .env\nE"),
             ("cat <<E; a=((\ncat .env\nE", "a=(b); cat <<E\ncat .env\nE"),
+            // Behind such an error inside a substitution, a `)` that closes
+            // nothing ends a command and bash reads the rest of that line
+            // twice: the quote opened there is closed by its own copy.
+            (
+                "x=$(a=((\n: ) : '\n' '\ncat .env\n'",
+                "x=$(a=(b)\n: ) : '\n' '\ncat .env\n'",
+            ),
             // A subscript an element starts with holds any character, and
             // `[[ … ]]` has no arrays.
             (
