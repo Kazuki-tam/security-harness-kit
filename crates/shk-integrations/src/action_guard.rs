@@ -15710,7 +15710,13 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn dotenv_schema_disguise_is_found_behind_a_directory_the_command_works_out() {
-        let project = tempfile::tempdir().unwrap();
+        // The absolute path is spelled into a shell command below. A temp
+        // directory whose own name contains a glob, a brace, a parenthesis
+        // or a colon is a different command, so the directory is created
+        // under a fixed name rather than wherever `TMPDIR` points.
+        let scratch = std::path::Path::new("/tmp/shk-schema-lookup");
+        std::fs::create_dir_all(scratch).unwrap();
+        let project = tempfile::tempdir_in(scratch).unwrap();
         let root = project.path();
         let category = |stdin: &str| {
             detect_dangerous_action_in(stdin, &ActionGuardConfig::default(), root)
