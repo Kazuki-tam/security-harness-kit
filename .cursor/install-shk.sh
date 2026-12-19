@@ -146,6 +146,12 @@ fi
 # Tauri builds. Either one failing (apt, a non-Ubuntu Debian without
 # ubuntu-archive-keyring.gpg, a rustup download) must not fail this script:
 # fail-closed hooks block every Shell/Read when shk is missing.
+# install-cloud.sh sets SHK_SKIP_CLOUD_FOLLOWUPS=1 and runs those steps once
+# as required follow-ups instead of duplicating the best-effort attempts.
+if [ "${SHK_SKIP_CLOUD_FOLLOWUPS:-0}" = "1" ]; then
+  exit 0
+fi
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ "$(uname -s)" == "Linux" ]] && command -v apt-get >/dev/null 2>&1; then
   deps="${SHK_LINUX_DEPS_SCRIPT:-${repo_root}/.github/scripts/ci/install-linux-deps.sh}"
