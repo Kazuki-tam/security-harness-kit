@@ -2730,7 +2730,7 @@ fn hooks_install_ai_claude_apply_deny_merges_without_duplicates() {
     let post_hooks = settings["hooks"]["PostToolUse"].as_array().unwrap();
     assert_eq!(
         post_hooks[0]["matcher"],
-        "WebFetch|WebSearch|Bash|Grep|Read|mcp__.*|Skill|Agent"
+        "WebFetch|WebSearch|Bash|Grep|Glob|Read|mcp__.*|Skill|Agent|Task"
     );
 }
 

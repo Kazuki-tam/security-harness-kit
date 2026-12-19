@@ -9,7 +9,7 @@
             "type": "command"
           }
         ],
-        "matcher": "WebFetch|WebSearch|Bash|Grep|Read|mcp__.*|Skill|Agent"
+        "matcher": "WebFetch|WebSearch|Bash|Grep|Glob|Read|mcp__.*|Skill|Agent|Task"
       }
     ],
     "PreToolUse": [

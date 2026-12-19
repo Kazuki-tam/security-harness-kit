@@ -1450,7 +1450,7 @@ fn print_tool_output_mask_status(status: &ToolOutputMaskStatus, claude: &ClaudeP
         println!("  {}: {state}", tool.tool);
         if tool.tool == AiTool::ClaudeCode.kebab_str() && !claude.post_tool_matcher_ok {
             println!(
-                "    warning: the managed PostToolUse matcher is out of date, so what Read returns is not masked; rerun `shk hooks install-ai --tool claude-code`"
+                "    warning: the managed PostToolUse matcher is out of date, so what Read, Glob, and Task return is not masked; rerun `shk hooks install-ai --tool claude-code`"
             );
         }
     }
