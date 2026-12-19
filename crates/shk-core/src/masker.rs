@@ -28,7 +28,24 @@ pub fn mask_text(
     rel_path: &str,
     redaction: MaskRedaction,
 ) -> (String, Vec<crate::finding::Finding>) {
-    mask_text_with_custom(content, cfg, &[], rel_path, redaction, Severity::Info)
+    mask_text_with_custom(
+        content,
+        cfg,
+        &[],
+        rel_path,
+        redaction,
+        Severity::Info,
+        &keep_every_match,
+    )
+}
+
+/// Decides whether a match is masked: `(rule_id, line, matched_text)`, with
+/// `line` counted from 1 in the whole content. A match it rejects is left in
+/// place and not reported.
+type KeepMatch<'a> = dyn Fn(&str, usize, &str) -> bool + 'a;
+
+fn keep_every_match(_: &str, _: usize, _: &str) -> bool {
+    true
 }
 
 fn mask_text_with_custom(
@@ -38,6 +55,7 @@ fn mask_text_with_custom(
     rel_path: &str,
     redaction: MaskRedaction,
     min_severity: Severity,
+    keep: &KeepMatch<'_>,
 ) -> (String, Vec<crate::finding::Finding>) {
     let mut findings = Vec::new();
     let mut out = String::with_capacity(content.len());
@@ -71,15 +89,29 @@ fn mask_text_with_custom(
         let block_spans = spans_within_line(&key_blocks, line_start, line.len());
         line_start += raw_line.len();
         let mut ms = scan_content(line, rel_path, cfg);
-        ms.retain(|m| Severity::from(m.severity).meets_threshold(min_severity));
-        let mut custom_ms = custom_rules::scan_content(line, custom);
-        custom_ms.retain(|m| m.severity.meets_threshold(min_severity));
         for m in &mut ms {
             m.line = i + 1;
         }
+        ms.retain_mut(|m| {
+            let kept = Severity::from(m.severity).meets_threshold(min_severity)
+                && keep(m.rule_id, m.line, &m.matched_text);
+            if !kept {
+                m.matched_text.zeroize();
+            }
+            kept
+        });
+        let mut custom_ms = custom_rules::scan_content(line, custom);
         for m in &mut custom_ms {
             m.line = i + 1;
         }
+        custom_ms.retain_mut(|m| {
+            let kept = m.severity.meets_threshold(min_severity)
+                && keep(&m.rule_id, m.line, &m.matched_text);
+            if !kept {
+                m.matched_text.zeroize();
+            }
+            kept
+        });
         if ms.is_empty() && custom_ms.is_empty() && block_spans.is_empty() {
             out.push_str(line);
         } else {
@@ -131,6 +163,7 @@ fn mask_text_with_custom(
         rel_path,
         &redaction,
         min_severity,
+        keep,
     );
     (out, findings)
 }
@@ -146,6 +179,7 @@ fn mask_text_with_custom(
 /// the whitespace and line breaks at its ends, so the line count does not
 /// change. In full-line mode every line the match touches becomes a
 /// `[REDACTED_LINE]`. Partial redaction keeps nothing of such a value.
+#[allow(clippy::too_many_arguments)]
 fn mask_remaining_matches(
     out: &mut String,
     findings: &mut Vec<crate::finding::Finding>,
@@ -154,14 +188,30 @@ fn mask_remaining_matches(
     rel_path: &str,
     redaction: &MaskRedaction,
     min_severity: Severity,
+    keep: &KeepMatch<'_>,
 ) {
     // A marker does not match again, so one pass is normally all there is;
-    // the bound is for matches that overlap each other.
+    // the bound is for matches that overlap each other. Masking keeps the
+    // line count, so match lines are lines of the original content.
     for _ in 0..4 {
         let mut matches = scan_content(out, rel_path, cfg);
-        matches.retain(|m| Severity::from(m.severity).meets_threshold(min_severity));
+        matches.retain_mut(|m| {
+            let kept = Severity::from(m.severity).meets_threshold(min_severity)
+                && keep(m.rule_id, m.line, &m.matched_text);
+            if !kept {
+                m.matched_text.zeroize();
+            }
+            kept
+        });
         let mut custom_matches = custom_rules::scan_content(out, custom);
-        custom_matches.retain(|m| m.severity.meets_threshold(min_severity));
+        custom_matches.retain_mut(|m| {
+            let kept = m.severity.meets_threshold(min_severity)
+                && keep(&m.rule_id, m.line, &m.matched_text);
+            if !kept {
+                m.matched_text.zeroize();
+            }
+            kept
+        });
         if matches.is_empty() && custom_matches.is_empty() {
             return;
         }
@@ -384,32 +434,128 @@ pub fn mask_from_policy(
     policy: &Policy,
     rel_path: &str,
 ) -> Result<(String, Vec<crate::finding::Finding>)> {
-    if !policy.mask.mode.eq_ignore_ascii_case("strict") {
-        bail!(
-            "unsupported mask.mode `{}` (supported: strict)",
-            policy.mask.mode
-        );
-    }
-    let min_severity = policy.mask_min_severity()?;
-    let cfg = policy.rule_engine_config();
-    let custom = custom_rules::compile_for_policy(&policy.custom_rules, cfg.internal_terms)?;
-    let redaction = match policy.mask.redaction.to_ascii_lowercase().as_str() {
-        "full" => MaskRedaction::FullLine,
-        "match" => MaskRedaction::Match,
-        "partial" => MaskRedaction::Partial {
-            preserve_prefix: policy.mask.preserve_prefix,
-            preserve_suffix: policy.mask.preserve_suffix,
-        },
-        other => bail!("unsupported mask.redaction `{other}` (supported: full, match, partial)"),
-    };
+    let settings = MaskSettings::from_policy(policy)?;
     Ok(mask_text_with_custom(
         content,
-        &cfg,
-        &custom,
+        &settings.cfg,
+        &settings.custom,
         rel_path,
-        redaction,
-        min_severity,
+        settings.redaction,
+        settings.min_severity,
+        &keep_every_match,
     ))
+}
+
+/// `[mask]` and `[rules]` settings of a policy, compiled once.
+struct MaskSettings {
+    min_severity: Severity,
+    cfg: RuleEngineConfig,
+    custom: Vec<custom_rules::CompiledCustomRule>,
+    redaction: MaskRedaction,
+}
+
+impl MaskSettings {
+    fn from_policy(policy: &Policy) -> Result<Self> {
+        if !policy.mask.mode.eq_ignore_ascii_case("strict") {
+            bail!(
+                "unsupported mask.mode `{}` (supported: strict)",
+                policy.mask.mode
+            );
+        }
+        let min_severity = policy.mask_min_severity()?;
+        let cfg = policy.rule_engine_config();
+        let custom = custom_rules::compile_for_policy(&policy.custom_rules, cfg.internal_terms)?;
+        let redaction = match policy.mask.redaction.to_ascii_lowercase().as_str() {
+            "full" => MaskRedaction::FullLine,
+            "match" => MaskRedaction::Match,
+            "partial" => MaskRedaction::Partial {
+                preserve_prefix: policy.mask.preserve_prefix,
+                preserve_suffix: policy.mask.preserve_suffix,
+            },
+            other => {
+                bail!("unsupported mask.redaction `{other}` (supported: full, match, partial)")
+            }
+        };
+        Ok(Self {
+            min_severity,
+            cfg,
+            custom,
+            redaction,
+        })
+    }
+}
+
+/// Masks text an AI tool hook passes to the model, as a hook scan judges it.
+///
+/// Built once per hook call from the policy, then applied to each text with
+/// the path it is scanned under. Unlike [`mask_from_policy`], a match the
+/// scan would not report is left in place: one under an `[[allowlist]]`
+/// entry for the path, or under an inline `shk-ignore` that `inline_ignores`
+/// lets count. `redaction = "partial"` masks the whole value, so no part of a
+/// value reaches the model.
+pub struct HookMasker {
+    settings: MaskSettings,
+    allowlist_entries: Vec<crate::policy::AllowlistEntry>,
+    allowlist: Vec<crate::suppression::CompiledAllowlist>,
+}
+
+impl HookMasker {
+    pub fn from_policy(policy: &Policy) -> Result<Self> {
+        let mut settings = MaskSettings::from_policy(policy)?;
+        if matches!(settings.redaction, MaskRedaction::Partial { .. }) {
+            settings.redaction = MaskRedaction::Match;
+        }
+        Ok(Self {
+            settings,
+            allowlist_entries: policy.allowlist.clone(),
+            allowlist: crate::suppression::compile_allowlist(&policy.allowlist)?,
+        })
+    }
+
+    pub fn min_severity(&self) -> Severity {
+        self.settings.min_severity
+    }
+
+    /// Masks `content` scanned under `rel_path` and returns the masked text
+    /// with the findings it masked.
+    pub fn mask(
+        &self,
+        content: &str,
+        rel_path: &str,
+        inline_ignores: crate::scanner::InlineIgnores<'_>,
+    ) -> (String, Vec<crate::finding::Finding>) {
+        use crate::scanner::InlineIgnores;
+        use crate::suppression;
+
+        let body = content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content);
+        let inline = match inline_ignores {
+            InlineIgnores::Honored => suppression::parse_inline_suppressions(body),
+            InlineIgnores::Ignored => suppression::InlineSuppressions::default(),
+            InlineIgnores::OnlyLinesOf(on_disk) => {
+                let on_disk = on_disk.strip_prefix(BYTE_ORDER_MARK).unwrap_or(on_disk);
+                suppression::parse_inline_suppressions_trusting(body, on_disk)
+            }
+        };
+        let keep = |rule_id: &str, line: usize, text: &str| {
+            !inline.is_suppressed(line, rule_id)
+                && !suppression::suppressed_by_allowlist(
+                    rel_path,
+                    rule_id,
+                    text,
+                    &self.allowlist_entries,
+                    &self.allowlist,
+                )
+        };
+        mask_text_with_custom(
+            content,
+            &self.settings.cfg,
+            &self.settings.custom,
+            rel_path,
+            self.settings.redaction,
+            self.settings.min_severity,
+            &keep,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -622,6 +768,69 @@ mod tests {
         assert!(
             findings.iter().any(|f| f.rule_id == "pii.email"),
             "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn hook_masker_skips_allowlisted_matches() {
+        let mut policy = Policy::default();
+        policy.allowlist.push(
+            toml::from_str("rule_id = \"pii.email\"\npath = \"docs/**\"\nreason = \"public\"")
+                .unwrap(),
+        );
+        let masker = HookMasker::from_policy(&policy).unwrap();
+        // not real credential: synthetic detector fixture value only
+        let text = "contact hello@example.com\n";
+        let (kept, findings) =
+            masker.mask(text, "docs/team.md", crate::scanner::InlineIgnores::Ignored);
+        assert_eq!(kept, text);
+        assert!(findings.is_empty(), "{findings:?}");
+        let (masked, findings) =
+            masker.mask(text, "src/team.md", crate::scanner::InlineIgnores::Ignored);
+        assert_eq!(masked, "contact [REDACTED]\n");
+        assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
+    fn hook_masker_honors_only_trusted_inline_ignores() {
+        let masker = HookMasker::from_policy(&Policy::default()).unwrap();
+        // not real credential: synthetic detector fixture value only
+        let file = "contact hello@example.com # shk-ignore pii.email\n";
+        let (kept, _) = masker.mask(
+            file,
+            "a.txt",
+            crate::scanner::InlineIgnores::OnlyLinesOf(file),
+        );
+        assert_eq!(kept, file);
+        // The same marker in text that is not on disk (tool output) does not count.
+        let (masked, _) = masker.mask(file, "a.txt", crate::scanner::InlineIgnores::Ignored);
+        assert!(masked.starts_with("contact [REDACTED]"), "{masked}");
+        let (masked, _) = masker.mask(
+            file,
+            "a.txt",
+            crate::scanner::InlineIgnores::OnlyLinesOf(""),
+        );
+        assert!(masked.starts_with("contact [REDACTED]"), "{masked}");
+    }
+
+    #[test]
+    fn hook_masker_masks_whole_values_under_partial_redaction() {
+        let mut policy = Policy::default();
+        policy.mask.redaction = "partial".into();
+        let masker = HookMasker::from_policy(&policy).unwrap();
+        // not real credential: synthetic detector fixture value only
+        let token = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+        let (masked, _) = masker.mask(
+            &format!("token {token}\n"),
+            "<hook>",
+            crate::scanner::InlineIgnores::Ignored,
+        );
+        assert_eq!(masked, "token [REDACTED]\n");
+        let (partial, _) =
+            mask_from_policy(&format!("token {token}\n"), &policy, "<stdin>").unwrap();
+        assert_ne!(
+            partial, "token [REDACTED]\n",
+            "shk mask keeps partial redaction"
         );
     }
 

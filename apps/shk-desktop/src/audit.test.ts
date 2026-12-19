@@ -72,6 +72,7 @@ describe("isBlockedAuditReason", () => {
   it("accepts every reason the CLI writes for blocked events", () => {
     expect(isBlockedAuditReason("policy_error")).toBe(true);
     expect(isBlockedAuditReason("payload_too_large")).toBe(true);
+    expect(isBlockedAuditReason("redaction_marker_write")).toBe(true);
   });
 });
 
@@ -85,6 +86,7 @@ describe("blocked reason labels", () => {
       "finding_threshold",
       "payload_too_large",
       "policy_error",
+      "redaction_marker_write",
     ]);
   });
 });

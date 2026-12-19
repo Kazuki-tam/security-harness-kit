@@ -12,6 +12,7 @@ mod env_store;
 mod exit;
 mod fs_atomic;
 mod hook_audit_log;
+mod hook_mask;
 mod hook_output;
 mod hooks;
 mod mcp_audit;

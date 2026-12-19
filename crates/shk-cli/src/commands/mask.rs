@@ -280,11 +280,40 @@ fn run_hook_mode(
         cwd,
         &repo_root,
     );
+    let payload = post
+        .then(|| serde_json::from_str(stdin_trim).ok())
+        .flatten()
+        .map(crate::hook_mask::ZeroizingJson);
     stdin_str.zeroize();
     let mut segments = hook_body_result?.segments;
     let (mut policy, _) = Policy::load_from_dir(&repo_root)?;
     apply_redaction_override(&mut policy, redaction);
     apply_min_severity_override(&mut policy, min_severity);
+    // Post hooks replace the output the tool returned, as `scan --hook-mode
+    // --post` does with `[hooks] mask_tool_output`, for the tools that allow
+    // it; the files read for the scan are never part of the replacement.
+    if let Some(crate::hook_mask::ZeroizingJson(payload)) = &payload
+        && let Some(output) = crate::hook_mask::replaceable_output(tool, payload)
+    {
+        let masker = shk_core::masker::HookMasker::from_policy(&policy)?;
+        let (label, on_disk) =
+            crate::commands::scan::output_mask_target(tool, &repo_root, &segments);
+        let inline = on_disk.map_or(
+            shk_core::scanner::InlineIgnores::Ignored,
+            shk_core::scanner::InlineIgnores::OnlyLinesOf,
+        );
+        let masked = crate::hook_mask::mask_output(output, &masker, &label, inline);
+        let stdout = if masked.needs_notice() {
+            crate::hook_mask::replacement_stdout(tool, payload, &masked)
+        } else {
+            hook_output::mask_stdout(tool, post, 0, None)
+        };
+        segments
+            .iter_mut()
+            .for_each(|segment| segment.text.zeroize());
+        println!("{stdout}");
+        return Ok(());
+    }
     // Each segment is masked under its own path, like `scan --hook-mode`, so
     // path-dependent rules (e.g. env files) only apply to that file's text.
     let mask_results: Vec<_> = segments
@@ -311,13 +340,16 @@ fn run_hook_mode(
     let mut masked = masked_parts.join("\n---\n");
     masked_parts.iter_mut().for_each(Zeroize::zeroize);
 
+    // A post hook that cannot replace this tool's output only reports: a
+    // block carrying the masked text would leave the original output in
+    // place next to it.
     println!(
         "{}",
         hook_output::mask_stdout(
             tool,
             post,
             findings.len(),
-            (!findings.is_empty()).then_some(masked.as_str()),
+            (!post && !findings.is_empty()).then_some(masked.as_str()),
         )
     );
     masked.zeroize();

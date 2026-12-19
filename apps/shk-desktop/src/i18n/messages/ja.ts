@@ -402,6 +402,7 @@ export const ja: Messages = {
       finding_threshold: "秘密値・個人情報の検出",
       action_guard: "危険な操作のブロック",
       payload_too_large: "大きすぎるツール入力のブロック",
+      redaction_marker_write: "伏せ字の書き戻しのブロック",
       policy_error: "ポリシーエラーによるブロック",
     },
     toolNames: {

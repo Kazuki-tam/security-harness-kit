@@ -85,6 +85,10 @@ enum IgnoreTarget {
     NextLine,
 }
 
+/// The keyword every inline ignore comment spells (`shk-ignore-next-line`
+/// starts with it).
+const IGNORE_KEYWORD: &str = "shk-ignore";
+
 struct IgnoreDirective<'a> {
     target: IgnoreTarget,
     /// Text after the keyword (optional rule id).
@@ -99,7 +103,7 @@ fn ignore_directive(inner: &str) -> Option<IgnoreDirective<'_>> {
             rest,
         })
     } else {
-        strip_ignore_keyword(inner, "shk-ignore").map(|rest| IgnoreDirective {
+        strip_ignore_keyword(inner, IGNORE_KEYWORD).map(|rest| IgnoreDirective {
             target: IgnoreTarget::SameLine,
             rest,
         })
@@ -179,6 +183,13 @@ pub fn parse_inline_suppressions(content: &str) -> InlineSuppressions {
 /// cannot borrow one either, by changing the line under a marker or by
 /// repeating a marker line above new text.
 pub fn parse_inline_suppressions_trusting(content: &str, trusted: &str) -> InlineSuppressions {
+    // Every marker spells this keyword. Text without it has nothing to check
+    // against `trusted`, and indexing a large file for each of many short
+    // texts (the strings of one tool output) would cost the hook its time
+    // limit.
+    if !content.contains(IGNORE_KEYWORD) {
+        return InlineSuppressions::default();
+    }
     let trusted_lines: Vec<&str> = trusted.lines().map(str::trim_end).collect();
     let trusted_single: HashSet<&str> = trusted_lines.iter().copied().collect();
     let trusted_pairs: HashSet<(&str, &str)> = trusted_lines
@@ -366,6 +377,17 @@ pub fn expired_allowlist_warnings(entries: &[AllowlistEntry]) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_without_a_marker_trusts_nothing() {
+        let disk = "KEY=old # shk-ignore\n";
+        let none = parse_inline_suppressions_trusting("KEY=old\n", disk);
+        assert!(!none.is_suppressed(1, "secret.generic_api_key"));
+        // A keyword elsewhere in the text does not skip the check of a marker.
+        let kept =
+            parse_inline_suppressions_trusting("about shk-ignore\nKEY=old # shk-ignore\n", disk);
+        assert!(kept.is_suppressed(2, "secret.generic_api_key"));
+    }
 
     #[test]
     fn trusted_markers_cover_only_the_text_already_under_them() {

@@ -249,6 +249,11 @@ OpenCode auto-discovers, global installs use `~/.config/opencode/plugins/shk-sec
 
 Each hook runs `shk scan --hook-mode <tool>` on the payload before AI tool execution.
 Pre-hooks and user-prompt hooks block on findings (exit 2); post-hooks warn only (exit 0).
+With `[hooks] mask_tool_output = true` in `shk.toml`, post hooks also replace values at or
+above `[mask] min_severity` in tool output with `[REDACTED]` for Claude Code, Codex, and
+Copilot CLI (other tools keep warning only), and pre hooks block a write that puts a
+`[REDACTED]` marker back into a file (`hook.redaction_marker_write`). `shk doctor` lists
+which installed tools can mask.
 Exception: Claude Code user-prompt blocks exit 0 with a `decision: "block"` stdout JSON
 whose `reason` (rule ids, prompt line numbers, fix hint) is displayed to the user.
 Cursor gets blocking `before*` hooks plus non-blocking post scans on

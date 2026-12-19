@@ -252,6 +252,9 @@ redaction = "match"
 # preserve_prefix = 4   # only when redaction = "partial"
 # preserve_suffix = 4
 
+[hooks]
+mask_tool_output = false   # post hooks mask tool output (Claude Code / Codex / Copilot CLI); pre hooks block writing [REDACTED] back
+
 [doctor.ignore]
 required_patterns = [".env", ".env.*", "!.env.example", "secrets/**", "*.pem", "*.key"]
 

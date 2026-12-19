@@ -502,6 +502,16 @@ impl Default for MaskSection {
     }
 }
 
+/// `[hooks]`: behaviour of the AI tool hooks that is not a threshold.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HooksSection {
+    /// Post-tool hooks replace values at or above `[mask] min_severity` in
+    /// tool output before the model reads it, for the tools that let a hook
+    /// replace tool output. Other tools keep warning only.
+    #[serde(default)]
+    pub mask_tool_output: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ActionGuardSection {
     #[serde(default = "default_true")]
@@ -580,6 +590,8 @@ pub struct Policy {
     pub mask: MaskSection,
     #[serde(default)]
     pub action_guard: ActionGuardSection,
+    #[serde(default)]
+    pub hooks: HooksSection,
     #[serde(default)]
     pub doctor: DoctorSection,
     #[serde(default)]
@@ -1100,6 +1112,10 @@ redaction = "match"
 # preserve_prefix = 4 # only when redaction = "partial"
 # preserve_suffix = 4
 
+# Mask tool output in AI post hooks instead of only warning (Claude Code, Codex, Copilot CLI).
+# [hooks]
+# mask_tool_output = true
+
 [action_guard]
 enabled = true
 profile = "recommended" # minimal | recommended | strict
@@ -1218,6 +1234,10 @@ min_severity = "medium"
 redaction = "match"
 # preserve_prefix = 4 # only when redaction = "partial"
 # preserve_suffix = 4
+
+# Mask tool output in AI post hooks instead of only warning (Claude Code, Codex, Copilot CLI).
+# [hooks]
+# mask_tool_output = true
 
 [action_guard]
 enabled = true

@@ -93,6 +93,9 @@ redaction = "match"
 # preserve_prefix = 4
 # preserve_suffix = 4
 
+[hooks]
+mask_tool_output = false
+
 [action_guard]
 enabled = true
 profile = "recommended"
@@ -187,6 +190,46 @@ The `--fail-on` CLI option overrides the configured threshold for that command i
 | `redaction` | `match` | `match` redacts only matched values; `full` redacts entire lines; `partial` preserves configured matched-value edges. |
 | `preserve_prefix` | `4` | Characters preserved at the start of a matched value when `redaction = "partial"`. A value is redacted whole when `preserve_prefix + preserve_suffix` would keep more than half of it, so short values (phone numbers) and large settings do not leave most of a value visible. |
 | `preserve_suffix` | `4` | Characters preserved at the end of a matched value when `redaction = "partial"`. |
+
+## Hooks Settings
+
+| Key | Default | Behavior |
+|-----|---------|----------|
+| `mask_tool_output` | `false` | Post-tool hooks replace values at or above `[mask] min_severity` in tool output with `[REDACTED]` before the model reads it, for the tools that let a hook replace tool output. Pre hooks then block a write that puts such a marker back into a file. |
+
+Without `[hooks]`, AI hooks behave as before: post hooks report findings in tool output and never change it. `mask_tool_output` is read on every hook call, so turning it on or off needs no reinstall. Blocking is unchanged: `[thresholds]` (and a `--fail-on` in the hook command) still decide what a pre hook blocks, so with the defaults a file read with a `high` finding is blocked, one with a `medium` finding is read with that value masked, and what the agent writes, runs, or sends to an MCP tool is warned about at `medium` and blocked at `high`. Prompts are not masked, as no tool lets a hook rewrite them.
+
+What each tool can do:
+
+| Tool | Tool output | How |
+|------|-------------|-----|
+| Claude Code | Masked | `hookSpecificOutput.updatedToolOutput`, with the output in its own shape. Masked for `Bash`, `Read`, `Grep`, `Glob`, `Agent` (`Task`), and MCP tools (`mcp__*`, which also get `updatedMCPToolOutput`). Other tools, `WebFetch`, `WebSearch`, and `Skill` among them, get a warning: a replacement that does not match a tool's output shape can leave Claude with the original output, so a tool is only masked once a replacement has been seen to reach the model. |
+| Codex | Masked | A blocking `PostToolUse` result, which Codex shows the model in place of the output; its reason holds the masked output. |
+| GitHub Copilot CLI | Masked | `modifiedResult`, a masked copy of `toolResult`. |
+| Cursor | Warning only | The post hooks shk installs (`afterShellExecution`, `afterMCPExecution`) cannot change what the agent reads, and file reads only have a pre hook (`beforeReadFile`). |
+| OpenCode, Grok Build, Windsurf | Warning only | No way for a hook to replace tool output. |
+| Antigravity | Not covered | Its post hooks receive no tool output. |
+
+Where output cannot be masked, the hook does not pass it silently: each call with findings at or above `min_severity` reports "This tool cannot replace tool output, so shk only warns", and `--log-blocked` records it.
+
+How output is masked:
+
+- Only the output the tool returned is replaced, never the files a post hook reads from disk for its scan. Every string and object key in it is masked on its own; types and array order stay as they were. A number cannot be masked and stay a number, so a number with a finding is left in place, and the user and the model are told about it.
+- The output of a call that read one file is masked under that file's path, so path-scoped `[[allowlist]]` entries and the file's own `# shk-ignore` comments apply, as they do in the scan. A `shk-ignore` comment in tool output or in a payload does not count, so a tool result cannot exempt itself.
+- `redaction = "full"` replaces each line with a finding by `[REDACTED_LINE]`; `match` and `partial` replace the whole value by `[REDACTED]`, so no part of a value reaches the model. `shk mask` itself keeps `partial` as configured.
+- Tool output beyond 2 MiB (the hook text budget) is cut: short values (field names, types, paths) are always masked whole, and the longest values are cut at the last line break that fits, with the rest replaced by `[shk: output too large to check; omitted]`. The user and the model are told that part of it was left out.
+- The model gets a note next to the masked output saying how many values were replaced and that `[REDACTED]` is not the original value. The user sees `shk: masked 2 value(s) in tool output (pii.email x2)`. Findings below `[mask] min_severity` stay in the output; when a call has both, the same note and message also count those left in place, as the hook reports them when it masks nothing.
+
+A file that the agent edits after reading it masked holds `[REDACTED]` where it cannot see the value. To keep such a marker from replacing the real value, pre hooks block a write that leaves more `[REDACTED]` or `[REDACTED_LINE]` markers than the text it replaces: an edit whose new text has more markers than its old text, a whole-file write with more markers than the file on disk (a new file has none), or a Codex `apply_patch` section that adds more than it removes. This covers the file tools of every editor (Claude Code `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and the other local write tools listed under [`shk scan --hook-mode`](commands.md#shk-scan---hook-mode)) and `apply_patch`, not shell commands such as `sed` or a redirect. The rule id is `hook.redaction_marker_write`; allow a path that is meant to hold markers (documentation about masking, test fixtures) with an `[[allowlist]]` entry such as `rule_id = "hook.redaction_marker_write"` and `path = "docs/**"`. `--log-blocked` records the block with reason `redaction_marker_write`. The rule only applies while `mask_tool_output` is on.
+
+Notes:
+
+- Claude Code: what `Read`, `Glob`, and `Task` return is masked only once the managed `PostToolUse` matcher includes those names. Installs made before they were added keep the old matcher until `shk hooks install-ai --tool claude-code` is rerun; `shk doctor` warns about it. The Claude Code release needs `updatedToolOutput` support; this was checked with Claude Code 2.1.353.
+- Masking changes only what the model reads. The tool has already run, and Claude Code telemetry (OpenTelemetry tool spans, analytics events) captures the original output before the hook runs.
+- When `[mask] min_severity` is at or above the blocking threshold, a file read is either blocked or passed unmasked. `shk doctor` warns about this while `mask_tool_output` is on.
+- A false positive (a name rule matching ordinary text) hides that text from the model. Use `[[allowlist]]` or raise `[mask] min_severity` if it gets in the way.
+- `--audit` hooks only record: they never mask, and `--log-blocked` post entries add `output_mask` (`masked`, `not_supported`, or `none`), `masked_count`, `output_unmasked_numbers`, and `output_omitted` / `output_unscanned`, never a value.
+- Releases of shk before this setting ignore `[hooks]` without an error. `shk doctor` prints a "Tool output masking" section on releases that support it.
 
 ## Action Guard Settings
 

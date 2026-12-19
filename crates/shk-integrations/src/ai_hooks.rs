@@ -383,6 +383,79 @@ pub struct HookBody {
     /// Payload strings were left unscanned because the text budget ran out.
     /// Blocking hooks must not allow such a payload.
     pub truncated: bool,
+    /// Writes in a pre-hook payload that leave more redaction markers
+    /// (`[REDACTED]`, `[REDACTED_LINE]`) than the text they replace: a value
+    /// masked in tool output being written back as its marker.
+    pub redaction_marker_writes: Vec<RedactionMarkerWrite>,
+}
+
+/// The file a write that adds redaction markers targets.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RedactionMarkerWrite {
+    /// A file read for the scan: an index into [`HookBody::segments`].
+    Segment(usize),
+    /// A file that was not read (a new one), by its repo-relative path.
+    Path(String),
+    /// No file the write can be tied to: the tool's virtual label.
+    Payload,
+}
+
+/// Markers shk masks values with.
+const REDACTION_MARKERS: &[&str] = &["[REDACTED]", "[REDACTED_LINE]"];
+
+/// How many redaction markers `text` holds.
+pub fn redaction_marker_count(text: &str) -> usize {
+    REDACTION_MARKERS
+        .iter()
+        .map(|marker| text.matches(marker).count())
+        .sum()
+}
+
+/// The files a patch (Codex `apply_patch`) adds more redaction markers to
+/// than it removes from, each by the path its section header names.
+fn patch_redaction_marker_targets(patch: &str) -> Vec<Option<&str>> {
+    const SECTION_HEADERS: [&str; 3] = ["*** Update File: ", "*** Delete File: ", "*** Add File: "];
+    let mut sections: Vec<(Option<&str>, usize, usize)> = vec![(None, 0, 0)];
+    for line in patch.lines() {
+        if let Some(header) = SECTION_HEADERS.iter().find(|h| line.starts_with(**h)) {
+            sections.push((Some(line[header.len()..].trim()), 0, 0));
+            continue;
+        }
+        let Some((_, added, removed)) = sections.last_mut() else {
+            continue;
+        };
+        if let Some(rest) = line.strip_prefix('+') {
+            if !rest.starts_with("++") {
+                *added += redaction_marker_count(rest);
+            }
+        } else if let Some(rest) = line.strip_prefix('-')
+            && !rest.starts_with("--")
+        {
+            *removed += redaction_marker_count(rest);
+        }
+    }
+    sections
+        .into_iter()
+        .filter(|(_, added, removed)| added > removed)
+        .map(|(path, _, _)| path)
+        .collect()
+}
+
+/// Where a write to `path` that names no file read for the scan is logged
+/// and matched against `[[allowlist]]`: its repo-relative path when it sits
+/// inside the repository, otherwise the tool's virtual label.
+fn unread_write_target(path: Option<&str>, cwd: &Path, repo_root: &Path) -> RedactionMarkerWrite {
+    let rel = path.and_then(|path| {
+        let abs = resolve_path(path.trim(), cwd);
+        let name = abs.file_name()?;
+        let parent = fs::canonicalize(abs.parent()?).ok()?;
+        let repo_root = fs::canonicalize(repo_root).ok()?;
+        let rel = parent.join(name);
+        let rel = rel.strip_prefix(&repo_root).ok()?;
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    });
+    rel.filter(|rel| !rel.is_empty())
+        .map_or(RedactionMarkerWrite::Payload, RedactionMarkerWrite::Path)
 }
 
 /// Text scanned under one path label.
@@ -479,6 +552,29 @@ pub fn hook_body_from_stdin(
     let text_targets: Vec<_> = writes.texts.iter().map(|t| file_target(t.path)).collect();
     let mut files = candidates.files;
     let on_disk: Vec<String> = files.iter().map(|file| file.text.clone()).collect();
+    // A local write that leaves more markers than it replaces. An edit is
+    // judged by its own old and new text (an edit whose old text quotes a
+    // marker fails on a file that holds the real value), whole new text by
+    // the file it replaces.
+    let mut redaction_marker_writes = Vec::new();
+    if local_write {
+        let target_of = |target: Option<usize>, path: Option<&str>| match target {
+            Some(index) => RedactionMarkerWrite::Segment(index),
+            None => unread_write_target(path, cwd, repo_root),
+        };
+        for (edit, target) in writes.edits.iter().zip(&edit_targets) {
+            if edit.file_edit && redaction_marker_count(edit.new) > redaction_marker_count(edit.old)
+            {
+                redaction_marker_writes.push(target_of(*target, edit.path));
+            }
+        }
+        for (text, target) in writes.texts.iter().zip(&text_targets) {
+            let before = target.map_or(0, |index| redaction_marker_count(&on_disk[index]));
+            if redaction_marker_count(text.text) > before && !is_cursor_file_read(tool, v) {
+                redaction_marker_writes.push(target_of(*target, text.path));
+            }
+        }
+    }
     let mut edit_work = 0usize;
     for (index, file) in files.iter_mut().enumerate() {
         apply_text_edits(
@@ -577,7 +673,13 @@ pub fn hook_body_from_stdin(
         // A patch quotes unchanged lines of the file it updates as context.
         // Each such section is checked against that file for inline ignores;
         // everything else in a payload has none of its own.
-        let sections = if !post && crate::action_guard::is_patch_tool_payload(v) {
+        let is_patch = !post && crate::action_guard::is_patch_tool_payload(v);
+        if is_patch {
+            for path in patch_redaction_marker_targets(&text) {
+                redaction_marker_writes.push(unread_write_target(path, cwd, repo_root));
+            }
+        }
+        let sections = if is_patch {
             patch_sections(&text, cwd, repo_root)
         } else {
             Vec::new()
@@ -608,6 +710,7 @@ pub fn hook_body_from_stdin(
         },
         segments,
         truncated: texts.truncated,
+        redaction_marker_writes,
     })
 }
 
@@ -2893,6 +2996,104 @@ mod tests {
 
     fn pre_hook(tool: AiHookTool, repo: &Path, stdin: &serde_json::Value) -> HookBody {
         hook_body_from_stdin(tool, false, &stdin.to_string(), repo, repo).unwrap()
+    }
+
+    #[test]
+    fn writes_that_add_redaction_markers_are_reported() {
+        let repo = repo_with_file("contact real-value\nold [REDACTED]\n");
+        let path = repo.path().join("app.txt").display().to_string();
+        let edit = |old: &str, new: &str| {
+            pre_hook(
+                AiHookTool::ClaudeCode,
+                repo.path(),
+                &serde_json::json!({
+                    "tool_name": "Edit",
+                    "tool_input": { "file_path": path, "old_string": old, "new_string": new }
+                }),
+            )
+            .redaction_marker_writes
+        };
+        assert_eq!(
+            edit("contact real-value", "contact [REDACTED]"),
+            vec![RedactionMarkerWrite::Segment(0)]
+        );
+        assert!(edit("old [REDACTED]", "new [REDACTED]").is_empty());
+        assert!(edit("contact real-value", "contact other").is_empty());
+
+        let write = |rel: &str, content: &str| {
+            pre_hook(
+                AiHookTool::ClaudeCode,
+                repo.path(),
+                &serde_json::json!({
+                    "tool_name": "Write",
+                    "tool_input": {
+                        "file_path": repo.path().join(rel).display().to_string(),
+                        "content": content,
+                    }
+                }),
+            )
+            .redaction_marker_writes
+        };
+        // The file already holds one marker.
+        assert!(write("app.txt", "one [REDACTED]\n").is_empty());
+        assert_eq!(
+            write("app.txt", "[REDACTED] and [REDACTED_LINE]\n"),
+            vec![RedactionMarkerWrite::Segment(0)]
+        );
+        assert_eq!(
+            write("fresh.txt", "[REDACTED]\n"),
+            vec![RedactionMarkerWrite::Path("fresh.txt".into())]
+        );
+
+        // An MCP tool that sends text elsewhere writes no local file.
+        let mcp = pre_hook(
+            AiHookTool::ClaudeCode,
+            repo.path(),
+            &serde_json::json!({
+                "tool_name": "mcp__notes__append",
+                "tool_input": { "path": "app.txt", "content": "[REDACTED]" }
+            }),
+        );
+        assert!(mcp.redaction_marker_writes.is_empty());
+    }
+
+    #[test]
+    fn patches_that_add_redaction_markers_name_their_files() {
+        let repo = repo_with_file("contact real-value\n");
+        let body = |patch: &str| {
+            pre_hook(
+                AiHookTool::Codex,
+                repo.path(),
+                &serde_json::json!({ "tool_name": "apply_patch", "tool_input": { "command": patch } }),
+            )
+            .redaction_marker_writes
+        };
+        assert_eq!(
+            body(
+                "*** Begin Patch\n*** Update File: app.txt\n@@\n-contact real-value\n+contact [REDACTED]\n*** End Patch\n"
+            ),
+            vec![RedactionMarkerWrite::Path("app.txt".into())]
+        );
+        assert!(
+            body("*** Begin Patch\n*** Update File: app.txt\n@@\n-a [REDACTED]\n+b [REDACTED]\n*** End Patch\n")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cursor_file_reads_are_not_marker_writes() {
+        let repo = repo_with_file("old [REDACTED] [REDACTED]\n");
+        let path = repo.path().join("app.txt").display().to_string();
+        let body = pre_hook(
+            AiHookTool::Cursor,
+            repo.path(),
+            &serde_json::json!({
+                "hook_event_name": "beforeReadFile",
+                "file_path": path,
+                "content": "old [REDACTED] [REDACTED] [REDACTED]\n",
+            }),
+        );
+        assert!(body.redaction_marker_writes.is_empty());
     }
 
     #[test]
