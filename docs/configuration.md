@@ -224,11 +224,11 @@ A file that the agent edits after reading it masked holds `[REDACTED]` where it 
 
 Notes:
 
-- Claude Code: what Read returns is masked only once the managed `PostToolUse` matcher includes `Read`. Installs made before it was added keep the old matcher until `shk hooks install-ai --tool claude-code` is rerun; `shk doctor` warns about it. The Claude Code release needs `updatedToolOutput` support; this was checked with Claude Code 2.1.353.
+- Claude Code: what `Read`, `Glob`, and `Task` return is masked only once the managed `PostToolUse` matcher includes those names. Installs made before they were added keep the old matcher until `shk hooks install-ai --tool claude-code` is rerun; `shk doctor` warns about it. The Claude Code release needs `updatedToolOutput` support; this was checked with Claude Code 2.1.353.
 - Masking changes only what the model reads. The tool has already run, and Claude Code telemetry (OpenTelemetry tool spans, analytics events) captures the original output before the hook runs.
 - When `[mask] min_severity` is at or above the blocking threshold, a file read is either blocked or passed unmasked. `shk doctor` warns about this while `mask_tool_output` is on.
 - A false positive (a name rule matching ordinary text) hides that text from the model. Use `[[allowlist]]` or raise `[mask] min_severity` if it gets in the way.
-- `--audit` hooks only record: they never mask, and `--log-blocked` post entries add `output_mask` (`masked`, `not_supported`, or `none`), `masked_count`, and `output_omitted` / `output_unscanned`, never a value.
+- `--audit` hooks only record: they never mask, and `--log-blocked` post entries add `output_mask` (`masked`, `not_supported`, or `none`), `masked_count`, `output_unmasked_numbers`, and `output_omitted` / `output_unscanned`, never a value.
 - Releases of shk before this setting ignore `[hooks]` without an error. `shk doctor` prints a "Tool output masking" section on releases that support it.
 
 ## Action Guard Settings

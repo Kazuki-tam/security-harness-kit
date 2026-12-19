@@ -1605,6 +1605,50 @@ fn mask_hook_mode_claude_post_returns_replacement_output() {
 }
 
 #[test]
+fn mask_hook_mode_claude_post_notices_unmasked_json_numbers() {
+    use std::io::Write;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // not real credential: synthetic detector fixture value only
+    let card = 4_111_111_111_111_111u64;
+    let stdin = serde_json::to_string(&serde_json::json!({
+        "tool_name": "mcp__billing__get_card",
+        "tool_response": { "card": card }
+    }))
+    .unwrap();
+    let out = shk_cmd()
+        .args(["mask", "--hook-mode", "claude-code", "--post"])
+        .current_dir(&root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin.as_mut().unwrap().write_all(stdin.as_bytes())?;
+            c.wait_with_output()
+        })
+        .expect("mask hook");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let context = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(context.contains("could not be masked"), "{v}");
+    assert_eq!(v["hookSpecificOutput"]["updatedToolOutput"]["card"], card);
+    assert!(
+        !v["systemMessage"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no sensitive content detected"),
+        "{v}"
+    );
+}
+
+#[test]
 fn scan_json_reports_suppressed_and_deduplicated_fields() {
     let dir = tempfile::tempdir().unwrap();
     let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
@@ -10087,6 +10131,83 @@ fn claude_read_post_hook_masks_under_the_file_path() {
 }
 
 #[test]
+fn claude_read_post_hook_surfaces_an_invalid_policy() {
+    let dir = mask_project("[scan");
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, format!("{MASK_TEST_EMAIL}\n")).unwrap();
+    let path = path.display().to_string();
+    let read = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Read",
+        "tool_input": { "file_path": path },
+        "tool_response": { "file": { "content": MASK_TEST_EMAIL } },
+    });
+    let out = hook_run(
+        dir.path(),
+        &["scan", "--hook-mode", "claude-code", "--post"],
+        &read,
+    );
+    assert!(
+        !out.status.success(),
+        "invalid policy must not look like a silent Read allow: {}",
+        output_log(&out)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("parse shk.toml"), "{stderr}");
+    assert_ne!(stdout_json_or_empty(&out), serde_json::json!({}));
+
+    let bash = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cat notes.txt" },
+        "tool_response": { "stdout": MASK_TEST_EMAIL },
+    });
+    let out = hook_run(
+        dir.path(),
+        &["scan", "--hook-mode", "claude-code", "--post"],
+        &bash,
+    );
+    assert!(!out.status.success(), "{}", output_log(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("parse shk.toml"), "{stderr}");
+}
+
+fn stdout_json_or_empty(out: &std::process::Output) -> serde_json::Value {
+    if out.stdout.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+#[test]
+fn claude_post_hook_notices_unmasked_json_numbers() {
+    let dir = mask_project(MASK_ON);
+    // not real credential: synthetic detector fixture value only
+    let card = 4_111_111_111_111_111u64;
+    let payload = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "mcp__billing__get_card",
+        "tool_response": { "card": card, "ok": true },
+    });
+    let out = hook_run(
+        dir.path(),
+        &["scan", "--hook-mode", "claude-code", "--post"],
+        &payload,
+    );
+    assert!(out.status.success(), "{}", output_log(&out));
+    let v = stdout_json(&out);
+    assert_ne!(v, serde_json::json!({}), "{v}");
+    let context = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(context.contains("could not be masked"), "{v}");
+    assert_eq!(v["hookSpecificOutput"]["updatedToolOutput"]["card"], card);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("1 number(s)"), "{stderr}");
+}
+
+#[test]
 fn claude_read_post_hook_is_silent_without_mask_tool_output() {
     let dir = mask_project("");
     let path = dir.path().join("notes.txt");
@@ -10211,6 +10332,7 @@ fn log_blocked_post_hook_records_the_mask_outcome() {
     assert_eq!(entry["output_mask"], "masked");
     assert_eq!(entry["masked_count"], 1);
     assert_eq!(entry["output_omitted"], false);
+    assert_eq!(entry["output_unmasked_numbers"], 0);
     assert!(!log.contains(MASK_TEST_EMAIL), "{log}");
 
     let cursor = serde_json::json!({

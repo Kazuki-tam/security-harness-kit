@@ -318,7 +318,7 @@ fn run_hook_mode(
             shk_core::scanner::InlineIgnores::OnlyLinesOf,
         );
         let masked = crate::hook_mask::mask_output(output, &masker, &label, inline);
-        let stdout = if masked.changed() {
+        let stdout = if masked.needs_notice() {
             crate::hook_mask::replacement_stdout(tool, payload, &masked)
         } else {
             hook_output::mask_stdout(tool, post, 0, None)

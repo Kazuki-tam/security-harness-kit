@@ -93,6 +93,13 @@ impl MaskedOutput {
     pub fn changed(&self) -> bool {
         self.masked_count() > 0 || self.omitted
     }
+
+    /// Whether the hook must replace the output or tell the user and the
+    /// model about it. A number with a finding stays in place, so the
+    /// output is unchanged, but the notice still has to go out.
+    pub fn needs_notice(&self) -> bool {
+        self.changed() || self.unmasked_numbers > 0
+    }
 }
 
 impl Drop for MaskedOutput {
@@ -298,10 +305,14 @@ fn rule_summary(rules: &BTreeMap<String, usize>) -> String {
 
 /// The note shown to the user when output was masked.
 pub fn masked_user_message(masked: &MaskedOutput) -> String {
-    let mut message = format!(
-        "shk: masked {} value(s) in tool output",
-        masked.masked_count()
-    );
+    let mut message = if masked.masked_count() > 0 {
+        format!(
+            "shk: masked {} value(s) in tool output",
+            masked.masked_count()
+        )
+    } else {
+        String::from("shk: tool output checked")
+    };
     if !masked.rules.is_empty() {
         message.push_str(&format!(" ({})", rule_summary(&masked.rules)));
     }
@@ -558,7 +569,23 @@ mod tests {
         assert!(!masked.value.to_string().contains("example.com"));
         assert_eq!(masked.value["card"], 4_111_111_111_111_111u64);
         assert_eq!(masked.unmasked_numbers, 1);
+        assert!(masked.changed());
+        assert!(masked.needs_notice());
         assert!(masked_user_message(&masked).contains("1 number(s)"));
+        assert!(masked_model_notice(&masked).contains("could not be masked"));
+    }
+
+    #[test]
+    fn numbers_only_still_need_a_notice() {
+        let output = json!({ "card": 4_111_111_111_111_111u64 });
+        let masked = mask_output(&output, &masker(), "<claude-hook>", InlineIgnores::Ignored);
+        assert_eq!(masked.masked_count(), 0);
+        assert!(!masked.changed());
+        assert!(masked.needs_notice());
+        assert_eq!(masked.value["card"], 4_111_111_111_111_111u64);
+        let user = masked_user_message(&masked);
+        assert!(user.contains("1 number(s)"), "{user}");
+        assert!(!user.contains("masked 0"), "{user}");
         assert!(masked_model_notice(&masked).contains("could not be masked"));
     }
 

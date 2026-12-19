@@ -587,21 +587,31 @@ fn run_hook_mode_inner(
     // Tool output is masked by post hooks only, and never in audit mode,
     // which only records. Pre hooks then keep its markers from being written
     // back. An unreadable policy fails the scan below.
-    let payload: Option<serde_json::Value> = post
+    let payload: Option<crate::hook_mask::ZeroizingJson> = post
         .then(|| serde_json::from_str(stdin_trim).ok())
-        .flatten();
-    let mask_policy = (!audit)
-        .then(|| Policy::load_from_dir(&repo_root).ok())
         .flatten()
+        .map(crate::hook_mask::ZeroizingJson);
+    let loaded_policy = if audit {
+        None
+    } else {
+        Some(Policy::load_from_dir(&repo_root))
+    };
+    // A failed load must not look like `mask_tool_output = false`: that
+    // would skip the Claude Code `Read` post hook before the scan reports
+    // the policy error.
+    let policy_unreadable = loaded_policy.as_ref().is_some_and(Result::is_err);
+    let mask_policy = loaded_policy
+        .and_then(Result::ok)
         .map(|(policy, _)| policy)
         .filter(|policy| policy.hooks.mask_tool_output);
     let mask_tool_output = post && mask_policy.is_some();
     // The pre hook already judged the file a Claude Code `Read` returns.
     // Only masking its output needs the post hook.
     if !mask_tool_output
+        && !policy_unreadable
         && payload
             .as_ref()
-            .is_some_and(|payload| crate::hook_mask::is_claude_read(tool, payload))
+            .is_some_and(|payload| crate::hook_mask::is_claude_read(tool, &payload.0))
     {
         println!(
             "{}",
@@ -706,6 +716,7 @@ fn run_hook_mode_inner(
         .as_ref()
         .filter(|_| mask_tool_output)
         .map(|payload| {
+            let payload = &payload.0;
             let mut files = segments
                 .iter()
                 .zip(&policy_labels)
@@ -767,6 +778,7 @@ enum PostMaskOutcome {
         user_message: String,
         masked_count: usize,
         omitted: bool,
+        unmasked_numbers: usize,
     },
     /// Findings this tool gives a hook no way to mask.
     NotSupported { message: String, unscanned: bool },
@@ -780,11 +792,13 @@ impl PostMaskOutcome {
             Self::Masked {
                 masked_count,
                 omitted,
+                unmasked_numbers,
                 ..
             } => serde_json::json!({
                 "output_mask": "masked",
                 "masked_count": masked_count,
                 "output_omitted": omitted,
+                "output_unmasked_numbers": unmasked_numbers,
             }),
             Self::NotSupported { unscanned, .. } => serde_json::json!({
                 "output_mask": "not_supported",
@@ -833,7 +847,7 @@ fn mask_post_output(
         .on_disk
         .map_or(InlineIgnores::Ignored, InlineIgnores::OnlyLinesOf);
     let masked = crate::hook_mask::mask_output(value, &masker, &output.label, inline);
-    if !masked.changed() {
+    if !masked.needs_notice() {
         return PostMaskOutcome::Clean;
     }
     PostMaskOutcome::Masked {
@@ -841,6 +855,7 @@ fn mask_post_output(
         user_message: crate::hook_mask::masked_user_message(&masked),
         masked_count: masked.masked_count(),
         omitted: masked.omitted,
+        unmasked_numbers: masked.unmasked_numbers,
     }
 }
 
