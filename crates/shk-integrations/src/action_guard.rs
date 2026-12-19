@@ -12675,6 +12675,15 @@ fn is_bare_secret_data_file(lower: &str) -> bool {
             .any(|marker| stem.contains(marker) || extension == *marker)
 }
 
+/// Whether the action guard treats `path` as a sensitive file.
+///
+/// CLI integration tests call this so a generated fixture directory name
+/// cannot trip `secret_file_access` before content scanning. Production
+/// matching is unchanged: this is the same check the guard already runs.
+pub fn path_is_secret_file(path: &str) -> bool {
+    is_secret_path(path)
+}
+
 fn is_secret_path(raw: &str) -> bool {
     // This runs for every argument of a file-reading command, nearly all of
     // which hold no marker: rule those out without allocating.
@@ -12775,40 +12784,28 @@ mod tests {
     use super::*;
 
     /// `tempfile` names can spell a secret-file marker. Tests that expect a
-    /// path to be allowed must not place that path under such a directory.
+    /// path to be allowed retry until the generated directory's own name is
+    /// not a secret path. The parent path is not judged: a developer's
+    /// `TMPDIR` or checkout directory is outside the test's control.
     fn guard_tempdir() -> tempfile::TempDir {
         guard_tempdir_in(&std::env::temp_dir())
     }
 
     fn guard_tempdir_in(parent: &std::path::Path) -> tempfile::TempDir {
-        const MARKERS: &[&str] = &[
-            ".env",
-            "token",
-            "key",
-            "secret",
-            "password",
-            "credential",
-            "history",
-        ];
-        let parent_lower = parent.to_string_lossy().to_ascii_lowercase();
-        assert!(
-            !MARKERS.iter().any(|marker| parent_lower.contains(marker)),
-            "temp parent path contains a secret-file marker: {}",
-            parent.display()
-        );
         for _ in 0..128 {
             let dir = tempfile::tempdir_in(parent).expect("tempdir");
             let name = dir
                 .path()
                 .file_name()
                 .expect("temp dir name")
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            if !MARKERS.iter().any(|marker| name.contains(marker)) {
+                .to_string_lossy();
+            // A fixed parent keeps the real temp root out of the check.
+            let sample = format!("fixture-root/{name}/notes.txt");
+            if !path_is_secret_file(&sample) {
                 return dir;
             }
         }
-        panic!("could not allocate a temp dir whose name avoids secret-file markers");
+        panic!("could not allocate a temp dir whose name avoids secret-file paths");
     }
 
     #[test]

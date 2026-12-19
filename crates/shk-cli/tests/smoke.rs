@@ -34,43 +34,30 @@ fn shk_cmd() -> Command {
 }
 
 /// `tempfile` names are `.tmp` plus six random alphanumeric characters. Those
-/// characters can spell a secret-file marker (`key`, `token`, `secret`, …).
-/// A blocking pre-hook then denies the path as `secret_file_access` before the
-/// content scan runs, which makes content-scan assertions flake. Retry until
-/// the generated directory name cannot trip that guard.
+/// characters can spell a secret-file marker, and a blocking pre-hook then
+/// denies the path as `secret_file_access` before content scanning. Retry
+/// until the generated directory's own name is not a secret path. Only the
+/// leaf name is checked, so an unrelated `TMPDIR` or checkout path cannot
+/// fail the test. The check uses `path_is_secret_file`, the same matcher the
+/// action guard runs.
 fn hook_tempdir() -> tempfile::TempDir {
     hook_tempdir_in(&std::env::temp_dir())
 }
 
 fn hook_tempdir_in(parent: &Path) -> tempfile::TempDir {
-    const MARKERS: &[&str] = &[
-        ".env",
-        "token",
-        "key",
-        "secret",
-        "password",
-        "credential",
-        "history",
-    ];
-    let parent_lower = parent.to_string_lossy().to_ascii_lowercase();
-    assert!(
-        !MARKERS.iter().any(|marker| parent_lower.contains(marker)),
-        "temp parent path contains a secret-file marker: {}",
-        parent.display()
-    );
     for _ in 0..128 {
         let dir = tempfile::tempdir_in(parent).expect("tempdir");
         let name = dir
             .path()
             .file_name()
             .expect("temp dir name")
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        if !MARKERS.iter().any(|marker| name.contains(marker)) {
+            .to_string_lossy();
+        let sample = format!("fixture-root/{name}/notes.txt");
+        if !shk_integrations::path_is_secret_file(&sample) {
             return dir;
         }
     }
-    panic!("could not allocate a temp dir whose name avoids secret-file markers");
+    panic!("could not allocate a temp dir whose name avoids secret-file paths");
 }
 
 fn git_cmd() -> Command {
@@ -252,7 +239,7 @@ fn scan_sarif_outputs_code_scanning_shape() {
 
 #[test]
 fn scan_sarif_audit_without_hook_mode_never_blocks() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("finding.txt"), synthetic_openai_key('z'))
         .expect("write fixture");
 
@@ -280,7 +267,7 @@ fn scan_sarif_audit_without_hook_mode_never_blocks() {
 
 #[test]
 fn mcp_audit_reports_exit_codes_and_machine_output() {
-    let safe = hook_tempdir();
+    let safe = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         safe.path().join(".mcp.json"),
         r#"{"mcpServers":{"safe":{"command":"npx","args":["@scope/pkg@1.2.3"]}}}"#,
@@ -296,7 +283,7 @@ fn mcp_audit_reports_exit_codes_and_machine_output() {
         String::from_utf8_lossy(&safe_out.stderr)
     );
 
-    let risky = hook_tempdir();
+    let risky = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         risky.path().join(".mcp.json"),
         r#"{"mcpServers":{"filesystem":{"command":"npx","args":["@modelcontextprotocol/server-filesystem@1.2.3","/"]}}}"#,
@@ -349,7 +336,7 @@ fn mcp_audit_reports_exit_codes_and_machine_output() {
 
 #[test]
 fn mcp_audit_never_prints_literal_secrets() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().expect("tempdir");
     let synthetic = synthetic_openai_key('m');
     let config = serde_json::json!({
         "mcpServers": {
@@ -378,7 +365,7 @@ fn mcp_audit_never_prints_literal_secrets() {
 
 #[test]
 fn mcp_audit_parse_failure_is_a_nonfatal_finding() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join(".mcp.json"), "{broken").expect("write broken config");
     let out = shk_cmd()
         .args(["mcp", "audit", &dir.path().display().to_string(), "--json"])
@@ -406,7 +393,7 @@ fn deps_help_marks_the_commands_experimental() {
 
 #[test]
 fn deps_update_setting_errors_exit_two_without_output_or_network() {
-    let cache = hook_tempdir();
+    let cache = tempfile::tempdir().expect("tempdir");
     for (name, value, message) in [
         (
             "SHK_DEPS_OSV_URL",
@@ -441,7 +428,7 @@ fn deps_update_setting_errors_exit_two_without_output_or_network() {
 
 #[test]
 fn mcp_audit_runtime_errors_exit_two() {
-    let missing = hook_tempdir().path().join("missing");
+    let missing = tempfile::tempdir().expect("tempdir").path().join("missing");
     let out = shk_cmd()
         .args(["mcp", "audit", &missing.display().to_string()])
         .output()
@@ -451,7 +438,7 @@ fn mcp_audit_runtime_errors_exit_two() {
     assert!(stderr.contains("MCP audit failed"));
     assert!(stderr.contains("MCP audit path not found"));
 
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(".mcp.json"),
         r#"{"mcpServers":{"demo":{"command":"node","args":["server.js"]}}}"#,
@@ -484,7 +471,7 @@ fn scan_with_value_hash_requires_machine_output() {
 
 #[test]
 fn scan_artifacts_checks_gitignored_build_output() {
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
     init_git_repo(tmp.path());
     std::fs::write(tmp.path().join(".gitignore"), "dist/\n").expect("write gitignore");
     std::fs::create_dir(tmp.path().join("dist")).expect("mkdir dist");
@@ -639,7 +626,7 @@ fn scan_artifacts_rejects_git_modes() {
 
 #[test]
 fn scan_changed_since_limits_scan_to_changed_files() {
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
     init_git_repo(tmp.path());
     std::fs::write(tmp.path().join("old.txt"), synthetic_openai_key('a')).expect("write old");
     git_commit_all(tmp.path(), "initial");
@@ -673,7 +660,7 @@ fn scan_changed_since_limits_scan_to_changed_files() {
 
 #[test]
 fn scan_changed_since_allows_missing_path_as_repo_hint() {
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
     init_git_repo(tmp.path());
     std::fs::write(tmp.path().join("README.md"), "clean\n").expect("write readme");
     git_commit_all(tmp.path(), "initial");
@@ -704,7 +691,7 @@ fn scan_changed_since_allows_missing_path_as_repo_hint() {
 #[cfg(unix)]
 #[test]
 fn scan_changed_since_does_not_follow_symlinks_by_default() {
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
     init_git_repo(tmp.path());
     std::fs::write(tmp.path().join("README.md"), "clean\n").expect("write readme");
     git_commit_all(tmp.path(), "initial");
@@ -746,7 +733,7 @@ fn scan_changed_since_does_not_follow_symlinks_by_default() {
 
 #[test]
 fn allowlist_suggest_prints_safe_toml_from_scan_json() {
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
     let secret = synthetic_openai_key('c');
     std::fs::write(tmp.path().join("demo.env"), format!("TOKEN={secret}\n")).expect("write demo");
     let report = tmp.path().join("report.json");
@@ -795,7 +782,7 @@ fn allowlist_suggest_prints_safe_toml_from_scan_json() {
 
 #[test]
 fn scan_json_reports_ai_context_findings() {
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         tmp.path().join("prompt.md"),
         "safe prefix \u{E0000} hidden tag\n",
@@ -831,7 +818,7 @@ fn scan_json_reports_ai_context_findings() {
 fn hook_audit_mode_logs_findings_but_exits_zero() {
     use std::io::Write;
 
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(tmp.path().join("shk.toml"), "").expect("write policy");
     let secret = synthetic_openai_key('z');
     let secret_path = tmp.path().join("secret.txt");
@@ -981,7 +968,7 @@ fn mask_binary_stdin_passes_through() {
 
 #[test]
 fn mask_docx_requires_output() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("report.docx");
     let secret = synthetic_openai_key('a');
     create_minimal_docx(&input, &secret);
@@ -1002,7 +989,7 @@ fn mask_docx_requires_output() {
 
 #[test]
 fn mask_docx_writes_redacted_output() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let input = dir.path().join("report.docx");
     let output = dir.path().join("report.redacted.docx");
@@ -1041,7 +1028,7 @@ fn mask_docx_writes_redacted_output() {
 
 #[test]
 fn mask_xlsx_writes_redacted_output() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let input = dir.path().join("workbook.xlsx");
     let output = dir.path().join("workbook.redacted.xlsx");
@@ -1081,7 +1068,7 @@ fn mask_xlsx_writes_redacted_output() {
 
 #[test]
 fn mask_pptx_writes_redacted_output() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let input = dir.path().join("slides.pptx");
     let output = dir.path().join("slides.redacted.pptx");
@@ -1244,7 +1231,7 @@ fn mask_hook_mode_cursor_returns_masked_content() {
 fn mask_hook_mode_masks_file_segments_without_headings() {
     use std::io::Write;
 
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     // not real credential: synthetic detector fixture values only
     let file_secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
     let prompt_secret = "sk-proj-zyxwvutsrqponmlkjihgfedcba9876543210";
@@ -1348,7 +1335,7 @@ fn ci_init_github_dry_run_prints_workflow() {
 
 #[test]
 fn ci_init_github_writes_workflow_and_refuses_overwrite() {
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
 
     let out = shk_cmd()
         .args(["ci", "init", "github"])
@@ -1385,7 +1372,7 @@ fn ci_init_github_writes_workflow_and_refuses_overwrite() {
 #[test]
 fn ci_init_github_force_keeps_an_existing_checkout_sha_pin() {
     const PINNED: &str = "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7";
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
     let generate = |extra: &[&str]| {
         let out = shk_cmd()
             .args(["ci", "init", "github", "--fail-on", "high"])
@@ -1429,7 +1416,7 @@ fn ci_init_github_force_keeps_an_existing_checkout_sha_pin() {
 
 #[test]
 fn doctor_workflows_reports_and_fixes_missing_persist_credentials() {
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(tmp.path().join("shk.toml"), "").expect("write policy");
     let workflows_dir = tmp.path().join(".github/workflows");
     std::fs::create_dir_all(&workflows_dir).expect("create workflows dir");
@@ -1481,7 +1468,7 @@ fn doctor_workflows_reports_and_fixes_missing_persist_credentials() {
 
 #[test]
 fn doctor_workflows_fix_requires_project_policy() {
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
     let workflows_dir = tmp.path().join(".github/workflows");
     std::fs::create_dir_all(&workflows_dir).expect("create workflows dir");
     std::fs::write(
@@ -1614,7 +1601,7 @@ fn mask_hook_mode_claude_post_returns_replacement_output() {
 
 #[test]
 fn scan_json_reports_suppressed_and_deduplicated_fields() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
     std::fs::write(dir.path().join("dupe.txt"), format!("{secret}\n{secret}\n")).unwrap();
     let out = shk_cmd()
@@ -1639,7 +1626,7 @@ fn scan_json_reports_suppressed_and_deduplicated_fields() {
 
 #[test]
 fn scan_human_output_hides_skip_details_by_default() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("blob.dat"), b"abc\0def").unwrap();
 
     let out = shk_cmd()
@@ -1668,7 +1655,7 @@ fn scan_human_output_hides_skip_details_by_default() {
 
 #[test]
 fn scan_verbose_human_output_shows_skip_details() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("blob.dat"), b"abc\0def").unwrap();
 
     let out = shk_cmd()
@@ -1694,7 +1681,7 @@ fn scan_verbose_human_output_shows_skip_details() {
 
 #[test]
 fn scan_detects_custom_rule_from_policy() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("shk.toml"),
         r#"
@@ -1736,7 +1723,7 @@ message = "Internal confidential term detected"
 
 #[test]
 fn project_root_flag_resolves_policy_from_subdirectory() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("src")).unwrap();
     std::fs::write(
         dir.path().join("shk.toml"),
@@ -1787,7 +1774,7 @@ kind = "internal"
 
 #[test]
 fn scan_includes_hidden_files_but_not_git_dir() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(".env"), "GREETING=hello\n").unwrap();
     std::fs::write(dir.path().join("dev.env"), "GREETING=hello\n").unwrap();
     // A stray .git directory must not be descended into even though hidden
@@ -1821,7 +1808,7 @@ fn scan_includes_hidden_files_but_not_git_dir() {
 
 #[test]
 fn project_root_flag_rejects_missing_directory() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("does-not-exist");
     let out = shk_cmd()
         .args([
@@ -1841,7 +1828,7 @@ fn project_root_flag_rejects_missing_directory() {
 
 #[test]
 fn scan_target_uses_current_dir_policy() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("src")).unwrap();
     std::fs::write(
         dir.path().join("shk.toml"),
@@ -1898,7 +1885,7 @@ fn scan_rejects_invalid_fail_on() {
 
 #[test]
 fn scan_missing_target_exits_2() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("does-not-exist.txt");
     let out = shk_cmd()
         .args(["scan", missing.to_str().unwrap(), "--json"])
@@ -1918,7 +1905,7 @@ fn scan_missing_target_exits_2() {
 
 #[test]
 fn scan_staged_rejects_oversized_blob_before_content_scan() {
-    let tmp = hook_tempdir();
+    let tmp = tempfile::tempdir().expect("tempdir");
     init_git_repo(tmp.path());
     std::fs::write(
         tmp.path().join("shk.toml"),
@@ -1954,7 +1941,7 @@ fn scan_staged_rejects_oversized_blob_before_content_scan() {
 
 #[test]
 fn scan_staged_outside_git_exits_2() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let out = shk_cmd()
         .args(["scan", "--staged"])
         .current_dir(dir.path())
@@ -1976,7 +1963,7 @@ fn scan_staged_outside_git_exits_2() {
 
 #[test]
 fn scan_staged_reads_index_not_worktree() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let init = git_cmd()
         .args(["init"])
         .current_dir(dir.path())
@@ -2028,7 +2015,7 @@ fn scan_staged_reads_index_not_worktree() {
 
 #[test]
 fn scan_staged_respects_policy_exclude() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
     std::fs::write(
         dir.path().join("shk.toml"),
@@ -2069,7 +2056,7 @@ fn scan_staged_respects_policy_exclude() {
 
 #[test]
 fn scan_staged_skips_submodule_gitlink_entries() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
 
     let path = dir.path().join("secret.txt");
@@ -2139,7 +2126,7 @@ fn scan_staged_skips_submodule_gitlink_entries() {
 
 #[test]
 fn scan_git_history_detects_removed_secret() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
 
     std::fs::write(
@@ -2190,7 +2177,7 @@ fn scan_git_history_detects_removed_secret() {
 
 #[test]
 fn scan_git_history_handles_large_candidate_sets_without_deadlock() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
 
     // Enough candidate paths that the cat-file --batch-check queries and
@@ -2224,7 +2211,7 @@ fn scan_git_history_handles_large_candidate_sets_without_deadlock() {
 
 #[test]
 fn scan_git_history_scans_duplicate_blob_once() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
 
     let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
@@ -2258,7 +2245,7 @@ fn scan_git_history_scans_duplicate_blob_once() {
 
 #[test]
 fn scan_git_history_labels_binary_skip_with_commit_path() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
     std::fs::write(dir.path().join("blob.dat"), b"abc\0def").unwrap();
     git_commit_all(dir.path(), "add binary fixture");
@@ -2288,7 +2275,7 @@ fn scan_git_history_labels_binary_skip_with_commit_path() {
 
 #[test]
 fn scan_git_history_outside_git_exits_2() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
 
     let out = shk_cmd()
         .args(["scan", "--git-history"])
@@ -2312,7 +2299,7 @@ fn scan_git_history_outside_git_exits_2() {
 
 #[test]
 fn scan_git_history_respects_policy_exclude() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
     std::fs::write(
         dir.path().join("shk.toml"),
@@ -2351,7 +2338,7 @@ fn scan_git_history_respects_policy_exclude() {
 
 #[test]
 fn scan_git_history_works_from_repo_subdirectory() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
     std::fs::create_dir(dir.path().join("src")).unwrap();
     std::fs::write(
@@ -2387,7 +2374,7 @@ fn scan_git_history_works_from_repo_subdirectory() {
 
 #[test]
 fn scan_git_history_handles_hex_looking_paths() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
     let hex_path = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     std::fs::write(
@@ -2423,7 +2410,7 @@ fn scan_git_history_handles_hex_looking_paths() {
 
 #[test]
 fn scan_git_history_preview_json_reports_candidate_counts() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
     std::fs::write(
         dir.path().join("secret.txt"),
@@ -2473,7 +2460,7 @@ fn scan_git_history_preview_json_reports_candidate_counts() {
 
 #[test]
 fn scan_git_history_ref_limits_scanned_commits() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
     let path = dir.path().join("secret.txt");
     std::fs::write(
@@ -2531,7 +2518,7 @@ fn scan_git_history_ref_limits_scanned_commits() {
 
 #[test]
 fn scan_git_history_rejects_since_that_looks_like_option() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
     std::fs::write(dir.path().join("clean.txt"), "nothing sensitive\n").unwrap();
     git_commit_all(dir.path(), "add clean fixture");
@@ -2557,7 +2544,7 @@ fn scan_git_history_rejects_since_that_looks_like_option() {
 
 #[test]
 fn scan_staged_works_from_repo_subdirectory() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let init = git_cmd()
         .args(["init"])
         .current_dir(dir.path())
@@ -2616,7 +2603,7 @@ fn hooks_install_ai_dry_run_cursor() {
 
 #[test]
 fn hooks_install_ai_claude_apply_deny_merges_without_duplicates() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::create_dir(dir.path().join(".claude")).unwrap();
     std::fs::write(
@@ -2700,7 +2687,7 @@ fn hooks_install_ai_claude_apply_deny_merges_without_duplicates() {
 
 #[test]
 fn hooks_install_ai_claude_apply_deny_accepts_equivalent_entries() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::create_dir(dir.path().join(".claude")).unwrap();
     std::fs::write(
@@ -2750,7 +2737,7 @@ fn hooks_install_ai_claude_apply_deny_accepts_equivalent_entries() {
 #[test]
 fn hooks_install_ai_codex_is_idempotent() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = hook_tempdir_in(&root);
+    let dir = tempfile::tempdir_in(&root).unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
 
     for _ in 0..2 {
@@ -2786,7 +2773,7 @@ fn hooks_install_ai_codex_is_idempotent() {
 #[test]
 fn hooks_install_ai_apply_sandbox_hardens_codex() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = hook_tempdir_in(&root);
+    let dir = tempfile::tempdir_in(&root).unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::create_dir(dir.path().join(".codex")).unwrap();
     std::fs::write(
@@ -2822,7 +2809,7 @@ approval_policy = "never"
 
 #[test]
 fn hooks_install_ai_codex_includes_permission_request() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
 
     let out = shk_cmd()
@@ -2899,7 +2886,7 @@ fn hook_mode_cursor_blocks_with_exit_2() {
 
 #[test]
 fn hooks_install_ai_antigravity_writes_managed_pre_and_post_hooks() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::create_dir_all(dir.path().join(".agents")).unwrap();
     std::fs::write(
@@ -2988,7 +2975,7 @@ fn hooks_install_ai_antigravity_writes_managed_pre_and_post_hooks() {
 
 #[test]
 fn hooks_install_ai_antigravity_apply_deny_prints_permission_guidance() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
 
     let out = shk_cmd()
@@ -3104,7 +3091,7 @@ fn hook_mode_antigravity_allows_clean_command() {
 
 #[test]
 fn skills_install_antigravity_project_uses_agents_dir() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let out = shk_cmd()
         .args(["skills", "install", "--tool", "antigravity"])
         .current_dir(dir.path())
@@ -3121,7 +3108,7 @@ fn skills_install_antigravity_project_uses_agents_dir() {
 
 #[test]
 fn hooks_install_ai_copilot_writes_github_hooks_file() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::create_dir_all(dir.path().join(".github/hooks")).unwrap();
     std::fs::write(
@@ -3217,7 +3204,7 @@ fn hook_mode_copilot_pre_tool_deny_exits_zero_with_permission_decision() {
 
 #[test]
 fn hook_mode_copilot_cli_stringified_tool_args_are_scanned_and_guarded() {
-    let repo = hook_tempdir();
+    let repo = tempfile::tempdir().unwrap();
     init_git_repo(repo.path());
     std::fs::write(repo.path().join("shk.toml"), "").unwrap();
 
@@ -3540,7 +3527,7 @@ fn hook_mode_codex_user_prompt_blocks_medium_pii() {
 #[test]
 fn hook_mode_action_guard_respects_project_policy() {
     use std::io::Write;
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("shk.toml"),
         r#"[action_guard]
@@ -3580,7 +3567,7 @@ allow = ["Bash(psql:*)"]
 fn hook_mode_invalid_action_guard_policy_fails_closed() {
     use std::io::Write;
 
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("shk.toml"),
         "[action_guard]\nenabled = definitely-not-a-boolean\n",
@@ -3632,7 +3619,7 @@ fn hook_mode_output_in(dir: &Path, extra_args: &[&str], stdin: &str) -> std::pro
 
 #[test]
 fn hook_mode_blocking_pre_hook_internal_errors_fail_closed() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     // Marker text stands in for payload content that must not be echoed back.
     for stdin in ["", "   \n", "not json: payload-marker-text"] {
         let out = hook_mode_output_in(dir.path(), &["claude-code"], stdin);
@@ -3731,7 +3718,7 @@ fn hook_mode_internal_error_keeps_paths_out_of_stdout_and_stderr() {
 
 #[test]
 fn hook_mode_claude_user_prompt_internal_error_blocks_with_exit_zero() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("shk.toml"),
         "[rules]\nsecrets = definitely-not-a-boolean\n",
@@ -3754,7 +3741,7 @@ fn hook_mode_claude_user_prompt_internal_error_blocks_with_exit_zero() {
 
 #[test]
 fn hook_mode_audit_and_post_hooks_never_block_on_internal_errors() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     for extra in [
         &["claude-code", "--post"][..],
         &["cursor", "--post"][..],
@@ -3966,7 +3953,7 @@ fn hook_mode_payload_target_cannot_replace_content_scan_policy_or_audit_root() {
 fn hook_mode_payload_cwd_cannot_redirect_relative_file_scan() {
     use std::io::Write;
 
-    let repo = hook_tempdir();
+    let repo = tempfile::tempdir().unwrap();
     init_git_repo(repo.path());
     std::fs::write(repo.path().join("shk.toml"), "").unwrap();
     std::fs::write(
@@ -3974,7 +3961,7 @@ fn hook_mode_payload_cwd_cannot_redirect_relative_file_scan() {
         format!("API_KEY={}\n", synthetic_openai_key('r')),
     )
     .unwrap();
-    let decoy_cwd = hook_tempdir();
+    let decoy_cwd = tempfile::tempdir().unwrap();
     let stdin = serde_json::json!({
         "hook_event_name": "PreToolUse",
         "tool_name": "Read",
@@ -4009,7 +3996,7 @@ fn hook_mode_payload_cwd_cannot_redirect_relative_file_scan() {
 
 #[test]
 fn hook_mode_path_allowlist_covers_only_text_bound_for_that_path() {
-    let repo = hook_tempdir();
+    let repo = tempfile::tempdir().unwrap();
     init_git_repo(repo.path());
     std::fs::write(
         repo.path().join("shk.toml"),
@@ -4054,7 +4041,7 @@ fn hook_mode_path_allowlist_covers_only_text_bound_for_that_path() {
 
 #[test]
 fn hook_mode_claude_edit_scans_the_edited_file() {
-    let repo = hook_tempdir();
+    let repo = tempfile::tempdir().unwrap();
     init_git_repo(repo.path());
     std::fs::write(repo.path().join("shk.toml"), "").unwrap();
     let key = synthetic_openai_key('e');
@@ -4220,7 +4207,7 @@ fn hook_mode_path_allowlist_covers_a_read_file_outside_the_repo() {
 #[test]
 fn hook_mode_audit_creates_audit_log_in_isolated_tmp() {
     use std::io::Write;
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     std::fs::write(repo.join("shk.toml"), "").unwrap();
     let fpath = repo.join("x.txt");
@@ -4378,7 +4365,7 @@ fn hook_mode_log_blocked_append_failure_still_blocks() {
 #[test]
 fn hook_mode_log_blocked_action_guard_writes_category_only() {
     use std::io::Write;
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     std::fs::write(repo.join("shk.toml"), "").unwrap();
     let stdin = serde_json::to_string(&serde_json::json!({
@@ -4553,7 +4540,7 @@ fn hook_mode_matches_project_path_allowlist_inside_a_linked_worktree() {
 
 #[test]
 fn hook_mode_log_blocked_uses_project_policy_from_a_nested_repo() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let project = dir.path();
     let worktree = nested_claude_worktree(project);
     let project_arg = project.to_str().unwrap();
@@ -4589,7 +4576,7 @@ fn hook_mode_log_blocked_uses_project_policy_from_a_nested_repo() {
 
 #[test]
 fn hook_mode_nested_repo_inherits_guard_exceptions_until_it_has_its_own_policy() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let project = dir.path();
     let worktree = nested_claude_worktree(project);
     let global = ["scan", "--hook-mode", "claude-code", "--log-blocked"];
@@ -4634,7 +4621,7 @@ fn hook_mode_nested_repo_inherits_guard_exceptions_until_it_has_its_own_policy()
 
 #[test]
 fn hook_mode_nested_repo_policy_keeps_logs_and_the_project_guard() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let project = dir.path();
     let worktree = nested_claude_worktree(project);
     std::fs::write(worktree.join("shk.toml"), "").unwrap();
@@ -4657,7 +4644,7 @@ fn hook_mode_nested_repo_policy_keeps_logs_and_the_project_guard() {
 #[test]
 fn hooks_install_ai_log_blocked_injects_flag() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = hook_tempdir_in(&root);
+    let dir = tempfile::tempdir_in(&root).unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let out = shk_cmd()
         .args(["hooks", "install-ai", "--tool", "cursor", "--log-blocked"])
@@ -4762,7 +4749,7 @@ fn hook_mode_log_blocked_requires_policy() {
 #[test]
 fn hook_mode_log_blocked_user_prompt_writes_log() {
     use std::io::Write;
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     std::fs::write(repo.join("shk.toml"), "").unwrap();
     let stdin = serde_json::to_string(&serde_json::json!({
@@ -4842,7 +4829,7 @@ fn hook_mode_log_blocked_appends_multiple_entries() {
 #[test]
 fn hooks_install_ai_claude_log_blocked_injects_flag() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = hook_tempdir_in(&root);
+    let dir = tempfile::tempdir_in(&root).unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let out = shk_cmd()
         .args([
@@ -4867,7 +4854,7 @@ fn hooks_install_ai_claude_log_blocked_injects_flag() {
 #[test]
 fn hooks_install_ai_codex_log_blocked_injects_flag() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = hook_tempdir_in(&root);
+    let dir = tempfile::tempdir_in(&root).unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let out = shk_cmd()
         .args(["hooks", "install-ai", "--tool", "codex", "--log-blocked"])
@@ -4885,7 +4872,7 @@ fn hooks_install_ai_codex_log_blocked_injects_flag() {
 
 #[test]
 fn audit_reports_empty_log_helpfully() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let out = shk_cmd()
         .args(["audit"])
         .current_dir(dir.path())
@@ -5011,7 +4998,7 @@ fn audit_from_git_subdir_reads_repo_root_log() {
 #[test]
 fn audit_human_shows_recent_blocked_event() {
     use std::io::Write;
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     std::fs::write(repo.join("shk.toml"), "").unwrap();
     let stdin = serde_json::to_string(&serde_json::json!({
@@ -5089,7 +5076,7 @@ fn hook_mode_post_warns_but_exits_0() {
 #[test]
 fn hook_mode_antigravity_post_log_blocked_writes_audit_and_empty_stdout() {
     use std::io::Write;
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let stdin = serde_json::to_string(&serde_json::json!({
         "stepIdx": 5,
@@ -5136,7 +5123,7 @@ fn hook_mode_antigravity_post_log_blocked_writes_audit_and_empty_stdout() {
 #[test]
 fn hook_mode_antigravity_post_audit_stays_non_blocking_when_log_write_fails() {
     use std::io::Write;
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join(".shk"), "not a directory").unwrap();
     let stdin = serde_json::to_string(&serde_json::json!({
@@ -5183,7 +5170,7 @@ fn hook_mode_antigravity_post_audit_stays_non_blocking_when_log_write_fails() {
 
 #[test]
 fn init_creates_project_policy() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let out = shk_cmd()
         .args(["init"])
         .current_dir(dir.path())
@@ -5199,7 +5186,7 @@ fn init_creates_project_policy() {
 
 #[test]
 fn init_strict_with_piped_stdin_keeps_policy_only_behavior() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let out = shk_cmd()
         .args(["init", "--strict"])
         .current_dir(dir.path())
@@ -5227,7 +5214,7 @@ fn init_strict_with_piped_stdin_keeps_policy_only_behavior() {
 
 #[test]
 fn init_interactive_retries_invalid_tool_input() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let out = shk_cmd()
         .args(["init", "--no-ai-hooks", "--no-skills"])
         .current_dir(dir.path())
@@ -5255,7 +5242,7 @@ fn init_interactive_retries_invalid_tool_input() {
 
 #[test]
 fn init_yes_sets_up_selected_ai_tool_and_skill() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let out = shk_cmd()
         .args([
             "init",
@@ -5293,7 +5280,7 @@ fn init_yes_sets_up_selected_ai_tool_and_skill() {
 
 #[test]
 fn init_yes_continues_when_git_hooks_are_managed_elsewhere() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
     let config = git_cmd()
         .args(["config", "core.hooksPath", ".githooks"])
@@ -5340,9 +5327,9 @@ fn init_yes_continues_when_git_hooks_are_managed_elsewhere() {
 #[cfg(unix)]
 #[test]
 fn global_opencode_install_follows_xdg_config_home_outside_home() {
-    let home = hook_tempdir();
-    let xdg = hook_tempdir();
-    let project = hook_tempdir();
+    let home = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join("shk.toml"), "").unwrap();
 
     let out = shk_cmd()
@@ -5362,7 +5349,7 @@ fn global_opencode_install_follows_xdg_config_home_outside_home() {
 
 #[test]
 fn init_yes_rerun_keeps_installed_skill_and_policy() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let run = || {
         shk_cmd()
             .args([
@@ -5427,7 +5414,7 @@ fn init_yes_rerun_keeps_installed_skill_and_policy() {
 
 #[test]
 fn init_yes_applies_npm_hardening_when_package_json_exists() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
     std::fs::write(
         dir.path().join(".npmrc"),
@@ -5466,7 +5453,7 @@ fn init_yes_applies_npm_hardening_when_package_json_exists() {
 
 #[test]
 fn init_yes_can_skip_npm_hardening() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
 
     let out = shk_cmd()
@@ -5498,7 +5485,7 @@ fn init_yes_can_skip_npm_hardening() {
 
 #[test]
 fn init_no_npm_hardening_is_quiet_without_package_json() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
 
     let out = shk_cmd()
         .args([
@@ -5529,7 +5516,7 @@ fn init_no_npm_hardening_is_quiet_without_package_json() {
 
 #[test]
 fn init_yes_applies_package_manager_specific_age_gates() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("package.json"),
         r#"{"packageManager":"pnpm@10.0.0"}"#,
@@ -5571,7 +5558,7 @@ fn init_yes_applies_package_manager_specific_age_gates() {
         "{pnpm_workspace}"
     );
 
-    let yarn_dir = hook_tempdir();
+    let yarn_dir = tempfile::tempdir().unwrap();
     std::fs::write(
         yarn_dir.path().join("package.json"),
         r#"{"packageManager":"yarn@4.0.0"}"#,
@@ -5598,7 +5585,7 @@ fn init_yes_applies_package_manager_specific_age_gates() {
     let yarnrc = std::fs::read_to_string(yarn_dir.path().join(".yarnrc.yml")).unwrap();
     assert!(yarnrc.contains("npmMinimalAgeGate: 10080"), "{yarnrc}");
 
-    let bun_dir = hook_tempdir();
+    let bun_dir = tempfile::tempdir().unwrap();
     std::fs::write(
         bun_dir.path().join("package.json"),
         r#"{"packageManager":"bun@1.2.0"}"#,
@@ -5628,7 +5615,7 @@ fn init_yes_applies_package_manager_specific_age_gates() {
 
 #[test]
 fn init_yes_places_npmrc_in_nested_package_project() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let app = dir.path().join("apps/shk-desktop");
     std::fs::create_dir_all(&app).unwrap();
     std::fs::write(
@@ -5673,7 +5660,7 @@ fn init_yes_places_npmrc_in_nested_package_project() {
 
 #[test]
 fn mask_output_requires_project_policy() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input.txt");
     let output = dir.path().join("output.txt");
     std::fs::write(&input, "hello@example.com\n").unwrap();
@@ -5695,8 +5682,8 @@ fn mask_output_requires_project_policy() {
 
 #[test]
 fn mask_output_refuses_protected_home_config() {
-    let home = hook_tempdir();
-    let project = hook_tempdir();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
     let input = project.path().join("input.txt");
     let zshrc = home.path().join(".zshrc");
     std::fs::write(project.path().join("shk.toml"), "").unwrap();
@@ -5722,8 +5709,8 @@ fn mask_output_refuses_protected_home_config() {
 
 #[test]
 fn mask_output_refuses_tilde_home_config() {
-    let home = hook_tempdir();
-    let project = hook_tempdir();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
     let input = project.path().join("input.txt");
     let zshrc = home.path().join(".zshrc");
     std::fs::write(project.path().join("shk.toml"), "").unwrap();
@@ -5744,7 +5731,7 @@ fn mask_output_refuses_tilde_home_config() {
 
 #[test]
 fn mask_output_refuses_env_files() {
-    let project = hook_tempdir();
+    let project = tempfile::tempdir().unwrap();
     let input = project.path().join("input.txt");
     let dotenv = project.path().join(".env");
     let dotenv_local = project.path().join(".env.local");
@@ -5776,7 +5763,7 @@ fn mask_output_refuses_env_files() {
 
 #[test]
 fn hooks_install_requires_project_policy() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".git")).unwrap();
     let out = shk_cmd()
         .args(["hooks", "install"])
@@ -5794,7 +5781,7 @@ fn hooks_install_requires_project_policy() {
 fn hooks_install_makes_existing_pre_commit_executable() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let init = git_cmd()
         .args(["init"])
         .current_dir(dir.path())
@@ -5832,7 +5819,7 @@ fn hooks_install_makes_existing_pre_commit_executable() {
 
 #[test]
 fn doctor_env_reports_findings_without_values() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let secret = "aB3dE5gH7jK9mN2pQ4rS";
     std::fs::write(dir.path().join(".env"), format!("api_key={secret}\n")).unwrap();
     let out = shk_cmd()
@@ -5851,7 +5838,7 @@ fn doctor_env_reports_findings_without_values() {
 
 #[test]
 fn doctor_env_reports_unsupported_secret_store_without_onepassword_diagnostics() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("shk.toml"),
         "[env]\nsecret_store = \"1pasword\"\n",
@@ -5877,7 +5864,7 @@ fn doctor_env_reports_unsupported_secret_store_without_onepassword_diagnostics()
 
 #[test]
 fn doctor_env_warns_for_dotenvx_private_key_file_without_dotenvx_flag() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(".env.keys"), "PLACEHOLDER=example\n").unwrap();
 
     let out = shk_cmd()
@@ -5893,7 +5880,7 @@ fn doctor_env_warns_for_dotenvx_private_key_file_without_dotenvx_flag() {
 
 #[test]
 fn doctor_env_skips_dotenvx_encrypted_files() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join(".env.local"),
         r#"
@@ -5923,7 +5910,7 @@ fn doctor_env_skips_dotenvx_encrypted_files() {
 
 #[test]
 fn doctor_env_skips_shk_encrypted_files() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join(".env.local"),
         r#"
@@ -5952,7 +5939,7 @@ DATABASE_URL="encrypted:BE9f1wzB2Rf6Sg=="
 
 #[test]
 fn doctor_env_warns_when_encrypted_file_contains_plaintext_values() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join(".env.local"),
         r#"
@@ -6057,7 +6044,7 @@ fn completions_bash_generates_script() {
 
 #[test]
 fn status_reports_update_available_from_env() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("shk.toml"),
         "[thresholds]\nscan_fail_on = \"high\"\n",
@@ -6094,7 +6081,7 @@ fn status_reports_update_available_from_env() {
 
 #[test]
 fn doctor_env_dotenvx_flags_private_key_artifacts() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let private_key = "DOTENV_PRIVATE_KEY=dotenvx-secret-demo-value";
     std::fs::write(dir.path().join(".env.keys"), private_key).unwrap();
     std::fs::write(dir.path().join(".env.vault"), "DOTENV_VAULT=encrypted").unwrap();
@@ -6121,7 +6108,7 @@ fn doctor_env_dotenvx_flags_private_key_artifacts() {
 
 #[test]
 fn doctor_env_dotenvx_accepts_vault_without_keys() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(".env.vault"), "DOTENV_VAULT=encrypted").unwrap();
     let out = shk_cmd()
         .args(["doctor", "env", dir.path().to_str().unwrap(), "--dotenvx"])
@@ -6224,7 +6211,7 @@ fn env_run_rejects_redact_with_no_redact() {
 
 #[test]
 fn env_run_rejects_unknown_redact_output_setting() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("shk.toml"),
         "[env]\nredact_output = \"sometimes\"\n",
@@ -6259,7 +6246,7 @@ fn env_run_rejects_unknown_redact_output_setting() {
 
 #[test]
 fn env_run_reports_missing_key_with_migration_hint() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join(".env"),
         r#"
@@ -6349,7 +6336,7 @@ fn env_dotenvx_delete_requires_explicit_target() {
 
 #[test]
 fn scan_detects_dotenvx_private_key_without_value() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let secret = "dotenvx-secret-demo-value";
     std::fs::write(dir.path().join("shk.toml"), "[scan]\nexclude = []\n").unwrap();
     std::fs::write(
@@ -6386,7 +6373,7 @@ fn scan_detects_dotenvx_private_key_without_value() {
 
 #[test]
 fn doctor_ignore_fix_adds_extended_recommended_patterns() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
     let out = shk_cmd()
@@ -6407,7 +6394,7 @@ fn doctor_ignore_fix_adds_extended_recommended_patterns() {
 
 #[test]
 fn doctor_ignore_fix_accepts_equivalent_existing_patterns() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let original = [
         ".env*",
@@ -6444,7 +6431,7 @@ fn doctor_ignore_fix_accepts_equivalent_existing_patterns() {
 
 #[test]
 fn doctor_ignore_reports_missing_claude_read_denies() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".claude")).unwrap();
     std::fs::write(
         dir.path().join(".claude/settings.json"),
@@ -6470,7 +6457,7 @@ fn doctor_ignore_reports_missing_claude_read_denies() {
 
 #[test]
 fn doctor_ignore_accepts_claude_read_denies() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".claude")).unwrap();
     let deny = shk_integrations::claude_recommended_deny_entries();
     std::fs::write(
@@ -6496,7 +6483,7 @@ fn doctor_ignore_accepts_claude_read_denies() {
 
 #[test]
 fn doctor_ignore_reports_codex_risky_config() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".codex")).unwrap();
     std::fs::write(
         dir.path().join(".codex/config.toml"),
@@ -6532,7 +6519,7 @@ approval_policy = "never"
 
 #[test]
 fn doctor_ignore_reports_codex_risky_default_permissions() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".codex")).unwrap();
     std::fs::write(
         dir.path().join(".codex/config.toml"),
@@ -6560,7 +6547,7 @@ approval_policy = "on-request"
 
 #[test]
 fn doctor_ignore_reports_codex_hooks_disabled() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".codex")).unwrap();
     std::fs::write(
         dir.path().join(".codex/config.toml"),
@@ -6587,7 +6574,7 @@ hooks = false
 
 #[test]
 fn doctor_ignore_reports_codex_conservative_config() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".codex")).unwrap();
     std::fs::write(
         dir.path().join(".codex/config.toml"),
@@ -6626,7 +6613,7 @@ hooks = true
 
 #[test]
 fn doctor_reports_missing_npm_hardening_for_package_json_project() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
     std::fs::write(dir.path().join(".npmrc"), "ignore-scripts=false\n").unwrap();
@@ -6656,9 +6643,9 @@ fn doctor_reports_missing_npm_hardening_for_package_json_project() {
 
 #[test]
 fn doctor_strict_exits_one_for_advisory_warnings_without_error_prefix() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
-    let path_dir = hook_tempdir();
+    let path_dir = tempfile::tempdir().unwrap();
 
     let out = shk_cmd()
         .args(["doctor", "--strict"])
@@ -6676,9 +6663,9 @@ fn doctor_strict_exits_one_for_advisory_warnings_without_error_prefix() {
 
 #[test]
 fn doctor_json_reports_strict_and_warning_summary() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
-    let path_dir = hook_tempdir();
+    let path_dir = tempfile::tempdir().unwrap();
 
     let out = shk_cmd()
         .args(["doctor", "--json"])
@@ -6699,9 +6686,9 @@ fn doctor_json_reports_strict_and_warning_summary() {
 
 #[test]
 fn doctor_strict_json_emits_report_before_exit_one() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
-    let path_dir = hook_tempdir();
+    let path_dir = tempfile::tempdir().unwrap();
 
     let out = shk_cmd()
         .args(["doctor", "--json", "--strict"])
@@ -6724,9 +6711,9 @@ fn doctor_strict_json_emits_report_before_exit_one() {
 
 #[test]
 fn doctor_warns_when_managed_claude_pre_tool_matcher_is_outdated() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
-    let path_dir = hook_tempdir();
+    let path_dir = tempfile::tempdir().unwrap();
     let out = shk_cmd()
         .args(["hooks", "install-ai", "--tool", "claude-code"])
         .current_dir(dir.path())
@@ -6820,7 +6807,7 @@ fn doctor_warns_when_managed_claude_pre_tool_matcher_is_outdated() {
 
 #[test]
 fn doctor_json_emits_structured_configuration_error() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "[scan").unwrap();
 
     let out = shk_cmd()
@@ -6848,7 +6835,7 @@ fn doctor_json_emits_structured_configuration_error() {
 
 #[test]
 fn doctor_json_always_warns_for_dotenvx_private_key_file() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join(".env.keys"), "PLACEHOLDER=example\n").unwrap();
 
@@ -6871,7 +6858,7 @@ fn doctor_json_always_warns_for_dotenvx_private_key_file() {
 
 #[test]
 fn doctor_json_reports_env_schema_apart_from_env_files() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let report = || {
         let out = shk_cmd()
@@ -6953,7 +6940,7 @@ fn doctor_json_reports_env_schema_apart_from_env_files() {
 fn hook_read_of_env_schema_blocks_real_secrets_at_every_threshold() {
     use std::io::Write;
 
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let run = |fail_on: Option<&str>| {
         let mut cmd = shk_cmd();
@@ -7074,7 +7061,7 @@ fn hook_read_of_env_schema_blocks_real_secrets_at_every_threshold() {
 fn doctor_json_does_not_run_onepassword_live_checks() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("op-was-run");
     let op = dir.path().join("op");
     std::fs::write(
@@ -7116,7 +7103,7 @@ fn doctor_strict_rejects_subcommands_with_runtime_error_exit() {
 
 #[test]
 fn doctor_accepts_npm_hardening_for_nested_package_json_project() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("packages/web")).unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(
@@ -7152,7 +7139,7 @@ fn doctor_accepts_npm_hardening_for_nested_package_json_project() {
 
 #[test]
 fn doctor_accepts_dependabot_npm_cooldown() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join(".github")).unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
@@ -7193,7 +7180,7 @@ updates:
 
 #[test]
 fn skills_install_all_writes_project_skill_files() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let out = shk_cmd()
         .args(["skills", "install"])
         .current_dir(dir.path())
@@ -7245,7 +7232,7 @@ fn repo_skill_copies_match_embedded_source() {
 
 #[test]
 fn skills_install_all_preflights_existing_destinations() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let agents_skill = dir.path().join(".agents/skills/shk/SKILL.md");
     std::fs::create_dir_all(agents_skill.parent().unwrap()).unwrap();
     std::fs::write(&agents_skill, "existing").unwrap();
@@ -7270,7 +7257,7 @@ fn skills_install_all_preflights_existing_destinations() {
 
 #[test]
 fn skills_install_replaces_legacy_claude_skill_file() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let legacy = dir.path().join(".claude/skills/shk.md");
     std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     std::fs::write(&legacy, "old flat-file skill").unwrap();
@@ -7307,7 +7294,7 @@ fn skills_install_replaces_legacy_claude_skill_file() {
 
 #[test]
 fn hooks_install_ai_windsurf_writes_cascade_hooks_and_is_idempotent() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::create_dir_all(dir.path().join(".windsurf")).unwrap();
     // Pre-existing user hook in a managed event array must be preserved.
@@ -7488,7 +7475,7 @@ fn hook_mode_windsurf_allows_clean_prompt() {
 
 #[test]
 fn hooks_install_ai_grok_writes_schema_clean_hooks_and_is_idempotent() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::create_dir_all(dir.path().join(".grok/hooks")).unwrap();
     std::fs::write(
@@ -7563,7 +7550,7 @@ fn hooks_install_ai_grok_writes_schema_clean_hooks_and_is_idempotent() {
 fn hooks_install_ai_grok_fail_closed_flags_gate_the_blocking_events() {
     // `--apply-sandbox` implies fail-closed for Grok, as it does for Cursor.
     for flag in ["--fail-closed", "--apply-sandbox"] {
-        let dir = hook_tempdir();
+        let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("shk.toml"), "").unwrap();
         let out = shk_cmd()
             .args(["hooks", "install-ai", "--tool", "grok", flag])
@@ -7657,30 +7644,19 @@ fn hook_mode_grok_denies_pre_tool_use_and_blocks_user_prompt() {
 }
 
 #[test]
-fn hook_tempdir_avoids_secret_file_markers() {
-    const MARKERS: &[&str] = &[
-        ".env",
-        "token",
-        "key",
-        "secret",
-        "password",
-        "credential",
-        "history",
-    ];
+fn hook_tempdir_avoids_secret_file_paths() {
     for _ in 0..32 {
         let dir = hook_tempdir();
         let name = dir
             .path()
             .file_name()
             .expect("temp dir name")
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        for marker in MARKERS {
-            assert!(
-                !name.contains(marker),
-                "temp dir name {name} contains {marker}"
-            );
-        }
+            .to_string_lossy();
+        let sample = format!("fixture-root/{name}/notes.txt");
+        assert!(
+            !shk_integrations::path_is_secret_file(&sample),
+            "temp dir name {name} is a secret-file path"
+        );
     }
 }
 
@@ -7722,7 +7698,7 @@ fn hook_mode_grok_still_denies_a_secret_marker_directory_before_content_scan() {
 
 #[test]
 fn hook_mode_grok_resolves_the_project_from_grok_workspace_root() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
     let elsewhere = dir.path().join("elsewhere");
     std::fs::create_dir_all(&project).unwrap();
@@ -7778,7 +7754,7 @@ fn hook_mode_grok_resolves_the_project_from_grok_workspace_root() {
 
 #[test]
 fn hook_mode_grok_project_dir_env_handles_relative_missing_and_traversal() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
     let other = dir.path().join("other");
     let plain = dir.path().join("plain");
@@ -7913,7 +7889,7 @@ fn hook_mode_grok_project_dir_env_handles_relative_missing_and_traversal() {
 
 #[test]
 fn skills_install_grok_uses_grok_skills_dir() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let out = shk_cmd()
         .args(["skills", "install", "--tool", "grok"])
         .current_dir(dir.path())
@@ -7929,7 +7905,7 @@ fn skills_install_grok_uses_grok_skills_dir() {
 
 #[test]
 fn skills_install_windsurf_uses_windsurf_skills_dir() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let out = shk_cmd()
         .args(["skills", "install", "--tool", "windsurf"])
         .current_dir(dir.path())
@@ -7948,7 +7924,7 @@ fn skills_install_windsurf_uses_windsurf_skills_dir() {
 
 #[test]
 fn mask_pseudonymize_requires_output() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("orders.csv"), "Email\nada@example.com\n").unwrap();
     let out = shk_cmd()
@@ -7972,7 +7948,7 @@ fn mask_pseudonymize_requires_output() {
 
 #[test]
 fn mask_pseudonymize_rejects_hook_mode_and_severity() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("orders.csv"), "Email\n").unwrap();
     for extra in ["--hook-mode", "--min-severity", "--redaction"] {
@@ -8005,7 +7981,7 @@ fn mask_pseudonymize_rejects_hook_mode_and_severity() {
 
 #[test]
 fn mask_pseudonymize_dry_run_lists_columns_without_output() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(
         dir.path().join("orders.csv"),
@@ -8039,7 +8015,7 @@ fn mask_pseudonymize_dry_run_lists_columns_without_output() {
 
 #[test]
 fn mask_pseudonymize_rejects_non_utf8() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("orders.csv"), [0x82, 0xa0, b'\n']).unwrap();
     let out = shk_cmd()
@@ -8067,7 +8043,7 @@ fn mask_pseudonymize_rejects_non_utf8() {
 
 #[test]
 fn mask_pseudonymize_rejects_invalid_xlsx() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("book.xlsx"), "not-a-real-xlsx").unwrap();
     let out = shk_cmd()
@@ -8091,7 +8067,7 @@ fn mask_pseudonymize_rejects_invalid_xlsx() {
 
 #[test]
 fn mask_pseudonymize_text_dry_run() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("notes.md"), "hello\n").unwrap();
     let out = shk_cmd()
@@ -8112,7 +8088,7 @@ fn mask_pseudonymize_text_dry_run() {
 
 #[test]
 fn mask_pseudonymize_rejects_map_without_shk_map_suffix() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("notes.md"), "hello\n").unwrap();
     let out = shk_cmd()
@@ -8138,7 +8114,7 @@ fn mask_pseudonymize_rejects_map_without_shk_map_suffix() {
 
 #[test]
 fn mask_pseudonymize_rejects_check_remaining_with_dry_run() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("notes.md"), "hello\n").unwrap();
     let out = shk_cmd()
@@ -8162,7 +8138,7 @@ fn mask_pseudonymize_rejects_check_remaining_with_dry_run() {
 
 #[test]
 fn existing_mask_without_pseudonymize_still_prints_stdout() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("prompt.txt"), "hello world\n").unwrap();
     let out = shk_cmd()
@@ -8180,7 +8156,7 @@ fn existing_mask_without_pseudonymize_still_prints_stdout() {
 
 #[test]
 fn mask_pseudonymize_rejects_format_for_xlsx_and_text_mode() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("book.xlsx"), "placeholder").unwrap();
     std::fs::write(dir.path().join("notes.md"), "hello\n").unwrap();
@@ -8209,7 +8185,7 @@ fn mask_pseudonymize_rejects_format_for_xlsx_and_text_mode() {
 
 #[test]
 fn mask_pseudonymize_rejects_unmatched_cli_columns() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(
         dir.path().join("orders.csv"),
@@ -8246,7 +8222,7 @@ fn mask_pseudonymize_unmatched_columns_does_not_echo_input() {
         "Email,PRIVATE_HEADER_MARKER\n,keep\n",
         "PRIVATE_DATA_MARKER,keep\nnext,keep\n",
     ] {
-        let dir = hook_tempdir();
+        let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("shk.toml"), "").unwrap();
         std::fs::write(dir.path().join("input.csv"), input).unwrap();
         let out = shk_cmd()
@@ -8274,7 +8250,7 @@ fn mask_pseudonymize_unmatched_columns_does_not_echo_input() {
 
 #[test]
 fn mask_pseudonymize_rejects_invalid_policy_kinds_before_running() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("shk.toml"),
         "[pseudonymize.rules]\n\"pii.email\" = \"custom:Bad Label\"\n",
@@ -8298,7 +8274,7 @@ fn mask_pseudonymize_rejects_invalid_policy_kinds_before_running() {
 
 #[test]
 fn mask_pseudonymize_dry_run_counts_rows_beyond_the_sample() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let mut body = String::from("Email\n");
     for i in 0..30 {
@@ -8329,7 +8305,7 @@ fn mask_pseudonymize_dry_run_counts_rows_beyond_the_sample() {
 
 #[test]
 fn pseudonymize_restore_missing_map_exits_2() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("notes.md"), "hello\n").unwrap();
     let out = shk_cmd()
@@ -8358,7 +8334,7 @@ fn pseudonymize_restore_missing_map_exits_2() {
 fn mask_pseudonymize_reads_tables_and_text_from_stdin() {
     use std::io::Write as _;
     use std::process::Stdio;
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let cases: [(&[&str], &str, &str); 3] = [
         (
@@ -8403,7 +8379,7 @@ fn mask_pseudonymize_reads_tables_and_text_from_stdin() {
 
 #[test]
 fn mask_pseudonymize_only_flags_without_pseudonymize_exit_2() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     std::fs::write(dir.path().join("notes.txt"), "hello\n").unwrap();
     let out = shk_cmd()
@@ -8446,7 +8422,7 @@ fn run_hook_payload(root: &Path, tool: &str, payload: serde_json::Value) -> std:
 
 #[test]
 fn grok_hook_scans_arbitrary_nested_mcp_arguments() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let secret = synthetic_openai_key('a');
     for envelope in ["toolInput", "tool_input"] {
@@ -8480,7 +8456,7 @@ fn grok_hook_scans_arbitrary_nested_mcp_arguments() {
 
 #[test]
 fn cursor_hook_handles_binary_files_without_bypassing_text_guards() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let secret = synthetic_openai_key('a');
     // Binary signatures and invalid UTF-8, with and without a NUL byte.
@@ -8530,7 +8506,7 @@ fn cursor_hook_handles_binary_files_without_bypassing_text_guards() {
 
 #[test]
 fn mcp_audit_scans_grok_and_codex_authentication_headers() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let secret = synthetic_openai_key('a');
     for (client, field) in [("grok", "headers"), ("codex", "http_headers")] {
@@ -8570,7 +8546,7 @@ fn opencode_fixture_secret() -> String {
 
 #[test]
 fn hooks_install_ai_opencode_writes_managed_plugin_and_is_idempotent() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let plugin = dir.path().join(".opencode/plugins/shk-security.js");
 
@@ -8661,8 +8637,8 @@ fn hooks_install_ai_opencode_writes_managed_plugin_and_is_idempotent() {
 #[cfg(unix)]
 fn opencode_install_rejects_symlinked_plugin_and_parent() {
     for link_parent in [false, true] {
-        let dir = hook_tempdir();
-        let outside = hook_tempdir();
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("shk.toml"), "").unwrap();
         let original = "// shk-managed: test sentinel\n";
         let target = outside.path().join("shk-security.js");
@@ -8885,7 +8861,7 @@ fn opencode_plugin_contract_under_node() {
         eprintln!("skipping: node not found on PATH");
         return;
     };
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("shk.toml"), "").unwrap();
@@ -8970,7 +8946,7 @@ fn scan_exit_code(dir: &Path, args: &[&str]) -> Option<i32> {
 #[cfg(unix)]
 #[test]
 fn scan_staged_reads_a_file_named_like_an_index_stage() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_plain_repo(dir.path());
     std::fs::write(dir.path().join("a.txt"), "clean\n").unwrap();
     std::fs::write(
@@ -8990,7 +8966,7 @@ fn scan_staged_reads_a_file_named_like_an_index_stage() {
 
 #[test]
 fn scan_ignores_dot_ignore_files() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_plain_repo(dir.path());
     std::fs::write(dir.path().join("b.txt"), format!("{REVIEW_FIXTURE_KEY}\n")).unwrap();
     std::fs::write(dir.path().join(".ignore"), "*\n").unwrap();
@@ -9000,7 +8976,7 @@ fn scan_ignores_dot_ignore_files() {
 
 #[test]
 fn scan_includes_tracked_files_matched_by_gitignore() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_plain_repo(dir.path());
     std::fs::write(dir.path().join(".gitignore"), "b.txt\nc.txt\n").unwrap();
     std::fs::write(dir.path().join("b.txt"), format!("{REVIEW_FIXTURE_KEY}\n")).unwrap();
@@ -9110,7 +9086,7 @@ fn hook_payload_cannot_suppress_its_own_findings() {
 #[cfg(unix)]
 #[test]
 fn scan_does_not_run_commands_from_the_scanned_repository() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(repo.join("d")).unwrap();
     std::fs::create_dir_all(repo.join("other")).unwrap();
@@ -9175,7 +9151,7 @@ fn scan_does_not_run_commands_from_the_scanned_repository() {
 // fixture line among them stays suppressed; a line the patch adds does not.
 #[test]
 fn codex_patch_context_keeps_the_files_inline_ignores() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_plain_repo(dir.path());
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let marked = format!("KEY={REVIEW_FIXTURE_KEY} # shk-ignore");
@@ -9323,7 +9299,7 @@ fn hook_read_follows_a_symlink_out_of_the_repository() {
 
 #[test]
 fn prompt_hook_scans_a_prompt_that_is_not_a_plain_string() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_plain_repo(dir.path());
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let blocked = |payload: serde_json::Value| {
@@ -9347,7 +9323,7 @@ fn prompt_hook_scans_a_prompt_that_is_not_a_plain_string() {
 
 #[test]
 fn audit_output_holds_no_control_characters_from_the_log() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join(".shk")).unwrap();
     let entry = serde_json::json!({
         "ts": "2026-11-18T00:00:00Z",
@@ -9395,7 +9371,7 @@ fn audit_output_holds_no_control_characters_from_the_log() {
 #[cfg(unix)]
 #[test]
 fn audit_output_sanitises_the_log_path() {
-    let parent = hook_tempdir();
+    let parent = tempfile::tempdir().unwrap();
     let dir = parent.path().join("repo\u{202e}txt.exe");
     std::fs::create_dir_all(dir.join(".shk")).unwrap();
     std::fs::write(dir.join(".shk/audit.log"), "").unwrap();
@@ -9416,7 +9392,7 @@ const MEDIUM_SCAN_FIXTURE_KEY: &str = concat!("sk-proj-", "abcdefghijklmnopqrstu
 
 #[test]
 fn mask_removes_a_secret_from_input_that_is_not_utf8() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let input = dir.path().join("legacy.txt");
     let output = dir.path().join("masked.txt");
@@ -9454,7 +9430,7 @@ fn mask_removes_a_secret_from_input_that_is_not_utf8() {
 #[cfg(unix)]
 #[test]
 fn scan_git_history_handles_a_path_with_a_line_break() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_git_repo(dir.path());
     std::fs::write(dir.path().join("a\nb.txt"), "clean\n").unwrap();
     std::fs::write(
@@ -9492,7 +9468,7 @@ fn scan_git_history_handles_a_path_with_a_line_break() {
 
 #[test]
 fn scan_says_when_findings_were_suppressed() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("shk.toml"),
         "[[allowlist]]\npath = \"**\"\nreason = \"everything\"\n",
@@ -9530,7 +9506,7 @@ const DEPS_POLICY_MISTAKES: &[&str] = &[
 
 #[test]
 fn deps_policy_mistakes_do_not_change_scan_output() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), format!("{REVIEW_FIXTURE_KEY}\n")).unwrap();
     let scan = |format: &str| {
         let out = shk_cmd()
@@ -9554,7 +9530,7 @@ fn deps_policy_mistakes_do_not_change_scan_output() {
 
 #[test]
 fn deps_policy_mistakes_do_not_change_hook_decisions() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     init_plain_repo(dir.path());
     let hook = |command: String| {
         let out = run_hook_payload(
@@ -9618,7 +9594,7 @@ fn scan_machine_output_matches_snapshots() {
     )
     .unwrap();
     // Run from an unrelated directory so the fixture is its own policy root.
-    let cwd = hook_tempdir();
+    let cwd = tempfile::tempdir().unwrap();
     for (format, snapshot) in [
         ("--json", "scan-basic.json"),
         ("--sarif", "scan-basic.sarif.json"),
@@ -9636,7 +9612,7 @@ fn scan_machine_output_matches_snapshots() {
 
 #[test]
 fn mcp_audit_machine_output_matches_snapshots() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join(".mcp.json"),
         r#"{"mcpServers":{"filesystem":{"command":"npx","args":["@modelcontextprotocol/server-filesystem@1.2.3","/"]},"pinned":{"command":"npx","args":["@scope/pkg@1.2.3"]}}}"#,
@@ -9661,7 +9637,7 @@ fn mcp_audit_machine_output_matches_snapshots() {
 // `.gitignore` honoured except for tracked files, policy excludes applied.
 #[test]
 fn scan_file_selection_is_unchanged() {
-    let dir = hook_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     init_plain_repo(root);
     std::fs::write(
@@ -9736,8 +9712,8 @@ fn deps_fixtures() -> PathBuf {
 impl DepsProject {
     fn new() -> Self {
         let project = Self {
-            dir: hook_tempdir(),
-            cache: hook_tempdir(),
+            dir: tempfile::tempdir().unwrap(),
+            cache: tempfile::tempdir().unwrap(),
         };
         std::fs::copy(
             deps_fixtures().join("lockfiles/affected.lock"),
@@ -9949,7 +9925,7 @@ fn deps_audit_reports_stale_data_at_the_boundary() {
 fn deps_audit_applies_the_local_policy_only_inside_the_working_directory() {
     let project = DepsProject::new();
     // The same project audited from elsewhere uses its own policy too.
-    let elsewhere = hook_tempdir();
+    let elsewhere = tempfile::tempdir().unwrap();
     std::fs::write(
         elsewhere.path().join("shk.toml"),
         "[[deps.ignore]]\nid = \"RUSTSEC-9999-0001\"\nreason = \"local only\"\n",
