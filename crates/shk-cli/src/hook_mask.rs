@@ -82,6 +82,11 @@ pub struct MaskedOutput {
     /// Numbers with a finding. A number cannot be masked and stay a number,
     /// so it is left in place and reported.
     pub unmasked_numbers: usize,
+    /// Findings of the hook scan below `[mask] min_severity`, which masking
+    /// leaves in place. The caller that ran the scan sets it; they are
+    /// reported next to what was masked, as the hook reports them when it
+    /// masks nothing.
+    pub below_threshold: usize,
 }
 
 impl MaskedOutput {
@@ -159,6 +164,7 @@ pub fn mask_output(
         rules: walk.rules,
         omitted: walk.omitted,
         unmasked_numbers: walk.unmasked_numbers,
+        below_threshold: 0,
     }
 }
 
@@ -325,6 +331,12 @@ pub fn masked_user_message(masked: &MaskedOutput) -> String {
             masked.unmasked_numbers
         ));
     }
+    if masked.below_threshold > 0 {
+        message.push_str(&format!(
+            "; {} finding(s) below the masking threshold left in place - review before using",
+            masked.below_threshold
+        ));
+    }
     message
 }
 
@@ -356,6 +368,16 @@ pub fn masked_model_notice(masked: &MaskedOutput) -> String {
             "shk security: {} number(s) in this tool output hold sensitive values that \
              could not be masked: do not repeat or store them.",
             masked.unmasked_numbers
+        ));
+    }
+    if masked.below_threshold > 0 {
+        if !notice.is_empty() {
+            notice.push(' ');
+        }
+        notice.push_str(&format!(
+            "shk security: {} lower-severity finding(s) in this tool output were left in \
+             place: review before using.",
+            masked.below_threshold
         ));
     }
     notice
@@ -669,6 +691,20 @@ reason = "public contacts"
         let reason = stdout["reason"].as_str().unwrap();
         assert!(reason.ends_with("\n\nx [REDACTED]"), "{reason}");
         assert!(!reason.contains("\n---\n"), "{reason}");
+    }
+
+    #[test]
+    fn findings_below_the_threshold_are_reported_with_the_masked_ones() {
+        let output = json!({ "a": EMAIL });
+        let mut masked = mask_output(&output, &masker(), "<claude-hook>", InlineIgnores::Ignored);
+        masked.below_threshold = 2;
+        assert_eq!(
+            masked_user_message(&masked),
+            "shk: masked 1 value(s) in tool output (pii.email); 2 finding(s) below the \
+             masking threshold left in place - review before using"
+        );
+        let notice = masked_model_notice(&masked);
+        assert!(notice.contains("2 lower-severity finding(s)"), "{notice}");
     }
 
     #[test]

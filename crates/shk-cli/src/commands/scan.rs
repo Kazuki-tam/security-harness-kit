@@ -651,15 +651,7 @@ fn run_hook_mode_inner(
     // `hook_policy_path`); the audit log keeps the project-relative label.
     let policy_labels: Vec<String> = segments
         .iter()
-        .map(|segment| {
-            if let Some(path) = &segment.outside_path {
-                path.clone()
-            } else if segment.file {
-                hook_policy_path(&repo_root, &segment.label)
-            } else {
-                segment.label.clone()
-            }
-        })
+        .map(|segment| segment_policy_label(&repo_root, segment))
         .collect();
     if let Some(policy) = mask_policy.as_ref().filter(|_| !post) {
         let virtual_label = tool.integration_tool().virtual_path_label();
@@ -710,32 +702,56 @@ fn run_hook_mode_inner(
         tool.integration_tool().virtual_path_label(),
     );
 
-    // The output of a call that read one file is scanned under that file's
-    // path, so it is masked under it too.
     let output = payload
         .as_ref()
         .filter(|_| mask_tool_output)
         .map(|payload| {
-            let payload = &payload.0;
-            let mut files = segments
-                .iter()
-                .zip(&policy_labels)
-                .filter(|(segment, _)| segment.on_disk.is_some());
-            let (label, on_disk) = match (files.next(), files.next()) {
-                (Some((segment, label)), None) => (label.clone(), segment.on_disk.as_deref()),
-                _ => (
-                    tool.integration_tool().virtual_path_label().to_string(),
-                    None,
-                ),
-            };
+            let (label, on_disk) = output_mask_target(tool, &repo_root, &segments);
             PostOutput {
-                payload,
+                payload: &payload.0,
                 label,
                 on_disk,
             }
         });
 
     emit_hook_scan_decision(&scan, &disp, &res, truncated, output.as_ref())
+}
+
+/// The path a hook segment is matched against path-based policy under (see
+/// [`hook_policy_path`]).
+pub(crate) fn segment_policy_label(
+    repo_root: &Path,
+    segment: &shk_integrations::HookSegment,
+) -> String {
+    if let Some(path) = &segment.outside_path {
+        path.clone()
+    } else if segment.file {
+        hook_policy_path(repo_root, &segment.label)
+    } else {
+        segment.label.clone()
+    }
+}
+
+/// The path tool output is masked under, with the on-disk text whose inline
+/// `shk-ignore` markers count. The output of a call that read one file is
+/// scanned under that file's path, so it is masked under it too; any other
+/// output goes under the tool's virtual label and keeps no inline ignores.
+pub(crate) fn output_mask_target<'a>(
+    tool: AiTool,
+    repo_root: &Path,
+    segments: &'a [shk_integrations::HookSegment],
+) -> (String, Option<&'a str>) {
+    let mut files = segments.iter().filter(|segment| segment.on_disk.is_some());
+    match (files.next(), files.next()) {
+        (Some(segment), None) => (
+            segment_policy_label(repo_root, segment),
+            segment.on_disk.as_deref(),
+        ),
+        _ => (
+            tool.integration_tool().virtual_path_label().to_string(),
+            None,
+        ),
+    }
 }
 
 /// Rule id of a write that puts a redaction marker where a value was, for
@@ -824,32 +840,34 @@ fn mask_post_output(
             };
         }
     };
+    // Findings the scan reports that masking does not take: those below
+    // `[mask] min_severity`.
+    let threshold = masker.min_severity();
+    let (maskable, below_threshold): (Vec<_>, Vec<_>) = res
+        .findings
+        .iter()
+        .filter(|finding| !finding.rule_id.starts_with("policy."))
+        .partition(|finding| {
+            Severity::parse(&finding.severity)
+                .is_some_and(|severity| severity.meets_threshold(threshold))
+        });
     let Some(value) = crate::hook_mask::replaceable_output(tool, output.payload) else {
-        let threshold = masker.min_severity();
-        let findings: Vec<_> = res
-            .findings
-            .iter()
-            .filter(|finding| !finding.rule_id.starts_with("policy."))
-            .filter(|finding| {
-                Severity::parse(&finding.severity)
-                    .is_some_and(|severity| severity.meets_threshold(threshold))
-            })
-            .collect();
-        if findings.is_empty() && !truncated {
+        if maskable.is_empty() && !truncated {
             return PostMaskOutcome::Clean;
         }
         return PostMaskOutcome::NotSupported {
-            message: crate::hook_mask::unsupported_message(&findings, truncated),
+            message: crate::hook_mask::unsupported_message(&maskable, truncated),
             unscanned: truncated,
         };
     };
     let inline = output
         .on_disk
         .map_or(InlineIgnores::Ignored, InlineIgnores::OnlyLinesOf);
-    let masked = crate::hook_mask::mask_output(value, &masker, &output.label, inline);
+    let mut masked = crate::hook_mask::mask_output(value, &masker, &output.label, inline);
     if !masked.needs_notice() {
         return PostMaskOutcome::Clean;
     }
+    masked.below_threshold = below_threshold.len();
     PostMaskOutcome::Masked {
         stdout: crate::hook_mask::replacement_stdout(tool, output.payload, &masked),
         user_message: crate::hook_mask::masked_user_message(&masked),

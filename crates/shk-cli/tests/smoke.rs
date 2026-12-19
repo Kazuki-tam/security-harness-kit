@@ -10063,6 +10063,44 @@ fn claude_post_hook_masks_tool_output_when_enabled() {
 }
 
 #[test]
+fn claude_post_hook_reports_findings_below_the_mask_threshold() {
+    let dir = mask_project("[hooks]\nmask_tool_output = true\n\n[mask]\nmin_severity = \"high\"\n");
+    // not real credential: synthetic detector fixture value only
+    let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+    let payload = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cat contacts" },
+        "tool_response": {
+            "stdout": format!("token {secret}\nowner {MASK_TEST_EMAIL}\n"),
+            "stderr": "",
+            "interrupted": false,
+            "isImage": false,
+        },
+    });
+    let out = hook_run(
+        dir.path(),
+        &["scan", "--hook-mode", "claude-code", "--post"],
+        &payload,
+    );
+    assert!(out.status.success(), "{}", output_log(&out));
+    let v = stdout_json(&out);
+    let specific = &v["hookSpecificOutput"];
+    assert_eq!(
+        specific["updatedToolOutput"]["stdout"],
+        format!("token [REDACTED]\nowner {MASK_TEST_EMAIL}\n")
+    );
+    // The medium finding stays, and is still reported as it is without masking.
+    let context = specific["additionalContext"].as_str().unwrap();
+    assert!(context.contains("1 lower-severity finding(s)"), "{context}");
+    let message = v["systemMessage"].as_str().unwrap();
+    assert!(
+        message.contains("1 finding(s) below the masking threshold left in place"),
+        "{message}"
+    );
+}
+
+#[test]
 fn claude_post_hook_only_warns_without_mask_tool_output() {
     let dir = mask_project("");
     let payload = serde_json::json!({

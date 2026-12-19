@@ -296,23 +296,8 @@ fn run_hook_mode(
         && let Some(output) = crate::hook_mask::replaceable_output(tool, payload)
     {
         let masker = shk_core::masker::HookMasker::from_policy(&policy)?;
-        let mut files = segments.iter().filter(|segment| segment.on_disk.is_some());
-        let (label, on_disk) = match (files.next(), files.next()) {
-            (Some(segment), None) => (
-                match (&segment.outside_path, segment.file) {
-                    (Some(path), _) => path.clone(),
-                    (None, true) => {
-                        crate::commands::scan::hook_policy_path(&repo_root, &segment.label)
-                    }
-                    (None, false) => segment.label.clone(),
-                },
-                segment.on_disk.as_deref(),
-            ),
-            _ => (
-                tool.integration_tool().virtual_path_label().to_string(),
-                None,
-            ),
-        };
+        let (label, on_disk) =
+            crate::commands::scan::output_mask_target(tool, &repo_root, &segments);
         let inline = on_disk.map_or(
             shk_core::scanner::InlineIgnores::Ignored,
             shk_core::scanner::InlineIgnores::OnlyLinesOf,
