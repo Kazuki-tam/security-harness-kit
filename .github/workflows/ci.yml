@@ -280,3 +280,4 @@ jobs:
         run: |
           ./.github/scripts/ci/test-install-linux-deps.sh
           ./.github/scripts/ci/test-install-shk.sh
+          ./.github/scripts/ci/test-install-cloud.sh
