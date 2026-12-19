@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # install-cloud.sh installs shk once, runs required follow-ups once, and pins
 # the CI toolchain through ensure-cloud-toolchain.sh (including format checks).
+# This suite is hermetic: install-cloud / ensure-cloud-toolchain invocations never
+# rely on host cargo, pnpm, rustup, rustc, rustfmt, or clippy.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -24,12 +26,71 @@ rust_version="$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)".*/\1/p' "$ROOT/Carg
 pnpm_version="$(sed -n 's/^[[:space:]]*"packageManager": "pnpm@\([^"]*\)".*/\1/p' "$ROOT/apps/shk-desktop/package.json" | head -n 1)"
 [ -n "$pnpm_version" ] || fail "could not read pnpm packageManager"
 
-mkdir -p "$tmp/bin" "$tmp/brewbin"
+# Minimal host utilities only (no package managers / Rust toolchain).
+core="$tmp/core"
+mkdir -p "$core" "$tmp/bin" "$tmp/brewbin" "$tmp/home/.cargo/bin"
+for tool in bash sh sed head grep cat chmod mkdir tr cut env mktemp rm id dirname uname ln printf; do
+  src="$(command -v "$tool" || true)"
+  [ -n "$src" ] || fail "missing host tool for hermetic PATH: $tool"
+  ln -sf "$src" "$core/$tool"
+done
+
+# Stubs used by every install-cloud / ensure-cloud-toolchain invocation.
 cat >"$tmp/bin/shk" <<EOF
 #!/bin/sh
 printf '%s\n' "shk ${pinned}"
 EOF
-chmod +x "$tmp/bin/shk"
+
+cat >"$tmp/bin/cargo" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+  printf 'cargo ${rust_version} (test)\n'
+  exit 0
+fi
+if [ "\${1:-}" = "clippy" ] && [ "\${2:-}" = "-V" ]; then
+  printf 'clippy ${rust_version} (test)\n'
+  exit 0
+fi
+exit 0
+EOF
+
+cat >"$tmp/bin/pnpm" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+  printf '%s\n' "${pnpm_version}"
+  exit 0
+fi
+exit 0
+EOF
+
+cat >"$tmp/bin/rustc" <<EOF
+#!/bin/sh
+printf 'rustc ${rust_version} (test)\n'
+EOF
+
+cat >"$tmp/bin/rustup" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+
+cat >"$tmp/bin/rustfmt" <<'EOF'
+#!/bin/sh
+printf 'rustfmt 1.0.0-test\n'
+EOF
+
+# install-cloud prepends /usr/local/bin and $HOME/.cargo/bin. Keep stubs ahead of
+# any accidental host tools by also installing them under the fake HOME cargo bin.
+for stub in shk cargo pnpm rustc rustup rustfmt; do
+  cp "$tmp/bin/$stub" "$tmp/home/.cargo/bin/$stub"
+  chmod +x "$tmp/bin/$stub" "$tmp/home/.cargo/bin/$stub"
+done
+
+# Present so the Linux branch runs SHK_LINUX_DEPS_SCRIPT exactly once.
+cat >"$tmp/bin/apt-get" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$tmp/bin/apt-get"
 
 cat >"$tmp/deps.sh" <<'EOF'
 #!/bin/sh
@@ -41,19 +102,27 @@ printf 'toolchain %s\n' "$1" >>"$ORDER"
 EOF
 chmod +x "$tmp/deps.sh" "$tmp/toolchain.sh"
 
-# --- Linux path: follow-ups run once; install-shk best-effort follow-ups skipped ---
-ORDER="$tmp/order-linux"
-: >"$ORDER"
-export ORDER
-set +e
-stdout="$(
-  PATH="$tmp/bin:$PATH" \
+# PATH for Linux / ensure-cloud-toolchain / install-shk cases: stubs + core only.
+hermetic_path="$tmp/bin:$core"
+export HOME="$tmp/home"
+
+run_cloud() {
+  ORDER="$1"
+  : >"$ORDER"
+  export ORDER
+  PATH="$hermetic_path" \
+    HOME="$tmp/home" \
     SHK_CLI_UNMANAGED_INSTALL="$tmp/bin" \
     SHK_LINUX_DEPS_SCRIPT="$tmp/deps.sh" \
     SHK_TOOLCHAIN_SCRIPT="$tmp/toolchain.sh" \
     SHK_CLOUD_SKIP_COMPILE=1 \
-    bash "$install_cloud" 2>"$tmp/stderr-linux"
-)"
+    bash "$install_cloud"
+}
+
+# --- Linux path: follow-ups run once; install-shk best-effort follow-ups skipped ---
+ORDER="$tmp/order-linux"
+set +e
+stdout="$(run_cloud "$ORDER" 2>"$tmp/stderr-linux")"
 status=$?
 set -e
 [ "$status" -eq 0 ] || fail "Linux cloud install failed (exit $status): $(cat "$tmp/stderr-linux")"
@@ -64,18 +133,11 @@ echo "ok: Linux cloud install runs required follow-ups once"
 
 # --- Idempotency: a second run still succeeds and still runs follow-ups once each ---
 ORDER="$tmp/order-linux-2"
-: >"$ORDER"
-export ORDER
 set +e
-PATH="$tmp/bin:$PATH" \
-  SHK_CLI_UNMANAGED_INSTALL="$tmp/bin" \
-  SHK_LINUX_DEPS_SCRIPT="$tmp/deps.sh" \
-  SHK_TOOLCHAIN_SCRIPT="$tmp/toolchain.sh" \
-  SHK_CLOUD_SKIP_COMPILE=1 \
-  bash "$install_cloud" >"$tmp/out-linux-2" 2>"$tmp/stderr-linux-2"
+run_cloud "$ORDER" >"$tmp/out-linux-2" 2>"$tmp/stderr-linux-2"
 status=$?
 set -e
-[ "$status" -eq 0 ] || fail "second Linux cloud install failed (exit $status)"
+[ "$status" -eq 0 ] || fail "second Linux cloud install failed (exit $status): $(cat "$tmp/stderr-linux-2")"
 grep -c '^deps desktop$' "$ORDER" | grep -qx 1 || fail "second run deps count: $(cat "$ORDER")"
 grep -c "^toolchain ${ROOT}$" "$ORDER" | grep -qx 1 || fail "second run toolchain count: $(cat "$ORDER")"
 echo "ok: Linux cloud install is idempotent"
@@ -119,40 +181,19 @@ esac
 EOF
 chmod +x "$tmp/brewbin/uname" "$tmp/brewbin/brew"
 
+# Hide host apt-get; Darwin uname must win over core/uname.
+printf '%s\n' '#!/bin/sh' 'exit 127' >"$tmp/brewbin/apt-get"
+chmod +x "$tmp/brewbin/apt-get"
+rm -f "$tmp/brewbin/xz"
+
 ORDER="$tmp/order-darwin"
 : >"$ORDER"
 export ORDER
 export BREW_BIN="$tmp/brewbin"
-# Build a PATH without the host xz (/bin/xz and /usr/bin/xz on Linux CI).
-core="$tmp/core"
-mkdir -p "$core"
-for tool in bash sh sed head grep cat chmod mkdir tr cut env mktemp rm id dirname; do
-  src="$(command -v "$tool" || true)"
-  [ -n "$src" ] || fail "missing host tool for Darwin PATH: $tool"
-  ln -sf "$src" "$core/$tool"
-done
 darwin_path="$tmp/brewbin:$tmp/bin:$core"
-printf '%s\n' '#!/bin/sh' 'exit 127' >"$tmp/brewbin/apt-get"
-cat >"$tmp/bin/cargo" <<'EOF'
-#!/bin/sh
-if [ "${1:-}" = "--version" ]; then
-  printf 'cargo 1.94.1 (test)\n'
-  exit 0
-fi
-exit 0
-EOF
-cat >"$tmp/bin/pnpm" <<'EOF'
-#!/bin/sh
-if [ "${1:-}" = "--version" ]; then
-  printf '%s\n' "${FAKE_PNPM_VERSION:-11.1.3}"
-  exit 0
-fi
-exit 0
-EOF
-chmod +x "$tmp/bin/cargo" "$tmp/bin/pnpm" "$tmp/brewbin/apt-get"
-rm -f "$tmp/brewbin/xz"
 set +e
 PATH="$darwin_path" \
+  HOME="$tmp/home" \
   SHK_CLI_UNMANAGED_INSTALL="$tmp/bin" \
   SHK_LINUX_DEPS_SCRIPT="$tmp/deps.sh" \
   SHK_TOOLCHAIN_SCRIPT="$tmp/toolchain.sh" \
@@ -173,9 +214,10 @@ echo "ok: Darwin cloud install installs xz via Homebrew and skips apt deps"
 bad_root="$tmp/bad-root"
 mkdir -p "$bad_root/apps/shk-desktop"
 printf 'rust-version = "not-a-version"\n' >"$bad_root/Cargo.toml"
-printf '{\n  "packageManager": "pnpm@11.1.3"\n}\n' >"$bad_root/apps/shk-desktop/package.json"
+printf '{\n  "packageManager": "pnpm@%s"\n}\n' "$pnpm_version" >"$bad_root/apps/shk-desktop/package.json"
 set +e
-bash "$toolchain" "$bad_root" >"$tmp/bad-rust.out" 2>"$tmp/bad-rust.err"
+PATH="$hermetic_path" HOME="$tmp/home" \
+  bash "$toolchain" "$bad_root" >"$tmp/bad-rust.out" 2>"$tmp/bad-rust.err"
 bad_rust_status=$?
 set -e
 [ "$bad_rust_status" -ne 0 ] || fail "invalid rust-version should fail ensure-cloud-toolchain"
@@ -186,7 +228,8 @@ mkdir -p "$good_rust_bad_pnpm/apps/shk-desktop"
 printf 'rust-version = "%s"\n' "$rust_version" >"$good_rust_bad_pnpm/Cargo.toml"
 printf '{\n  "packageManager": "pnpm@bad"\n}\n' >"$good_rust_bad_pnpm/apps/shk-desktop/package.json"
 set +e
-bash "$toolchain" "$good_rust_bad_pnpm" >"$tmp/bad-pnpm.out" 2>"$tmp/bad-pnpm.err"
+PATH="$hermetic_path" HOME="$tmp/home" \
+  bash "$toolchain" "$good_rust_bad_pnpm" >"$tmp/bad-pnpm.out" 2>"$tmp/bad-pnpm.err"
 bad_pnpm_status=$?
 set -e
 [ "$bad_pnpm_status" -ne 0 ] || fail "invalid pnpm version should fail ensure-cloud-toolchain"
@@ -198,14 +241,16 @@ ORDER="$tmp/order-skip"
 : >"$ORDER"
 export ORDER
 set +e
-SHK_CLI_UNMANAGED_INSTALL="$tmp/bin" \
+PATH="$hermetic_path" \
+  HOME="$tmp/home" \
+  SHK_CLI_UNMANAGED_INSTALL="$tmp/bin" \
   SHK_LINUX_DEPS_SCRIPT="$tmp/deps.sh" \
   SHK_TOOLCHAIN_SCRIPT="$tmp/toolchain.sh" \
   SHK_SKIP_CLOUD_FOLLOWUPS=1 \
   bash "$install_shk" >"$tmp/out-skip" 2>"$tmp/stderr-skip"
 skip_status=$?
 set -e
-[ "$skip_status" -eq 0 ] || fail "SHK_SKIP_CLOUD_FOLLOWUPS install-shk failed"
+[ "$skip_status" -eq 0 ] || fail "SHK_SKIP_CLOUD_FOLLOWUPS install-shk failed: $(cat "$tmp/stderr-skip")"
 [ ! -s "$ORDER" ] || fail "follow-ups ran despite SHK_SKIP_CLOUD_FOLLOWUPS: $(cat "$ORDER")"
 echo "ok: SHK_SKIP_CLOUD_FOLLOWUPS skips install-shk follow-ups"
 
