@@ -33,6 +33,33 @@ fn shk_cmd() -> Command {
     cmd
 }
 
+/// `tempfile` names are `.tmp` plus six random alphanumeric characters. Those
+/// characters can spell a secret-file marker, and a blocking pre-hook then
+/// denies the path as `secret_file_access` before content scanning. Retry
+/// until the generated directory's own name is not a secret path. Only the
+/// leaf name is checked, so an unrelated `TMPDIR` or checkout path cannot
+/// fail the test. The check uses `path_is_secret_file`, the same matcher the
+/// action guard runs.
+fn hook_tempdir() -> tempfile::TempDir {
+    hook_tempdir_in(&std::env::temp_dir())
+}
+
+fn hook_tempdir_in(parent: &Path) -> tempfile::TempDir {
+    for _ in 0..128 {
+        let dir = tempfile::tempdir_in(parent).expect("tempdir");
+        let name = dir
+            .path()
+            .file_name()
+            .expect("temp dir name")
+            .to_string_lossy();
+        let sample = format!("fixture-root/{name}/notes.txt");
+        if !shk_integrations::path_is_secret_file(&sample) {
+            return dir;
+        }
+    }
+    panic!("could not allocate a temp dir whose name avoids secret-file paths");
+}
+
 fn git_cmd() -> Command {
     let mut cmd = Command::new("git");
     isolate_git_config(&mut cmd);
@@ -488,7 +515,7 @@ fn scan_artifacts_checks_gitignored_build_output() {
 
 #[test]
 fn scan_target_excluded_fails_only_at_info_and_hooks_still_scan_contents() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = hook_tempdir();
     init_git_repo(tmp.path());
     std::fs::write(tmp.path().join(".gitignore"), "dist/\n").expect("gitignore");
     std::fs::create_dir(tmp.path().join("dist")).expect("mkdir");
@@ -2824,8 +2851,10 @@ fn hooks_install_ai_codex_includes_permission_request() {
 fn hook_mode_cursor_blocks_with_exit_2() {
     use std::io::Write;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = tempfile::tempdir_in(&root).unwrap();
-    let fixture = dir.path().join("hook-secret.txt");
+    let dir = hook_tempdir_in(&root);
+    // Neutral filename so the action guard (path-based) does not intercept and
+    // the content-scan path is exercised instead.
+    let fixture = dir.path().join("hook-fixture.txt");
     // not real credential: synthetic detector fixture value only
     std::fs::write(&fixture, "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789\n").unwrap();
     let fixture = std::fs::canonicalize(fixture).unwrap();
@@ -3637,7 +3666,7 @@ fn hook_mode_blocking_pre_hook_internal_errors_fail_closed() {
 fn hook_mode_internal_error_keeps_paths_out_of_stdout_and_stderr() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hook_tempdir();
     let file = dir.path().join("unreadable-notes.txt");
     std::fs::write(&file, "plain text\n").unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -3740,13 +3769,13 @@ fn hook_mode_audit_and_post_hooks_never_block_on_internal_errors() {
 fn hook_mode_ignores_invalid_policy_from_untrusted_payload_path() {
     use std::io::Write;
 
-    let trusted = tempfile::tempdir().unwrap();
+    let trusted = hook_tempdir();
     std::fs::write(
         trusted.path().join("shk.toml"),
         "[action_guard]\nenabled = true\n",
     )
     .unwrap();
-    let untrusted = tempfile::tempdir().unwrap();
+    let untrusted = hook_tempdir();
     std::fs::write(
         untrusted.path().join("shk.toml"),
         "[action_guard]\nenabled = definitely-not-a-boolean\n",
@@ -3787,7 +3816,7 @@ fn hook_mode_outside_repo_cwd_keeps_default_guard_for_payload_path_repo() {
     use std::io::Write;
     // The repository containing the hook target file, with a policy that
     // allows writing password-like test sources.
-    let repo = tempfile::tempdir().unwrap();
+    let repo = hook_tempdir();
     init_git_repo(repo.path());
     std::fs::write(
         repo.path().join("shk.toml"),
@@ -3801,7 +3830,7 @@ allow = ["Write(*/tests/*.rs)"]
     let target = repo.path().join("tests/onepassword_op.rs");
 
     // The hook process starts outside the repository.
-    let outside_cwd = tempfile::tempdir().unwrap();
+    let outside_cwd = hook_tempdir();
     let stdin = serde_json::to_string(&serde_json::json!({
         "hook_event_name": "PreToolUse",
         "tool_name": "Write",
@@ -3878,14 +3907,14 @@ allow = ["Write(*/tests/*.rs)"]
 fn hook_mode_payload_target_cannot_replace_content_scan_policy_or_audit_root() {
     use std::io::Write;
 
-    let decoy_repo = tempfile::tempdir().unwrap();
+    let decoy_repo = hook_tempdir();
     init_git_repo(decoy_repo.path());
     std::fs::write(
         decoy_repo.path().join("shk.toml"),
         "[rules]\nsecrets = false\npii = false\nenv = false\nai_context = false\n",
     )
     .unwrap();
-    let outside_cwd = tempfile::tempdir().unwrap();
+    let outside_cwd = hook_tempdir();
     let target = decoy_repo.path().join("notes.txt");
     let stdin = serde_json::json!({
         "hook_event_name": "PreToolUse",
@@ -4081,15 +4110,16 @@ fn hook_mode_claude_edit_scans_the_edited_file() {
 fn hook_mode_scans_a_read_file_outside_repo_root() {
     use std::io::Write;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let outside = tempfile::NamedTempFile::new().unwrap();
+    let outside = hook_tempdir();
+    let outside_file = outside.path().join("notes.txt");
     // not real credential: synthetic detector fixture value only
     std::fs::write(
-        outside.path(),
+        &outside_file,
         "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789\n",
     )
     .unwrap();
     let stdin = serde_json::to_string(&serde_json::json!({
-        "file_path": outside.path().to_str().unwrap(),
+        "file_path": outside_file.to_str().unwrap(),
     }))
     .unwrap();
     let out = shk_cmd()
@@ -4119,7 +4149,7 @@ fn hook_mode_scans_a_read_file_outside_repo_root() {
 #[test]
 fn hook_mode_path_allowlist_covers_a_read_file_outside_the_repo() {
     use std::io::Write;
-    let outside = tempfile::tempdir().unwrap();
+    let outside = hook_tempdir();
     let file = outside.path().join("notes.txt");
     std::fs::write(&file, format!("key={MEDIUM_SCAN_FIXTURE_KEY}\n")).unwrap();
     // The path as policy sees it: canonical, with forward slashes.
@@ -4138,7 +4168,7 @@ fn hook_mode_path_allowlist_covers_a_read_file_outside_the_repo() {
     })
     .to_string();
     let exit_code = |policy: &str| {
-        let repo = tempfile::tempdir().unwrap();
+        let repo = hook_tempdir();
         init_git_repo(repo.path());
         std::fs::write(repo.path().join("shk.toml"), policy).unwrap();
         let out = shk_cmd()
@@ -4229,7 +4259,7 @@ fn hook_mode_audit_creates_audit_log_in_isolated_tmp() {
 #[test]
 fn hook_mode_log_blocked_writes_metadata_on_block() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hook_tempdir();
     let repo = dir.path();
     std::fs::write(repo.join("shk.toml"), "").unwrap();
     let fpath = repo.join("x.txt");
@@ -4288,7 +4318,7 @@ fn hook_mode_log_blocked_writes_metadata_on_block() {
 #[test]
 fn hook_mode_log_blocked_append_failure_still_blocks() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hook_tempdir();
     let repo = dir.path();
     std::fs::write(repo.join("shk.toml"), "").unwrap();
     std::fs::write(repo.join(".shk"), "not a directory").unwrap();
@@ -4427,7 +4457,7 @@ fn nested_claude_worktree(project: &Path) -> PathBuf {
 
 #[test]
 fn hook_mode_matches_project_path_allowlist_inside_a_linked_worktree() {
-    let project = tempfile::tempdir().unwrap();
+    let project = hook_tempdir();
     init_git_repo(project.path());
     std::fs::write(
         project.path().join("shk.toml"),
@@ -4649,7 +4679,7 @@ fn hooks_install_ai_log_blocked_injects_flag() {
 #[test]
 fn hook_mode_block_without_log_blocked_skips_audit_log() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hook_tempdir();
     let repo = dir.path();
     std::fs::write(repo.join("shk.toml"), "").unwrap();
     let fpath = repo.join("x.txt");
@@ -4685,7 +4715,7 @@ fn hook_mode_block_without_log_blocked_skips_audit_log() {
 #[test]
 fn hook_mode_log_blocked_requires_policy() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hook_tempdir();
     let repo = dir.path();
     let fpath = repo.join("x.txt");
     std::fs::write(&fpath, "hello\n").unwrap();
@@ -4760,7 +4790,7 @@ fn hook_mode_log_blocked_user_prompt_writes_log() {
 #[test]
 fn hook_mode_log_blocked_appends_multiple_entries() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hook_tempdir();
     let repo = dir.path();
     std::fs::write(repo.join("shk.toml"), "").unwrap();
     let fpath = repo.join("x.txt");
@@ -4860,7 +4890,7 @@ fn audit_reports_empty_log_helpfully() {
 #[test]
 fn audit_json_reports_blocked_metadata() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hook_tempdir();
     let repo = dir.path();
     std::fs::write(repo.join("shk.toml"), "").unwrap();
     let fpath = repo.join("x.txt");
@@ -4911,7 +4941,7 @@ fn audit_json_reports_blocked_metadata() {
 #[test]
 fn audit_from_git_subdir_reads_repo_root_log() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hook_tempdir();
     let repo = dir.path();
     init_git_repo(repo);
     std::fs::write(repo.join("shk.toml"), "").unwrap();
@@ -7341,7 +7371,7 @@ fn hooks_install_ai_windsurf_writes_cascade_hooks_and_is_idempotent() {
 fn hook_mode_windsurf_blocks_with_exit_2_and_stderr() {
     use std::io::Write;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = tempfile::tempdir_in(&root).unwrap();
+    let dir = hook_tempdir_in(&root);
     // Neutral filename so the action guard (path-based) does not intercept and
     // the content-scan path is exercised instead.
     let fixture = dir.path().join("hook-fixture.txt");
@@ -7554,7 +7584,9 @@ fn hooks_install_ai_grok_fail_closed_flags_gate_the_blocking_events() {
 fn hook_mode_grok_denies_pre_tool_use_and_blocks_user_prompt() {
     use std::io::Write;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = tempfile::tempdir_in(&root).unwrap();
+    let dir = hook_tempdir_in(&root);
+    // Neutral filename so the action guard (path-based) does not intercept and
+    // the content-scan path is exercised instead.
     let fixture = dir.path().join("hook-fixture.txt");
     // not real credential: synthetic detector fixture value only
     std::fs::write(&fixture, "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789\n").unwrap();
@@ -7609,6 +7641,59 @@ fn hook_mode_grok_denies_pre_tool_use_and_blocks_user_prompt() {
     let prompt_stdout: serde_json::Value =
         serde_json::from_slice(&prompt_out.stdout).expect("prompt stdout json");
     assert_eq!(prompt_stdout["decision"], "block");
+}
+
+#[test]
+fn hook_tempdir_avoids_secret_file_paths() {
+    for _ in 0..32 {
+        let dir = hook_tempdir();
+        let name = dir
+            .path()
+            .file_name()
+            .expect("temp dir name")
+            .to_string_lossy();
+        let sample = format!("fixture-root/{name}/notes.txt");
+        assert!(
+            !shk_integrations::path_is_secret_file(&sample),
+            "temp dir name {name} is a secret-file path"
+        );
+    }
+}
+
+#[test]
+fn hook_mode_grok_still_denies_a_secret_marker_directory_before_content_scan() {
+    use std::io::Write;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let parent = hook_tempdir_in(&root);
+    // The directory name contains a secret-file marker on purpose: the guard
+    // must still deny the read before content scanning.
+    let dir = parent.path().join("fixture-keydir");
+    std::fs::create_dir(&dir).unwrap();
+    let fixture = dir.join("hook-fixture.txt");
+    // not real credential: synthetic detector fixture value only
+    std::fs::write(&fixture, "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789\n").unwrap();
+    let fixture = std::fs::canonicalize(fixture).unwrap();
+    let pre = serde_json::json!({
+        "hookEventName": "pre_tool_use",
+        "toolName": "read_file",
+        "toolInput": { "path": fixture }
+    })
+    .to_string();
+    let pre_out = shk_cmd()
+        .args(["scan", ".", "--hook-mode", "grok"])
+        .current_dir(&root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child.stdin.as_mut().unwrap().write_all(pre.as_bytes())?;
+            child.wait_with_output()
+        })
+        .expect("grok pre hook");
+    assert_eq!(pre_out.status.code(), Some(2), "{pre_out:?}");
+    let stderr = String::from_utf8_lossy(&pre_out.stderr);
+    assert!(stderr.contains("secret_file_access"), "stderr={stderr}");
 }
 
 #[test]
@@ -8580,7 +8665,7 @@ fn opencode_install_rejects_symlinked_plugin_and_parent() {
 #[test]
 fn hook_mode_opencode_denies_pre_tool_use_and_blocks_user_prompt() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = tempfile::tempdir_in(&root).unwrap();
+    let dir = hook_tempdir_in(&root);
     let secret = opencode_fixture_secret();
     let fixture = dir.path().join("hook-fixture.txt");
     std::fs::write(&fixture, format!("{secret}\n")).unwrap();
@@ -8910,7 +8995,7 @@ fn scan_includes_tracked_files_matched_by_gitignore() {
 
 #[test]
 fn hook_payload_cannot_suppress_its_own_findings() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hook_tempdir();
     init_plain_repo(dir.path());
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     for marker in ["# shk-ignore", "// shk-ignore"] {
@@ -9123,7 +9208,7 @@ fn codex_patch_context_keeps_the_files_inline_ignores() {
 
 #[test]
 fn hook_read_scans_files_a_binary_check_would_skip() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hook_tempdir();
     init_plain_repo(dir.path());
     std::fs::write(dir.path().join("shk.toml"), "").unwrap();
     let line = format!("key={REVIEW_FIXTURE_KEY}\n");
@@ -9173,7 +9258,7 @@ fn hook_read_scans_files_a_binary_check_would_skip() {
 #[cfg(unix)]
 #[test]
 fn hook_read_follows_a_symlink_out_of_the_repository() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hook_tempdir();
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     init_plain_repo(&repo);

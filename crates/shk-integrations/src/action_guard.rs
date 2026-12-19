@@ -12675,6 +12675,15 @@ fn is_bare_secret_data_file(lower: &str) -> bool {
             .any(|marker| stem.contains(marker) || extension == *marker)
 }
 
+/// Whether the action guard treats `path` as a sensitive file.
+///
+/// CLI integration tests call this so a generated fixture directory name
+/// cannot trip `secret_file_access` before content scanning. Production
+/// matching is unchanged: this is the same check the guard already runs.
+pub fn path_is_secret_file(path: &str) -> bool {
+    is_secret_path(path)
+}
+
 fn is_secret_path(raw: &str) -> bool {
     // This runs for every argument of a file-reading command, nearly all of
     // which hold no marker: rule those out without allocating.
@@ -12773,6 +12782,31 @@ fn contains_any(hay: &str, needles: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `tempfile` names can spell a secret-file marker. Tests that expect a
+    /// path to be allowed retry until the generated directory's own name is
+    /// not a secret path. The parent path is not judged: a developer's
+    /// `TMPDIR` or checkout directory is outside the test's control.
+    fn guard_tempdir() -> tempfile::TempDir {
+        guard_tempdir_in(&std::env::temp_dir())
+    }
+
+    fn guard_tempdir_in(parent: &std::path::Path) -> tempfile::TempDir {
+        for _ in 0..128 {
+            let dir = tempfile::tempdir_in(parent).expect("tempdir");
+            let name = dir
+                .path()
+                .file_name()
+                .expect("temp dir name")
+                .to_string_lossy();
+            // A fixed parent keeps the real temp root out of the check.
+            let sample = format!("fixture-root/{name}/notes.txt");
+            if !path_is_secret_file(&sample) {
+                return dir;
+            }
+        }
+        panic!("could not allocate a temp dir whose name avoids secret-file paths");
+    }
 
     #[test]
     fn payload_path_hints_prioritize_primary_target_keys() {
@@ -15604,7 +15638,7 @@ mod tests {
                 "tool_input": { "file_path": path }
             })
         };
-        let dir = tempfile::tempdir().unwrap();
+        let dir = guard_tempdir();
         let schema_dir = dir.path().join(".env.schema");
         std::fs::create_dir(&schema_dir).unwrap();
         assert_eq!(
@@ -15614,7 +15648,7 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let schema_root = tempfile::tempdir().unwrap();
+            let schema_root = guard_tempdir();
             let nested = schema_root.path().join("nested");
             std::fs::create_dir(&nested).unwrap();
             let real = nested.join(".env.schema");
@@ -15627,7 +15661,7 @@ mod tests {
                 "symlink to a schema"
             );
 
-            let secret_root = tempfile::tempdir().unwrap();
+            let secret_root = guard_tempdir();
             let secret = secret_root.path().join(".env");
             std::fs::write(&secret, "DB_PASSWORD=correct-horse-battery-staple\n").unwrap();
             let disguised = secret_root.path().join(".env.schema");
@@ -15647,7 +15681,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dotenv_schema_disguise_is_found_whatever_the_case_or_the_base() {
-        let project = tempfile::tempdir().unwrap();
+        let project = guard_tempdir();
         let root = project.path();
         let read = |path: &str| {
             serde_json::json!({ "tool_name": "Read", "tool_input": { "file_path": path } })
@@ -15716,7 +15750,7 @@ mod tests {
         // under a fixed name rather than wherever `TMPDIR` points.
         let scratch = std::path::Path::new("/tmp/shk-schema-lookup");
         std::fs::create_dir_all(scratch).unwrap();
-        let project = tempfile::tempdir_in(scratch).unwrap();
+        let project = guard_tempdir_in(scratch);
         let root = project.path();
         let category = |stdin: &str| {
             detect_dangerous_action_in(stdin, &ActionGuardConfig::default(), root)
@@ -16013,7 +16047,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn dotenv_schema_disguise_is_found_however_the_directory_is_spelled() {
-        let project = tempfile::tempdir().unwrap();
+        let project = guard_tempdir();
         let root = project.path();
         let category = |command: &str| {
             detect_dangerous_action_in(&bash_payload(command), &ActionGuardConfig::default(), root)
@@ -16279,7 +16313,7 @@ mod tests {
 
     #[test]
     fn dotenv_schema_behind_a_home_directory_that_is_not_known_is_not_exempt() {
-        let project = tempfile::tempdir().unwrap();
+        let project = guard_tempdir();
         let root = project.path();
         std::fs::write(root.join(".env.schema"), "APP_ENV=development\n").unwrap();
         let category = |command: &str, home_is_known: bool| {
@@ -16321,7 +16355,7 @@ mod tests {
     #[cfg(unix)]
     fn dotenv_schema_behind_a_directory_that_cannot_be_listed_is_not_exempt() {
         use std::os::unix::fs::PermissionsExt;
-        let project = tempfile::tempdir().unwrap();
+        let project = guard_tempdir();
         let root = project.path();
         let locked = root.join("locked");
         std::fs::create_dir_all(locked.join("Proj")).unwrap();
