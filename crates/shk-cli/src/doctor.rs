@@ -1373,6 +1373,92 @@ fn print_workflow_status(statuses: &[workflow_hardening::WorkflowFileStatus]) {
     );
 }
 
+/// `[hooks] mask_tool_output` and what each tool with shk-managed hooks can
+/// do with it.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolOutputMaskStatus {
+    enabled: bool,
+    min_severity: String,
+    block_threshold: String,
+    /// `[mask] min_severity` is at or above the blocking threshold, so a file
+    /// read is either blocked or passed unmasked.
+    no_mask_range: bool,
+    tools: Vec<ToolOutputMaskTool>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolOutputMaskTool {
+    tool: &'static str,
+    /// The tool lets a post hook replace tool output, so shk masks it.
+    masks_output: bool,
+}
+
+impl ToolOutputMaskStatus {
+    fn warning_count(&self) -> usize {
+        usize::from(self.enabled && self.no_mask_range)
+    }
+}
+
+fn collect_tool_output_mask_status(root: &Path, policy: &Policy) -> ToolOutputMaskStatus {
+    let block = policy.scan_fail_on();
+    let min = policy.mask_min_severity().ok();
+    let tools = AiTool::all()
+        .iter()
+        .copied()
+        .filter(|tool| {
+            crate::hooks::resolve_ai_config_path(*tool, root, false)
+                .ok()
+                .and_then(|path| fs::read_to_string(path).ok())
+                .is_some_and(|content| crate::hooks::has_managed_hooks(*tool, &content))
+        })
+        .map(|tool| ToolOutputMaskTool {
+            tool: tool.kebab_str(),
+            masks_output: crate::hook_mask::tool_can_replace_output(tool),
+        })
+        .collect();
+    ToolOutputMaskStatus {
+        enabled: policy.hooks.mask_tool_output,
+        min_severity: policy.mask.min_severity.clone(),
+        block_threshold: block.as_str().to_string(),
+        no_mask_range: min.is_some_and(|min| min.meets_threshold(block)),
+        tools,
+    }
+}
+
+const TOOL_OUTPUT_NO_MASK_RANGE_WARNING: &str = "`[mask] min_severity` is at or above the blocking threshold (`[thresholds] scan_fail_on`), so a file read is either blocked or passed unmasked; lower `min_severity` to mask values below the threshold";
+
+fn print_tool_output_mask_status(status: &ToolOutputMaskStatus, claude: &ClaudePermissionsStatus) {
+    println!(
+        "Tool output masking ([hooks] mask_tool_output, supported by this shk): {}",
+        if status.enabled { "on" } else { "off" }
+    );
+    if !status.enabled {
+        return;
+    }
+    println!(
+        "  masks values at {} and above; blocks file reads at {} and above",
+        status.min_severity, status.block_threshold
+    );
+    for tool in &status.tools {
+        let state = if tool.masks_output {
+            "masks tool output"
+        } else {
+            "warning only (this tool cannot replace tool output)"
+        };
+        println!("  {}: {state}", tool.tool);
+        if tool.tool == AiTool::ClaudeCode.kebab_str() && !claude.post_tool_matcher_ok {
+            println!(
+                "    warning: the managed PostToolUse matcher is out of date, so what Read returns is not masked; rerun `shk hooks install-ai --tool claude-code`"
+            );
+        }
+    }
+    if status.no_mask_range {
+        println!("  warning: {TOOL_OUTPUT_NO_MASK_RANGE_WARNING}");
+    }
+}
+
 struct DoctorReport {
     hook_ok: bool,
     ai_managed: bool,
@@ -1387,6 +1473,7 @@ struct DoctorReport {
     secret_store: SecretStoreDoctorStatus,
     opencode_plugin_drift: Option<String>,
     grok_project_root_drift: Option<&'static str>,
+    tool_output_mask: ToolOutputMaskStatus,
     warning_count: usize,
 }
 
@@ -1405,6 +1492,7 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
     let secret_store = collect_secret_store_doctor_status(&policy);
     let opencode_plugin_drift = crate::hooks::opencode_plugin_drift(root);
     let grok_project_root_drift = crate::hooks::grok_project_root_drift(root);
+    let tool_output_mask = collect_tool_output_mask_status(root, &policy);
     let warning_count = doctor_warning_count(DoctorWarningInputs {
         hook_ok,
         ai_managed,
@@ -1419,6 +1507,7 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
         secret_store: &secret_store,
         opencode_plugin_drift: opencode_plugin_drift.as_deref(),
         grok_project_root_drift,
+        tool_output_mask: &tool_output_mask,
     });
     Ok(DoctorReport {
         hook_ok,
@@ -1434,6 +1523,7 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
         secret_store,
         opencode_plugin_drift,
         grok_project_root_drift,
+        tool_output_mask,
         warning_count,
     })
 }
@@ -1458,7 +1548,7 @@ pub fn run_all(root: &Path, json: bool, strict: bool) -> Result<()> {
     };
     let warning_count = report.warning_count;
     if json {
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "ok": warning_count == 0,
             "strict": strict,
             "warningCount": warning_count,
@@ -1513,6 +1603,7 @@ pub fn run_all(root: &Path, json: bool, strict: bool) -> Result<()> {
                 "ok": report.npm.ok(),
             },
         });
+        v["toolOutputMask"] = serde_json::to_value(&report.tool_output_mask)?;
         println!("{}", serde_json::to_string_pretty(&v)?);
         return finish_doctor(strict, warning_count);
     }
@@ -1555,6 +1646,8 @@ pub fn run_all(root: &Path, json: bool, strict: bool) -> Result<()> {
     print_claude_permissions_status(&report.claude);
     print_codex_config_snapshot(&report.codex);
     println!();
+    print_tool_output_mask_status(&report.tool_output_mask, &report.claude);
+    println!();
     print_secret_store_doctor_summary(&report.secret_store);
     print_env_file_statuses(&report.env_files);
     print_env_schema_status(report.env_schema.as_ref());
@@ -1588,6 +1681,7 @@ struct DoctorWarningInputs<'a> {
     secret_store: &'a SecretStoreDoctorStatus,
     opencode_plugin_drift: Option<&'a str>,
     grok_project_root_drift: Option<&'static str>,
+    tool_output_mask: &'a ToolOutputMaskStatus,
 }
 
 fn doctor_warning_count(inputs: DoctorWarningInputs<'_>) -> usize {
@@ -1615,6 +1709,7 @@ fn doctor_warning_count(inputs: DoctorWarningInputs<'_>) -> usize {
     warnings += inputs.secret_store.warning_count;
     warnings += usize::from(inputs.opencode_plugin_drift.is_some());
     warnings += usize::from(inputs.grok_project_root_drift.is_some());
+    warnings += inputs.tool_output_mask.warning_count();
     warnings
 }
 

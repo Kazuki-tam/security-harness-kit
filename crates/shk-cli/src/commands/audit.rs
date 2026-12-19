@@ -744,6 +744,7 @@ mod tests {
             REASON_ACTION_GUARD,
             crate::hook_audit_log::REASON_POLICY_ERROR,
             crate::hook_audit_log::REASON_PAYLOAD_TOO_LARGE,
+            crate::hook_audit_log::REASON_REDACTION_MARKER_WRITE,
         ] {
             let row = to_recent_row(
                 &entry(serde_json::json!({

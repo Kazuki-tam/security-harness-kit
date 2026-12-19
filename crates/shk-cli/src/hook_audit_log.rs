@@ -16,6 +16,7 @@ pub const REASON_FINDING_THRESHOLD: &str = "finding_threshold";
 pub const REASON_ACTION_GUARD: &str = "action_guard";
 pub const REASON_POLICY_ERROR: &str = "policy_error";
 pub const REASON_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
+pub const REASON_REDACTION_MARKER_WRITE: &str = "redaction_marker_write";
 
 pub fn hook_phase_name(event: HookEvent) -> &'static str {
     match event {
@@ -138,7 +139,24 @@ pub fn append_audit_hook(
     display_path: &str,
     res: &ScanResult,
 ) -> Result<()> {
-    let payload = audit_hook_payload(tool, event, display_path, res);
+    append_audit_hook_with(repo_root, tool, event, display_path, res, None)
+}
+
+/// Like [`append_audit_hook`], with metadata fields merged into the entry
+/// (the outcome of masking a post hook's tool output: counts and an outcome
+/// name, never a value).
+pub fn append_audit_hook_with(
+    repo_root: &Path,
+    tool: AiTool,
+    event: HookEvent,
+    display_path: &str,
+    res: &ScanResult,
+    extra: Option<serde_json::Value>,
+) -> Result<()> {
+    let mut payload = audit_hook_payload(tool, event, display_path, res);
+    if let (Some(serde_json::Value::Object(extra)), Some(map)) = (extra, payload.as_object_mut()) {
+        map.extend(extra);
+    }
     audit_log::append_line(repo_root, payload)?;
     let max_sev = res.max_severity().map(|s| s.as_str());
     eprintln!(
@@ -185,6 +203,20 @@ pub fn append_blocked_policy_error(repo_root: &Path, tool: AiTool, event: HookEv
         event,
         REASON_POLICY_ERROR,
         "invalid policy",
+    )
+}
+
+pub fn append_blocked_redaction_marker_write(
+    repo_root: &Path,
+    tool: AiTool,
+    event: HookEvent,
+) -> Result<()> {
+    append_blocked_reason(
+        repo_root,
+        tool,
+        event,
+        REASON_REDACTION_MARKER_WRITE,
+        "redaction marker written back",
     )
 }
 

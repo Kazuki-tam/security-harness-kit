@@ -34,8 +34,11 @@ const GROK_PROJECT_DIR_ARG: &str = r#""${GROK_WORKSPACE_ROOT:-${CLAUDE_PROJECT_D
 pub(crate) const CLAUDE_PRE_TOOL_USE_MATCHER: &str =
     "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Grep|Glob|WebFetch|WebSearch|Agent|Task|mcp__.*";
 /// `Grep` is here because its output is file content that no pre hook sees.
+/// `Read` is here so `[hooks] mask_tool_output` can mask what a read returns;
+/// without that setting its post hook reports nothing, as the pre hook has
+/// already judged the file.
 pub(crate) const CLAUDE_POST_TOOL_USE_MATCHER: &str =
-    "WebFetch|WebSearch|Bash|Grep|mcp__.*|Skill|Agent";
+    "WebFetch|WebSearch|Bash|Grep|Read|mcp__.*|Skill|Agent";
 /// `onFailure` value on managed Claude Code handlers for events that can block.
 /// Existing installs keep what they were written with, so `shk doctor` warns
 /// when a blocking handler lacks it.
