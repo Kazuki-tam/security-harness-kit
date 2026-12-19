@@ -79,6 +79,9 @@ pub struct MaskedOutput {
     pub rules: BTreeMap<String, usize>,
     /// Part of the output was past [`MAX_MASKED_OUTPUT_BYTES`] and replaced.
     pub omitted: bool,
+    /// Numbers with a finding. A number cannot be masked and stay a number,
+    /// so it is left in place and reported.
+    pub unmasked_numbers: usize,
 }
 
 impl MaskedOutput {
@@ -94,15 +97,30 @@ impl MaskedOutput {
 
 impl Drop for MaskedOutput {
     fn drop(&mut self) {
-        zeroize_strings(&mut self.value);
+        zeroize_json(&mut self.value);
     }
 }
 
-fn zeroize_strings(value: &mut Value) {
+/// A parsed hook payload whose strings and keys are zeroized when dropped.
+pub struct ZeroizingJson(pub Value);
+
+impl Drop for ZeroizingJson {
+    fn drop(&mut self) {
+        zeroize_json(&mut self.0);
+    }
+}
+
+/// Zeroizes every string and object key in `value`.
+fn zeroize_json(value: &mut Value) {
     match value {
         Value::String(text) => text.zeroize(),
-        Value::Array(items) => items.iter_mut().for_each(zeroize_strings),
-        Value::Object(map) => map.values_mut().for_each(zeroize_strings),
+        Value::Array(items) => items.iter_mut().for_each(zeroize_json),
+        Value::Object(map) => {
+            for (mut key, mut item) in std::mem::take(map) {
+                key.zeroize();
+                zeroize_json(&mut item);
+            }
+        }
         _ => {}
     }
 }
@@ -115,29 +133,74 @@ pub fn mask_output(
     label: &str,
     inline_ignores: InlineIgnores<'_>,
 ) -> MaskedOutput {
+    let mut lengths = Vec::new();
+    text_lengths(output, &mut lengths);
+    let (full_length, spent) = full_length_limit(&mut lengths, MAX_MASKED_OUTPUT_BYTES);
     let mut walk = Walk {
         masker,
         label,
         inline_ignores,
-        budget: MAX_MASKED_OUTPUT_BYTES,
+        full_length,
+        budget: MAX_MASKED_OUTPUT_BYTES - spent,
         rules: BTreeMap::new(),
         omitted: false,
+        unmasked_numbers: 0,
     };
     let value = walk.value(output);
     MaskedOutput {
         value,
         rules: walk.rules,
         omitted: walk.omitted,
+        unmasked_numbers: walk.unmasked_numbers,
     }
+}
+
+/// The byte length of every string and object key in `value`.
+fn text_lengths(value: &Value, lengths: &mut Vec<usize>) {
+    match value {
+        Value::String(text) => lengths.push(text.len()),
+        Value::Array(items) => items.iter().for_each(|item| text_lengths(item, lengths)),
+        Value::Object(map) => {
+            for (key, item) in map {
+                lengths.push(key.len());
+                text_lengths(item, lengths);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The longest length at which every text of that length or shorter fits in
+/// `budget` together, with the bytes those texts spend. Short texts (field
+/// names, types, paths) are then always masked whole, and only the long ones
+/// share what is left of the budget and may be cut.
+fn full_length_limit(lengths: &mut [usize], budget: usize) -> (usize, usize) {
+    lengths.sort_unstable();
+    let (mut limit, mut spent, mut start) = (0, 0usize, 0);
+    while start < lengths.len() {
+        let len = lengths[start];
+        let end = start + lengths[start..].partition_point(|&other| other == len);
+        let group = len.saturating_mul(end - start);
+        if spent.saturating_add(group) > budget {
+            break;
+        }
+        spent += group;
+        limit = len;
+        start = end;
+    }
+    (limit, spent)
 }
 
 struct Walk<'m, 'a> {
     masker: &'m HookMasker,
     label: &'m str,
     inline_ignores: InlineIgnores<'a>,
+    /// Texts this long or shorter are masked whole without spending `budget`.
+    full_length: usize,
     budget: usize,
     rules: BTreeMap<String, usize>,
     omitted: bool,
+    unmasked_numbers: usize,
 }
 
 impl Walk<'_, '_> {
@@ -147,16 +210,41 @@ impl Walk<'_, '_> {
             Value::Array(items) => {
                 Value::Array(items.iter().map(|item| self.value(item)).collect())
             }
-            Value::Object(map) => Value::Object(
-                map.iter()
-                    .map(|(key, item)| (key.clone(), self.value(item)))
-                    .collect(),
-            ),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (key, item) in map {
+                    // Two keys masked to the same marker stay two entries.
+                    let mut key = self.text(key);
+                    if out.contains_key(&key) {
+                        let base = std::mem::take(&mut key);
+                        key = (2..)
+                            .map(|n| format!("{base} #{n}"))
+                            .find(|candidate| !out.contains_key(candidate))
+                            .unwrap_or_default();
+                    }
+                    let item = self.value(item);
+                    out.insert(key, item);
+                }
+                Value::Object(out)
+            }
+            Value::Number(number) => {
+                let text = number.to_string();
+                let (mut masked, findings) =
+                    self.masker.mask(&text, self.label, self.inline_ignores);
+                masked.zeroize();
+                if !findings.is_empty() {
+                    self.unmasked_numbers += 1;
+                }
+                value.clone()
+            }
             other => other.clone(),
         }
     }
 
     fn text(&mut self, text: &str) -> String {
+        if text.len() <= self.full_length {
+            return self.mask(text);
+        }
         if text.len() <= self.budget {
             self.budget -= text.len();
             return self.mask(text);
@@ -220,6 +308,12 @@ pub fn masked_user_message(masked: &MaskedOutput) -> String {
     if masked.omitted {
         message.push_str("; part of the output was too large to check and was omitted");
     }
+    if masked.unmasked_numbers > 0 {
+        message.push_str(&format!(
+            "; {} number(s) with a finding could not be masked",
+            masked.unmasked_numbers
+        ));
+    }
     message
 }
 
@@ -242,6 +336,16 @@ pub fn masked_model_notice(masked: &MaskedOutput) -> String {
             "shk security: part of this tool output was too large to check and was \
              omitted.",
         );
+    }
+    if masked.unmasked_numbers > 0 {
+        if !notice.is_empty() {
+            notice.push(' ');
+        }
+        notice.push_str(&format!(
+            "shk security: {} number(s) in this tool output hold sensitive values that \
+             could not be masked: do not repeat or store them.",
+            masked.unmasked_numbers
+        ));
     }
     notice
 }
@@ -330,7 +434,7 @@ mod tests {
     use shk_core::policy::Policy;
 
     // not real credential: synthetic detector fixture value only
-    const EMAIL: &str = "alice.example@example.com";
+    const EMAIL: &str = "alice.example@example.com"; // shk-ignore pii.email
 
     fn masker() -> HookMasker {
         HookMasker::from_policy(&Policy::default()).unwrap()
@@ -413,7 +517,49 @@ mod tests {
         assert!(first.ends_with(&format!("\n{OMITTED_TEXT}")), "tail");
         assert!(!first.contains(EMAIL));
         assert!(first.len() <= MAX_MASKED_OUTPUT_BYTES + OMITTED_TEXT.len());
-        assert_eq!(masked.value[1], OMITTED_TEXT);
+        // Short values are masked whole; only the long one is cut.
+        assert_eq!(masked.value[1], "[REDACTED]");
+    }
+
+    #[test]
+    fn short_fields_survive_output_past_the_budget() {
+        let content = "line of text\n".repeat(MAX_MASKED_OUTPUT_BYTES / 13 + 64);
+        let output = json!({
+            "type": "text",
+            "file": { "content": content, "filePath": "/repo/a.txt", "owner": EMAIL },
+        });
+        let masked = mask_output(&output, &masker(), "<claude-hook>", InlineIgnores::Ignored);
+        assert!(masked.omitted);
+        assert_eq!(masked.value["type"], "text");
+        assert_eq!(masked.value["file"]["filePath"], "/repo/a.txt");
+        assert_eq!(masked.value["file"]["owner"], "[REDACTED]");
+        let cut = masked.value["file"]["content"].as_str().unwrap();
+        assert!(cut.ends_with(OMITTED_TEXT));
+        assert!(cut.len() <= MAX_MASKED_OUTPUT_BYTES + OMITTED_TEXT.len());
+    }
+
+    #[test]
+    fn full_length_limit_keeps_equal_lengths_together() {
+        assert_eq!(full_length_limit(&mut [3, 1, 3, 10], 8), (3, 7));
+        assert_eq!(full_length_limit(&mut [4, 4, 4], 8), (0, 0));
+        assert_eq!(full_length_limit(&mut [0, 0, 9], 8), (0, 0));
+        assert_eq!(full_length_limit(&mut [], 8), (0, 0));
+    }
+
+    #[test]
+    fn keys_are_masked_and_numbers_with_findings_reported() {
+        let other = "bob.example@example.com"; // shk-ignore pii.email
+        let output = json!({ EMAIL: 1, other: 2, "card": 4_111_111_111_111_111u64 });
+        let masked = mask_output(&output, &masker(), "<claude-hook>", InlineIgnores::Ignored);
+        let map = masked.value.as_object().unwrap();
+        assert_eq!(map.len(), 3);
+        assert!(map.contains_key("[REDACTED]"));
+        assert!(map.contains_key("[REDACTED] #2"));
+        assert!(!masked.value.to_string().contains("example.com"));
+        assert_eq!(masked.value["card"], 4_111_111_111_111_111u64);
+        assert_eq!(masked.unmasked_numbers, 1);
+        assert!(masked_user_message(&masked).contains("1 number(s)"));
+        assert!(masked_model_notice(&masked).contains("could not be masked"));
     }
 
     #[test]

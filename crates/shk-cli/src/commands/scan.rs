@@ -590,11 +590,12 @@ fn run_hook_mode_inner(
     let payload: Option<serde_json::Value> = post
         .then(|| serde_json::from_str(stdin_trim).ok())
         .flatten();
-    let mask_enabled = !audit
-        && Policy::load_from_dir(&repo_root)
-            .map(|(policy, _)| policy.hooks.mask_tool_output)
-            .unwrap_or(false);
-    let mask_tool_output = post && mask_enabled;
+    let mask_policy = (!audit)
+        .then(|| Policy::load_from_dir(&repo_root).ok())
+        .flatten()
+        .map(|(policy, _)| policy)
+        .filter(|policy| policy.hooks.mask_tool_output);
+    let mask_tool_output = post && mask_policy.is_some();
     // The pre hook already judged the file a Claude Code `Read` returns.
     // Only masking its output needs the post hook.
     if !mask_tool_output
@@ -650,7 +651,7 @@ fn run_hook_mode_inner(
             }
         })
         .collect();
-    if !post && mask_enabled {
+    if let Some(policy) = mask_policy.as_ref().filter(|_| !post) {
         let virtual_label = tool.integration_tool().virtual_path_label();
         let labels = redaction_marker_writes.iter().map(|target| match target {
             shk_integrations::RedactionMarkerWrite::Segment(index) => {
@@ -659,7 +660,7 @@ fn run_hook_mode_inner(
             shk_integrations::RedactionMarkerWrite::Path(path) => path.as_str(),
             shk_integrations::RedactionMarkerWrite::Payload => virtual_label,
         });
-        if unallowed_marker_write(&repo_root, labels)?.is_some() {
+        if unallowed_marker_write(policy, labels)?.is_some() {
             return deny_hook_with_log(
                 &repo_root,
                 log_blocked,
@@ -733,10 +734,9 @@ pub(crate) const REDACTION_MARKER_WRITE_RULE: &str = "hook.redaction_marker_writ
 /// The first label of a marker write that no `[[allowlist]]` entry for
 /// [`REDACTION_MARKER_WRITE_RULE`] covers.
 fn unallowed_marker_write<'a>(
-    repo_root: &Path,
+    policy: &Policy,
     labels: impl Iterator<Item = &'a str>,
 ) -> Result<Option<&'a str>> {
-    let (policy, _) = Policy::load_from_dir(repo_root)?;
     let compiled = shk_core::suppression::compile_allowlist(&policy.allowlist)?;
     Ok(labels.into_iter().find(|label| {
         !shk_core::suppression::suppressed_by_allowlist(

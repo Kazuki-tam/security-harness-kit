@@ -280,9 +280,10 @@ fn run_hook_mode(
         cwd,
         &repo_root,
     );
-    let payload: Option<serde_json::Value> = post
+    let payload = post
         .then(|| serde_json::from_str(stdin_trim).ok())
-        .flatten();
+        .flatten()
+        .map(crate::hook_mask::ZeroizingJson);
     stdin_str.zeroize();
     let mut segments = hook_body_result?.segments;
     let (mut policy, _) = Policy::load_from_dir(&repo_root)?;
@@ -291,7 +292,7 @@ fn run_hook_mode(
     // Post hooks replace the output the tool returned, as `scan --hook-mode
     // --post` does with `[hooks] mask_tool_output`, for the tools that allow
     // it; the files read for the scan are never part of the replacement.
-    if let Some(payload) = &payload
+    if let Some(crate::hook_mask::ZeroizingJson(payload)) = &payload
         && let Some(output) = crate::hook_mask::replaceable_output(tool, payload)
     {
         let masker = shk_core::masker::HookMasker::from_policy(&policy)?;
