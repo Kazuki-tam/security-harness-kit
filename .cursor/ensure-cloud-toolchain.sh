@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pin the Cloud Agent toolchain to the versions CI uses.
 # Rust comes from rustup when available (no rustup-init, no curl|sh).
-# pnpm comes from the desktop packageManager field via corepack.
+# pnpm comes from the desktop packageManager field via corepack when available.
 # Works on the Linux image rustup and on Grok Build's macOS image (bash 3.2).
 set -euo pipefail
 
@@ -14,23 +14,18 @@ if [[ ! "$rust_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
   exit 1
 fi
 
+# With rustup, install and select the pinned toolchain. Without it (an image
+# that ships a fixed Rust), the rustc on PATH must already be the pinned one.
 if command -v rustup >/dev/null 2>&1; then
   rustup toolchain install "$rust_version" --profile minimal --component rustfmt,clippy
   rustup default "$rust_version"
-else
-  case "$(rustc --version 2>/dev/null || true)" in
-    "rustc ${rust_version}"*) ;;
-    *)
-      echo "rustup is not on PATH and rustc does not match rust-version ${rust_version}" >&2
-      exit 1
-      ;;
-  esac
 fi
 
-case "$(rustc --version)" in
+have_rustc="$(rustc --version 2>/dev/null || true)"
+case "$have_rustc" in
   "rustc ${rust_version}"*) ;;
   *)
-    echo "rustc '$(rustc --version)' does not match rust-version ${rust_version}" >&2
+    echo "rustc '${have_rustc:-not found}' does not match rust-version ${rust_version}" >&2
     exit 1
     ;;
 esac
@@ -49,17 +44,18 @@ if [[ ! "$pnpm_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
   echo "could not read the pnpm packageManager from apps/shk-desktop/package.json" >&2
   exit 1
 fi
-if ! command -v corepack >/dev/null 2>&1; then
-  echo "corepack is not on PATH; refusing to install pnpm from an unpinned script" >&2
-  exit 1
-fi
 
-export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-corepack enable
-corepack prepare "pnpm@${pnpm_version}" --activate
-have="$(pnpm --version)"
+# With corepack, activate the pinned pnpm. Without it (Node 25+ and Homebrew's
+# node do not ship corepack), the pnpm on PATH must already be the pinned one.
+# Never fall back to an unpinned installer.
+if command -v corepack >/dev/null 2>&1; then
+  export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+  corepack enable
+  corepack prepare "pnpm@${pnpm_version}" --activate
+fi
+have="$(pnpm --version 2>/dev/null || true)"
 if [ "$have" != "$pnpm_version" ]; then
-  echo "pnpm ${have} is active; expected ${pnpm_version}" >&2
+  echo "pnpm '${have:-not found}' is active; expected ${pnpm_version} (corepack or a matching pnpm is required)" >&2
   exit 1
 fi
 

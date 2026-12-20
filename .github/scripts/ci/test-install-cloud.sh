@@ -29,7 +29,7 @@ pnpm_version="$(sed -n 's/^[[:space:]]*"packageManager": "pnpm@\([^"]*\)".*/\1/p
 # Minimal host utilities only (no package managers / Rust toolchain).
 core="$tmp/core"
 mkdir -p "$core" "$tmp/bin" "$tmp/brewbin" "$tmp/home/.cargo/bin"
-for tool in bash sh sed head grep cat chmod mkdir tr cut env mktemp rm id dirname uname ln printf; do
+for tool in bash sh sed head grep cat chmod mkdir tr cut env mktemp rm id dirname uname ln printf cp; do
   src="$(command -v "$tool" || true)"
   [ -n "$src" ] || fail "missing host tool for hermetic PATH: $tool"
   ln -sf "$src" "$core/$tool"
@@ -78,8 +78,8 @@ cat >"$tmp/bin/rustfmt" <<'EOF'
 printf 'rustfmt 1.0.0-test\n'
 EOF
 
-# install-cloud prepends /usr/local/bin and $HOME/.cargo/bin. Keep stubs ahead of
-# any accidental host tools by also installing them under the fake HOME cargo bin.
+# install-cloud prepends the shk install directory (SHK_CLI_UNMANAGED_INSTALL,
+# $tmp/bin here) and $HOME/.cargo/bin, so the stubs stay ahead of host tools.
 for stub in shk cargo pnpm rustc rustup rustfmt; do
   cp "$tmp/bin/$stub" "$tmp/home/.cargo/bin/$stub"
   chmod +x "$tmp/bin/$stub" "$tmp/home/.cargo/bin/$stub"
@@ -102,8 +102,13 @@ printf 'toolchain %s\n' "$1" >>"$ORDER"
 EOF
 chmod +x "$tmp/deps.sh" "$tmp/toolchain.sh"
 
+# Linux cases report Linux even when the suite itself runs on a macOS host.
+mkdir -p "$tmp/linuxbin"
+printf '%s\n' '#!/bin/sh' 'case "${1:-}" in' "  -m) printf 'x86_64\\n' ;;" "  *) printf 'Linux\\n' ;;" 'esac' >"$tmp/linuxbin/uname"
+chmod +x "$tmp/linuxbin/uname"
+
 # PATH for Linux / ensure-cloud-toolchain / install-shk cases: stubs + core only.
-hermetic_path="$tmp/bin:$core"
+hermetic_path="$tmp/linuxbin:$tmp/bin:$core"
 export HOME="$tmp/home"
 
 run_cloud() {
@@ -235,6 +240,112 @@ set -e
 [ "$bad_pnpm_status" -ne 0 ] || fail "invalid pnpm version should fail ensure-cloud-toolchain"
 grep -q 'could not read the pnpm packageManager' "$tmp/bad-pnpm.err" || fail "missing pnpm error: $(cat "$tmp/bad-pnpm.err")"
 echo "ok: ensure-cloud-toolchain rejects invalid rust/pnpm versions"
+
+# --- ensure-cloud-toolchain pins through rustup/corepack, or accepts an exact match ---
+good_root="$tmp/good-root"
+mkdir -p "$good_root/apps/shk-desktop" "$tmp/empty-home"
+printf 'rust-version = "%s"\n' "$rust_version" >"$good_root/Cargo.toml"
+printf '{\n  "packageManager": "pnpm@%s"\n}\n' "$pnpm_version" >"$good_root/apps/shk-desktop/package.json"
+
+# Write a one-line /bin/sh stub.
+stub() {
+  printf '%s\n' '#!/bin/sh' "$2" >"$1"
+  chmod +x "$1"
+}
+
+# Build a tool directory from the named base stubs only, so a case can leave
+# one out or replace it.
+tool_dir() {
+  local dir="$tmp/tools-$1"
+  shift
+  mkdir -p "$dir"
+  local name
+  for name in "$@"; do
+    cp "$tmp/bin/$name" "$dir/$name"
+    chmod +x "$dir/$name"
+  done
+  toolchain_dir="$dir"
+}
+
+run_toolchain() {
+  local name="$1"
+  ORDER="$tmp/order-$name"
+  : >"$ORDER"
+  export ORDER
+  set +e
+  PATH="$toolchain_dir:$core" HOME="$tmp/empty-home" \
+    bash "$toolchain" "$good_root" >"$tmp/$name.out" 2>"$tmp/$name.err"
+  toolchain_status=$?
+  set -e
+}
+
+tool_dir managed cargo pnpm rustc rustfmt
+stub "$toolchain_dir/rustup" 'printf "rustup %s\n" "$*" >>"$ORDER"'
+stub "$toolchain_dir/corepack" 'printf "corepack %s\n" "$*" >>"$ORDER"'
+run_toolchain managed
+[ "$toolchain_status" -eq 0 ] || fail "toolchain pin with rustup and corepack failed: $(cat "$tmp/managed.err")"
+grep -qx "rustup toolchain install ${rust_version} --profile minimal --component rustfmt,clippy" "$ORDER" ||
+  fail "rustup did not install the pinned toolchain: $(cat "$ORDER")"
+grep -qx "rustup default ${rust_version}" "$ORDER" || fail "rustup did not select the pinned toolchain: $(cat "$ORDER")"
+grep -qx "corepack prepare pnpm@${pnpm_version} --activate" "$ORDER" || fail "corepack did not pin pnpm: $(cat "$ORDER")"
+grep -qF "toolchain: rustc ${rust_version}" "$tmp/managed.out" || fail "missing toolchain banner: $(cat "$tmp/managed.out")"
+
+tool_dir fixed cargo pnpm rustc rustfmt
+run_toolchain fixed
+[ "$toolchain_status" -eq 0 ] || fail "matching rustc and pnpm without rustup/corepack must pass: $(cat "$tmp/fixed.err")"
+echo "ok: ensure-cloud-toolchain pins with rustup/corepack and accepts an exact match without them"
+
+tool_dir old-rustc cargo pnpm rustfmt
+stub "$toolchain_dir/rustc" 'printf "rustc 1.0.0 (test)\n"'
+run_toolchain old-rustc
+[ "$toolchain_status" -ne 0 ] || fail "a rustc that differs from rust-version must fail without rustup"
+grep -q "does not match rust-version ${rust_version}" "$tmp/old-rustc.err" || fail "missing rustc mismatch error: $(cat "$tmp/old-rustc.err")"
+
+tool_dir no-rustfmt cargo pnpm rustc
+run_toolchain no-rustfmt
+[ "$toolchain_status" -ne 0 ] || fail "missing rustfmt must fail"
+grep -q 'rustfmt is missing' "$tmp/no-rustfmt.err" || fail "missing rustfmt error: $(cat "$tmp/no-rustfmt.err")"
+
+tool_dir no-clippy pnpm rustc rustfmt
+stub "$toolchain_dir/cargo" 'exit 101'
+run_toolchain no-clippy
+[ "$toolchain_status" -ne 0 ] || fail "missing clippy must fail"
+grep -q 'clippy is missing' "$tmp/no-clippy.err" || fail "missing clippy error: $(cat "$tmp/no-clippy.err")"
+
+tool_dir old-pnpm cargo rustc rustfmt
+stub "$toolchain_dir/pnpm" 'printf "1.0.0\n"'
+run_toolchain old-pnpm
+[ "$toolchain_status" -ne 0 ] || fail "a pnpm that differs from packageManager must fail without corepack"
+grep -q "expected ${pnpm_version}" "$tmp/old-pnpm.err" || fail "missing pnpm mismatch error: $(cat "$tmp/old-pnpm.err")"
+
+tool_dir no-pnpm cargo rustc rustfmt
+run_toolchain no-pnpm
+[ "$toolchain_status" -ne 0 ] || fail "missing pnpm and corepack must fail"
+grep -q "pnpm 'not found'" "$tmp/no-pnpm.err" || fail "missing pnpm-not-found error: $(cat "$tmp/no-pnpm.err")"
+echo "ok: ensure-cloud-toolchain rejects a wrong or incomplete toolchain"
+
+# --- A required follow-up failure fails install-cloud, after shk is in place ---
+stub "$tmp/toolchain-fail.sh" 'exit 1'
+ORDER="$tmp/order-required"
+: >"$ORDER"
+export ORDER
+set +e
+PATH="$hermetic_path" \
+  HOME="$tmp/home" \
+  SHK_CLI_UNMANAGED_INSTALL="$tmp/bin" \
+  SHK_LINUX_DEPS_SCRIPT="$tmp/deps.sh" \
+  SHK_TOOLCHAIN_SCRIPT="$tmp/toolchain-fail.sh" \
+  SHK_CLOUD_SKIP_COMPILE=1 \
+  bash "$install_cloud" >"$tmp/out-required" 2>"$tmp/stderr-required"
+required_status=$?
+set -e
+[ "$required_status" -ne 0 ] || fail "a failing toolchain pin must fail install-cloud"
+grep -qF "shk already present: shk ${pinned}" "$tmp/out-required" ||
+  fail "shk was not handled before the failing follow-up: $(cat "$tmp/out-required")"
+if grep -qF "cloud install ready:" "$tmp/out-required"; then
+  fail "ready banner printed despite a failing follow-up"
+fi
+echo "ok: a failing required follow-up fails install-cloud after shk is installed"
 
 # --- SHK_SKIP_CLOUD_FOLLOWUPS keeps install-shk from running follow-ups ---
 ORDER="$tmp/order-skip"

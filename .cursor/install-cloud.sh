@@ -8,31 +8,34 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
 # Login shells on the macOS image are zsh, and install scripts do not read
-# ~/.zprofile. Put Homebrew, Cargo, and /usr/local/bin on PATH here.
-if [ -x /opt/homebrew/bin/brew ]; then
-  eval "$(/opt/homebrew/bin/brew shellenv)"
-elif [ -x /usr/local/bin/brew ]; then
-  eval "$(/usr/local/bin/brew shellenv)"
-fi
-export PATH="/usr/local/bin:${HOME}/.cargo/bin:${PATH}"
-
-if [ "$(uname -s)" = "Darwin" ]; then
-  if ! command -v xz >/dev/null 2>&1; then
-    if ! command -v brew >/dev/null 2>&1; then
-      echo "xz is required to unpack the shk release archive" >&2
-      exit 1
-    fi
-    # brew install is not a no-op when the formula is already present; skip
-    # the install when Homebrew already has xz, then refresh PATH.
-    if ! brew list --formula xz >/dev/null 2>&1; then
-      brew install xz
-    fi
+# ~/.zprofile. Put Homebrew, Cargo, and the shk install directory on PATH here.
+shk_bin_dir="${SHK_CLI_UNMANAGED_INSTALL:-/usr/local/bin}"
+use_tool_paths() {
+  if [ -x /opt/homebrew/bin/brew ]; then
+    eval "$(/opt/homebrew/bin/brew shellenv)"
+  elif [ -x /usr/local/bin/brew ]; then
+    eval "$(/usr/local/bin/brew shellenv)"
+  elif command -v brew >/dev/null 2>&1; then
     eval "$(brew shellenv)"
-    export PATH="/usr/local/bin:${HOME}/.cargo/bin:${PATH}"
-    if ! command -v xz >/dev/null 2>&1; then
-      echo "xz is still not on PATH after Homebrew install" >&2
-      exit 1
-    fi
+  fi
+  export PATH="${shk_bin_dir}:${HOME}/.cargo/bin:${PATH}"
+}
+use_tool_paths
+
+# The shk release archive is .tar.xz, and the macOS image has no xz by default.
+if [ "$(uname -s)" = "Darwin" ] && ! command -v xz >/dev/null 2>&1; then
+  if ! command -v brew >/dev/null 2>&1; then
+    echo "xz is required to unpack the shk release archive, and Homebrew is not available to install it" >&2
+    exit 1
+  fi
+  # A keg that is installed but not on PATH only needs the PATH refresh.
+  if ! brew list --formula xz >/dev/null 2>&1; then
+    brew install xz
+  fi
+  use_tool_paths
+  if ! command -v xz >/dev/null 2>&1; then
+    echo "xz is still not on PATH after the Homebrew install" >&2
+    exit 1
   fi
 fi
 
