@@ -301,10 +301,10 @@ Coverage differs by tool. This table reflects each vendor's documentation as of 
 | Tool | Install `shk` with | Project hooks | If `shk` cannot run | Cloud limits |
 |------|--------------------|---------------|---------------------|--------------------------|
 | [Claude Code](#claude-code-cloud-sessions) | Setup script | `.claude/settings.json` | Prompts and matched tool calls are blocked (Claude Code v2.1.295 or later) | Not scanned: sessions with several repositories, and cloud threads in a project |
-| [Cursor](#cursor-cloud-agents) | `install` (or Dockerfile) | `.cursor/hooks.json` | The action proceeds, unless you use `--fail-closed` | Not scanned: MCP tool calls, and early read-only turns |
+| [Grok Build (Cursor)](#grok-build-cursor-cloud-agents) | `install` (or Dockerfile) | `.cursor/hooks.json` | The action proceeds, unless you use `--fail-closed` | Not scanned: MCP tool calls, and early read-only turns |
 | [GitHub Copilot](#github-copilot-cloud-agent) | `copilot-setup-steps.yml` (GitHub Actions sessions only) | `.github/hooks/shk-security.json` | `preToolUse` denies on a non-zero exit; a timeout proceeds | No documented way to preinstall `shk` in cloud sandbox sessions |
 
-Before relying on these steps, run the check below in your own environment. Antigravity, Codex, Grok Build, OpenCode, and Windsurf are not covered here.
+Before relying on these steps, run the check below in your own environment. Antigravity, Codex, the Grok Build CLI (`--tool grok`), OpenCode, and Windsurf are not covered here.
 
 ### Check That Hooks Run
 
@@ -362,9 +362,9 @@ These steps apply to Anthropic-hosted environments.
 
 [Some sessions do not run repository hooks](https://code.claude.com/docs/en/settings#settings-in-cloud-sessions), and `shk` does not scan them. This applies to sessions with several repositories and to cloud threads in a project. `~/.claude/settings.json` and `.claude/settings.local.json` are not read in any cloud session.
 
-### Cursor Cloud Agents
+### Grok Build (Cursor) Cloud Agents
 
-This repository ships `.cursor/environment.json` and `.cursor/install-shk.sh` so Cursor [Builds](https://cursor.com/docs/cloud-agent/setup) put a SHA-256-verified `shk` binary on the default `PATH` before agents start. Without `shk` on `PATH`, committed `--fail-closed` hooks exit `127` and block tool calls.
+Cloud Agents read `.cursor/environment.json` and run its `install` command during [Builds](https://docs.grok.com/build/agents-window/cloud-agent/setup). Use it to put a SHA-256-verified `shk` binary on the default `PATH` before agents start. Without `shk` on `PATH`, committed `--fail-closed` hooks exit `127` and block tool calls.
 
 1. Install the project hooks with `--fail-closed`, then commit and push `.cursor/hooks.json` and `shk.toml`:
 
@@ -372,7 +372,7 @@ This repository ships `.cursor/environment.json` and `.cursor/install-shk.sh` so
    shk hooks install-ai --tool cursor --fail-closed
    ```
 
-2. Add an idempotent install script (see [`.cursor/install-shk.sh`](../.cursor/install-shk.sh) in this repository) and commit `.cursor/environment.json` to run it during Builds without a custom base image:
+2. Add an idempotent install script (copy [`.cursor/install-shk.sh`](../.cursor/install-shk.sh) from this repository) and commit `.cursor/environment.json` to run it during Builds without a custom base image:
 
    ```json
    {
@@ -380,7 +380,7 @@ This repository ships `.cursor/environment.json` and `.cursor/install-shk.sh` so
    }
    ```
 
-   The script checks whether the pinned release is already installed, installs missing prerequisites (`ca-certificates`, `coreutils`, `curl`, `tar`, `xz-utils`) on Debian/Ubuntu, downloads the release archive and its `.sha256` file over HTTPS, verifies the checksum, and installs `shk` into `/usr/local/bin` (override the release with `SHK_VERSION=vX.Y.Z` or the destination with `SHK_CLI_UNMANAGED_INSTALL`). It installs `shk` before anything else. On Linux it then tries [`.github/scripts/ci/install-linux-deps.sh desktop`](../.github/scripts/ci/install-linux-deps.sh) so a Build can compile the Tauri app (`libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, and the other desktop packages). When the image rustup lives at `/usr/local/rustup`, [`.cursor/ensure-cloud-toolchain.sh`](../.cursor/ensure-cloud-toolchain.sh) selects the workspace `rust-version` (the Rust version CI uses) and the desktop `packageManager` pnpm via corepack. It does not download rustup or pipe a remote installer. Those two follow-up steps are best-effort: a failure is a warning and the script still exits 0 once `shk` is on `PATH`, so fail-closed hooks are not left without `shk` when apt cannot install desktop packages (for example a non-Ubuntu Debian image without `ubuntu-archive-keyring.gpg`). The deps script restores the official Ubuntu archive when `ubuntu.sources` is empty, then updates that archive explicitly. amd64 and i386 use `archive.ubuntu.com` and `security.ubuntu.com`. arm64, armhf, ppc64el, riscv64, and s390x use `ports.ubuntu.com/ubuntu-ports` for both the release and security pockets. An update log that only mentions `packages.microsoft.com` is still a failure; `ports.ubuntu.com` counts as the Ubuntu archive.
+   The script checks whether the pinned release is already installed, installs missing prerequisites (`ca-certificates`, `coreutils`, `curl`, `tar`, `xz-utils`) on Debian/Ubuntu, downloads the release archive and its `.sha256` file over HTTPS, verifies the checksum, and installs `shk` into `/usr/local/bin` (override the release with `SHK_VERSION=vX.Y.Z` or the destination with `SHK_CLI_UNMANAGED_INSTALL`). It installs `shk` before anything else. In this repository it then tries the Linux desktop packages and the toolchain pin described under [This repository's environment](#this-repositorys-environment); both are best-effort there, so a failure is a warning and the script still exits 0 once `shk` is on `PATH`. On macOS the release archive needs `xz`, which the script does not install.
 
 3. **Optional Dockerfile** (when you already maintain a custom image): add `shk` before any `USER` instruction, then point `build.dockerfile` in `.cursor/environment.json` at it (path is relative to `.cursor`, e.g. `.cursor/Dockerfile`):
 
@@ -400,13 +400,32 @@ This repository ships `.cursor/environment.json` and `.cursor/install-shk.sh` so
 
 4. In the Cloud Agents dashboard, point the saved environment's **environment.json location** at `.cursor/environment.json` (or set the `install` field directly on the saved environment), create and activate a Build, then start an agent and [check that the hooks run](#check-that-hooks-run) after it has started working in a writable environment.
 
-[Cursor builds](https://cursor.com/docs/cloud-agent/setup) use the configuration on the environment's default branch. Cursor checks a personal saved environment first, then a team saved environment, and then `.cursor/environment.json`, which it uses only for single-repository runs. A saved environment reads the committed file only if its **environment.json location** points at it, and new environments start with that set to **None**. When a cloud agent start creates a saved environment for a single repository that does not have one yet, Cursor points the new environment at a valid committed `.cursor/environment.json` automatically. Self-hosted machines never read the file. Cursor manages the checkout, so do not `COPY` the project into a Dockerfile image.
+[Grok Build builds](https://docs.grok.com/build/agents-window/cloud-agent/setup) use the configuration on the environment's default branch. Grok Build checks a personal saved environment first, then a team saved environment, and then `.cursor/environment.json`, which it uses only for single-repository runs. A saved environment reads the committed file only if its **environment.json location** points at it, and new environments start with that set to **None**. When a cloud agent start creates a saved environment for a single repository that does not have one yet, Grok Build points the new environment at a valid committed `.cursor/environment.json` automatically. Self-hosted machines never read the file. Grok Build manages the checkout, so do not `COPY` the project into a Dockerfile image.
 
 - **Why `/usr/local/bin`:** AI hooks run `shk` by name. The default script install location (`~/.cargo/bin`) reaches `PATH` only through shell profiles; Cloud Agent hooks do not load those, so install under `/usr/local/bin` (see [Containers And Sandboxes](#containers-and-sandboxes)).
-- **Why `--fail-closed`:** by default, [Cursor lets an action proceed](https://cursor.com/docs/agent/hooks) when a hook crashes, times out, or exits with a code other than `2`, so without `shk` the agent keeps working with no scan. The flag blocks the action instead, for everyone who uses the committed file, so install `shk` for your team first. Re-running `shk hooks install-ai --tool cursor` without the flag turns it off.
+- **Why `--fail-closed`:** by default, [Grok Build lets an action proceed](https://cursor.com/docs/agent/hooks) when a hook crashes, times out, or exits with a code other than `2`, so without `shk` the agent keeps working with no scan. The flag blocks the action instead, for everyone who uses the committed file, so install `shk` for your team first. Re-running `shk hooks install-ai --tool cursor` without the flag turns it off.
 - **MCP tool calls:** `beforeMCPExecution` and `afterMCPExecution` do not run in cloud agents, so `shk` does not scan MCP calls there.
 - **Early turns:** hooks do not run during early exploratory turns in a read-only environment.
 - **User-level hooks:** `~/.cursor/hooks.json` is not available.
+
+#### This repository's environment
+
+This repository's own `.cursor/environment.json` goes further than putting `shk` on `PATH`: it runs [`.cursor/install-cloud.sh`](../.cursor/install-cloud.sh) on a Mac VM so agents can compile and test the project. It is specific to this repository; for your own project, use the steps above.
+
+```json
+{
+  "platform": "macos",
+  "install": "[ ! -d '/agent/repos/security-harness-kit' ] || cd '/agent/repos/security-harness-kit' || exit $?\nbash .cursor/install-cloud.sh"
+}
+```
+
+- **`platform`:** `"macos"` selects a Mac VM; see [macOS Cloud Agents](https://docs.grok.com/build/agents-window/cloud-agent/macos). macOS environments cannot set `build`, `image`, or `snapshot`, and during the beta they need **Allow all network access**. Omit `platform` to keep the default Ubuntu image; `install-cloud.sh` prepares the repository on Linux too.
+- **`cd`:** saved install scripts start in `/agent`, while this repository is checked out at `/agent/repos/security-harness-kit`.
+- **`shk` first:** `install-cloud.sh` puts Homebrew, `~/.cargo/bin`, and the `shk` install directory on `PATH`, installs `xz` through Homebrew on macOS only when it is missing, and then runs `install-shk.sh` with `SHK_SKIP_CLOUD_FOLLOWUPS=1` so the best-effort follow-ups do not run twice.
+- **Required follow-ups:** it then runs [`.github/scripts/ci/install-linux-deps.sh desktop`](../.github/scripts/ci/install-linux-deps.sh) on Linux (`libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, and the other Tauri packages) and [`.cursor/ensure-cloud-toolchain.sh`](../.cursor/ensure-cloud-toolchain.sh) once each. A failure here fails the install, after `shk` is already on `PATH`.
+- **Toolchain pin:** the helper reads the workspace `rust-version` (the Rust version CI uses) and the desktop `packageManager` pnpm version and rejects malformed values. With rustup it installs and selects that toolchain with `rustfmt` and `clippy`; with corepack it activates that pnpm. Without rustup or corepack, the `rustc` or `pnpm` already on `PATH` must match exactly. It does not download rustup or pipe a remote installer.
+- **Dependencies:** last, it runs `cargo fetch --locked` and `cargo build -p shk-cli --locked`, then `pnpm install --frozen-lockfile` in `apps/shk-desktop`.
+- **Ubuntu archive:** the deps script restores the official Ubuntu archive when `ubuntu.sources` is empty, then updates that archive explicitly. amd64 and i386 use `archive.ubuntu.com` and `security.ubuntu.com`. arm64, armhf, ppc64el, riscv64, and s390x use `ports.ubuntu.com/ubuntu-ports` for both the release and security pockets. An update log that only mentions `packages.microsoft.com` is still a failure; `ports.ubuntu.com` counts as the Ubuntu archive.
 
 ### GitHub Copilot Cloud Agent
 

@@ -1,3 +1,4 @@
 {
-  "install": "bash .cursor/install-shk.sh"
+  "platform": "macos",
+  "install": "[ ! -d '/agent/repos/security-harness-kit' ] || cd '/agent/repos/security-harness-kit' || exit $?\nbash .cursor/install-cloud.sh"
 }
