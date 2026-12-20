@@ -19,6 +19,7 @@ use crate::args::{AiTool, SeverityArg};
 
 const HOOK_DENY_REASON_DEFAULT: &str =
     "shk: sensitive content detected above threshold - run `shk scan` for details";
+const HOOK_DENY_REASON_REDACTION_MARKER: &str = "shk: this write puts a [REDACTED] marker where a value was. shk masked that value in tool output, and the marker is not the original value: keep the value as it is in the file, or ask the user to change it";
 const HOOK_DENY_REASON_PAYLOAD_TOO_LARGE: &str =
     "shk: tool input too large to scan in full (over 2 MiB of text) - split it into smaller steps";
 
@@ -583,6 +584,42 @@ fn run_hook_mode_inner(
         return run_user_prompt_mode(tool, audit, log_blocked, fail_on, &repo_root, stdin_trim);
     }
 
+    // Tool output is masked by post hooks only, and never in audit mode,
+    // which only records. Pre hooks then keep its markers from being written
+    // back. An unreadable policy fails the scan below.
+    let payload: Option<crate::hook_mask::ZeroizingJson> = post
+        .then(|| serde_json::from_str(stdin_trim).ok())
+        .flatten()
+        .map(crate::hook_mask::ZeroizingJson);
+    let loaded_policy = if audit {
+        None
+    } else {
+        Some(Policy::load_from_dir(&repo_root))
+    };
+    // A failed load must not look like `mask_tool_output = false`: that
+    // would skip the Claude Code `Read` post hook before the scan reports
+    // the policy error.
+    let policy_unreadable = loaded_policy.as_ref().is_some_and(Result::is_err);
+    let mask_policy = loaded_policy
+        .and_then(Result::ok)
+        .map(|(policy, _)| policy)
+        .filter(|policy| policy.hooks.mask_tool_output);
+    let mask_tool_output = post && mask_policy.is_some();
+    // The pre hook already judged the file a Claude Code `Read` returns.
+    // Only masking its output needs the post hook.
+    if !mask_tool_output
+        && !policy_unreadable
+        && payload
+            .as_ref()
+            .is_some_and(|payload| crate::hook_mask::is_claude_read(tool, &payload.0))
+    {
+        println!(
+            "{}",
+            hook_output::allow_stdout_for_event(tool, hook_event, None)
+        );
+        return Ok(());
+    }
+
     let scan = HookScan {
         tool,
         post,
@@ -599,6 +636,7 @@ fn run_hook_mode_inner(
         display: disp,
         segments,
         truncated,
+        redaction_marker_writes,
     } = shk_integrations::hook_body_from_stdin(
         tool.integration_tool(),
         post,
@@ -613,16 +651,28 @@ fn run_hook_mode_inner(
     // `hook_policy_path`); the audit log keeps the project-relative label.
     let policy_labels: Vec<String> = segments
         .iter()
-        .map(|segment| {
-            if let Some(path) = &segment.outside_path {
-                path.clone()
-            } else if segment.file {
-                hook_policy_path(&repo_root, &segment.label)
-            } else {
-                segment.label.clone()
-            }
-        })
+        .map(|segment| segment_policy_label(&repo_root, segment))
         .collect();
+    if let Some(policy) = mask_policy.as_ref().filter(|_| !post) {
+        let virtual_label = tool.integration_tool().virtual_path_label();
+        let labels = redaction_marker_writes.iter().map(|target| match target {
+            shk_integrations::RedactionMarkerWrite::Segment(index) => {
+                policy_labels[*index].as_str()
+            }
+            shk_integrations::RedactionMarkerWrite::Path(path) => path.as_str(),
+            shk_integrations::RedactionMarkerWrite::Payload => virtual_label,
+        });
+        if unallowed_marker_write(policy, labels)?.is_some() {
+            return deny_hook_with_log(
+                &repo_root,
+                log_blocked,
+                tool,
+                hook_event,
+                HOOK_DENY_REASON_REDACTION_MARKER,
+                BlockLog::RedactionMarkerWrite,
+            );
+        }
+    }
     // Only what a referenced file already holds on disk keeps its inline
     // `shk-ignore` comments. Payload text (a command, tool arguments, text to
     // be written, fetched content) comes from the agent or a remote source,
@@ -652,7 +702,179 @@ fn run_hook_mode_inner(
         tool.integration_tool().virtual_path_label(),
     );
 
-    emit_hook_scan_decision(&scan, &disp, &res, truncated)
+    let output = payload
+        .as_ref()
+        .filter(|_| mask_tool_output)
+        .map(|payload| {
+            let (label, on_disk) = output_mask_target(tool, &repo_root, &segments);
+            PostOutput {
+                payload: &payload.0,
+                label,
+                on_disk,
+            }
+        });
+
+    emit_hook_scan_decision(&scan, &disp, &res, truncated, output.as_ref())
+}
+
+/// The path a hook segment is matched against path-based policy under (see
+/// [`hook_policy_path`]).
+pub(crate) fn segment_policy_label(
+    repo_root: &Path,
+    segment: &shk_integrations::HookSegment,
+) -> String {
+    if let Some(path) = &segment.outside_path {
+        path.clone()
+    } else if segment.file {
+        hook_policy_path(repo_root, &segment.label)
+    } else {
+        segment.label.clone()
+    }
+}
+
+/// The path tool output is masked under, with the on-disk text whose inline
+/// `shk-ignore` markers count. The output of a call that read one file is
+/// scanned under that file's path, so it is masked under it too; any other
+/// output goes under the tool's virtual label and keeps no inline ignores.
+pub(crate) fn output_mask_target<'a>(
+    tool: AiTool,
+    repo_root: &Path,
+    segments: &'a [shk_integrations::HookSegment],
+) -> (String, Option<&'a str>) {
+    let mut files = segments.iter().filter(|segment| segment.on_disk.is_some());
+    match (files.next(), files.next()) {
+        (Some(segment), None) => (
+            segment_policy_label(repo_root, segment),
+            segment.on_disk.as_deref(),
+        ),
+        _ => (
+            tool.integration_tool().virtual_path_label().to_string(),
+            None,
+        ),
+    }
+}
+
+/// Rule id of a write that puts a redaction marker where a value was, for
+/// `[[allowlist]]` entries that let a path hold such markers.
+pub(crate) const REDACTION_MARKER_WRITE_RULE: &str = "hook.redaction_marker_write";
+
+/// The first label of a marker write that no `[[allowlist]]` entry for
+/// [`REDACTION_MARKER_WRITE_RULE`] covers.
+fn unallowed_marker_write<'a>(
+    policy: &Policy,
+    labels: impl Iterator<Item = &'a str>,
+) -> Result<Option<&'a str>> {
+    let compiled = shk_core::suppression::compile_allowlist(&policy.allowlist)?;
+    Ok(labels.into_iter().find(|label| {
+        !shk_core::suppression::suppressed_by_allowlist(
+            label,
+            REDACTION_MARKER_WRITE_RULE,
+            "",
+            &policy.allowlist,
+            &compiled,
+        )
+    }))
+}
+
+/// The tool output a post hook masks (`[hooks] mask_tool_output`), with the
+/// path it is scanned under.
+struct PostOutput<'a> {
+    payload: &'a serde_json::Value,
+    label: String,
+    /// The file the output was read from, as it is on disk: its inline
+    /// `shk-ignore` markers count for the lines it already has.
+    on_disk: Option<&'a str>,
+}
+
+/// What masking did to a post hook's tool output.
+enum PostMaskOutcome {
+    /// The output was replaced by its masked copy.
+    Masked {
+        stdout: String,
+        user_message: String,
+        masked_count: usize,
+        omitted: bool,
+        unmasked_numbers: usize,
+    },
+    /// Findings this tool gives a hook no way to mask.
+    NotSupported { message: String, unscanned: bool },
+    /// Nothing to mask.
+    Clean,
+}
+
+impl PostMaskOutcome {
+    fn audit_fields(&self) -> serde_json::Value {
+        match self {
+            Self::Masked {
+                masked_count,
+                omitted,
+                unmasked_numbers,
+                ..
+            } => serde_json::json!({
+                "output_mask": "masked",
+                "masked_count": masked_count,
+                "output_omitted": omitted,
+                "output_unmasked_numbers": unmasked_numbers,
+            }),
+            Self::NotSupported { unscanned, .. } => serde_json::json!({
+                "output_mask": "not_supported",
+                "output_unscanned": unscanned,
+            }),
+            Self::Clean => serde_json::json!({ "output_mask": "none" }),
+        }
+    }
+}
+
+fn mask_post_output(
+    tool: AiTool,
+    output: &PostOutput<'_>,
+    res: &ScanResult,
+    truncated: bool,
+) -> PostMaskOutcome {
+    let masker = match shk_core::masker::HookMasker::from_policy(&res.policy) {
+        Ok(masker) => masker,
+        Err(err) => {
+            return PostMaskOutcome::NotSupported {
+                message: format!("shk: tool output not masked: {err:#}"),
+                unscanned: truncated,
+            };
+        }
+    };
+    // Findings the scan reports that masking does not take: those below
+    // `[mask] min_severity`.
+    let threshold = masker.min_severity();
+    let (maskable, below_threshold): (Vec<_>, Vec<_>) = res
+        .findings
+        .iter()
+        .filter(|finding| !finding.rule_id.starts_with("policy."))
+        .partition(|finding| {
+            Severity::parse(&finding.severity)
+                .is_some_and(|severity| severity.meets_threshold(threshold))
+        });
+    let Some(value) = crate::hook_mask::replaceable_output(tool, output.payload) else {
+        if maskable.is_empty() && !truncated {
+            return PostMaskOutcome::Clean;
+        }
+        return PostMaskOutcome::NotSupported {
+            message: crate::hook_mask::unsupported_message(&maskable, truncated),
+            unscanned: truncated,
+        };
+    };
+    let inline = output
+        .on_disk
+        .map_or(InlineIgnores::Ignored, InlineIgnores::OnlyLinesOf);
+    let mut masked = crate::hook_mask::mask_output(value, &masker, &output.label, inline);
+    if !masked.needs_notice() {
+        return PostMaskOutcome::Clean;
+    }
+    masked.below_threshold = below_threshold.len();
+    PostMaskOutcome::Masked {
+        stdout: crate::hook_mask::replacement_stdout(tool, output.payload, &masked),
+        user_message: crate::hook_mask::masked_user_message(&masked),
+        masked_count: masked.masked_count(),
+        omitted: masked.omitted,
+        unmasked_numbers: masked.unmasked_numbers,
+    }
 }
 
 struct HookScan<'a> {
@@ -732,10 +954,11 @@ fn emit_hook_scan_decision(
     disp: &str,
     res: &ScanResult,
     truncated: bool,
+    output: Option<&PostOutput<'_>>,
 ) -> Result<()> {
     if scan.audit {
         if scan.post {
-            append_post_audit_hook(scan.repo_root, scan.tool, scan.event, disp, res);
+            append_post_audit_hook(scan.repo_root, scan.tool, scan.event, disp, res, None);
         } else {
             hook_audit_log::append_audit_hook(scan.repo_root, scan.tool, scan.event, disp, res)?;
         }
@@ -751,10 +974,37 @@ fn emit_hook_scan_decision(
     }
 
     if scan.post {
+        let outcome = output.map(|output| mask_post_output(scan.tool, output, res, truncated));
         if scan.log_blocked {
-            append_post_audit_hook(scan.repo_root, scan.tool, scan.event, disp, res);
+            append_post_audit_hook(
+                scan.repo_root,
+                scan.tool,
+                scan.event,
+                disp,
+                res,
+                outcome.as_ref().map(PostMaskOutcome::audit_fields),
+            );
         }
-        emit_post_hook_result(scan.tool, scan.event, res);
+        match outcome {
+            Some(PostMaskOutcome::Masked {
+                stdout,
+                user_message,
+                ..
+            }) => {
+                eprintln!("{user_message}");
+                println!("{stdout}");
+            }
+            Some(PostMaskOutcome::NotSupported { message, .. }) => {
+                eprintln!("{message}");
+                println!(
+                    "{}",
+                    hook_output::allow_stdout_for_event(scan.tool, scan.event, Some(&message))
+                );
+            }
+            Some(PostMaskOutcome::Clean) | None => {
+                emit_post_hook_result(scan.tool, scan.event, res);
+            }
+        }
         return Ok(());
     }
 
@@ -853,10 +1103,16 @@ fn append_post_audit_hook(
     hook_event: hook_output::HookEvent,
     display_path: &str,
     res: &ScanResult,
+    mask_fields: Option<serde_json::Value>,
 ) {
-    if let Err(err) =
-        hook_audit_log::append_audit_hook(repo_root, tool, hook_event, display_path, res)
-    {
+    if let Err(err) = hook_audit_log::append_audit_hook_with(
+        repo_root,
+        tool,
+        hook_event,
+        display_path,
+        res,
+        mask_fields,
+    ) {
         eprintln!("shk post audit: unable to write .shk/audit.log: {err:#}");
     }
 }
@@ -879,6 +1135,7 @@ enum BlockLog<'a> {
     ActionGuard(&'a ActionGuardMatch),
     PolicyError,
     PayloadTooLarge,
+    RedactionMarkerWrite,
 }
 
 fn deny_hook_with_log(
@@ -916,6 +1173,11 @@ fn deny_hook_with_log(
                     }
                     BlockLog::PayloadTooLarge => {
                         hook_audit_log::append_blocked_payload_too_large(repo_root, tool, event)
+                    }
+                    BlockLog::RedactionMarkerWrite => {
+                        hook_audit_log::append_blocked_redaction_marker_write(
+                            repo_root, tool, event,
+                        )
                     }
                 };
                 if let Err(err) = append_result {

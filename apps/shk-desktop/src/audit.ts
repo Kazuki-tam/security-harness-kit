@@ -17,13 +17,15 @@ export const BLOCKED_AUDIT_REASONS = new Set([
   "action_guard",
   "policy_error",
   "payload_too_large",
+  "redaction_marker_write",
 ]);
 
 export type BlockedReason =
   | "finding_threshold"
   | "action_guard"
   | "policy_error"
-  | "payload_too_large";
+  | "payload_too_large"
+  | "redaction_marker_write";
 
 export function isBlockedAuditReason(reason: string | undefined): reason is BlockedReason {
   return reason !== undefined && BLOCKED_AUDIT_REASONS.has(reason);
