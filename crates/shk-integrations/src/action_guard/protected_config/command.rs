@@ -154,8 +154,13 @@ struct RedirectionTarget {
 
 /// The files the output redirections in `text` name, quotes removed. Text
 /// in quotes and in comments is skipped; a duplication of a file
-/// descriptor (`2>&1`, `>&-`) names no file.
+/// descriptor (`2>&1`, `>&-`) names no file. Command substitutions still
+/// run inside double quotes, so their bodies are read too.
 fn redirection_targets(text: &str) -> Vec<RedirectionTarget> {
+    redirection_targets_at(text, 0)
+}
+
+fn redirection_targets_at(text: &str, depth: usize) -> Vec<RedirectionTarget> {
     let chars: Vec<char> = text.chars().collect();
     let mut targets = Vec::new();
     let mut quote: Option<char> = None;
@@ -166,8 +171,15 @@ fn redirection_targets(text: &str) -> Vec<RedirectionTarget> {
         if let Some(open) = quote {
             if ch == open {
                 quote = None;
-            } else if ch == '\\' && open == '"' {
-                index += 1;
+            } else if open == '"' {
+                if ch == '\\' {
+                    index += 1;
+                } else if depth < 16
+                    && let Some((body, next)) = command_substitution_body(&chars, index - 1)
+                {
+                    targets.extend(redirection_targets_at(&body, depth + 1));
+                    index = next;
+                }
             }
             continue;
         }
@@ -234,12 +246,13 @@ fn redirection_targets(text: &str) -> Vec<RedirectionTarget> {
                 }
                 let (target, next) = read_redirection_word(&chars, index);
                 index = next;
-                // `2>&1` and `>&-` duplicate or close a descriptor.
-                let duplication = duplicates
-                    && (target.text == "-" || target.text.chars().all(|c| c.is_ascii_digit()));
-                if !(target.text.is_empty() || duplication) {
-                    targets.push(target);
+                let descriptor = target.text.is_empty()
+                    || target.text == "-"
+                    || target.text.chars().all(|c| c.is_ascii_digit());
+                if target.text.is_empty() || (duplicates && descriptor) {
+                    continue;
                 }
+                targets.push(target);
             }
             _ => {}
         }
@@ -283,6 +296,59 @@ fn read_redirection_word(chars: &[char], start: usize) -> (RedirectionTarget, us
         }
     }
     (RedirectionTarget { text, glob }, index)
+}
+
+/// The body of a `$(…)` or backtick substitution that starts at `start`,
+/// and the index after it. Nested substitutions stay in the body so the
+/// caller can read them on the next pass.
+fn command_substitution_body(chars: &[char], start: usize) -> Option<(String, usize)> {
+    match chars.get(start).copied()? {
+        '`' => {
+            let mut index = start + 1;
+            while index < chars.len() {
+                if chars[index] == '\\' {
+                    index += 2;
+                    continue;
+                }
+                if chars[index] == '`' {
+                    return Some((chars[start + 1..index].iter().collect(), index + 1));
+                }
+                index += 1;
+            }
+            None
+        }
+        '$' if chars.get(start + 1) == Some(&'(') => {
+            let mut index = start + 2;
+            let mut depth = 1;
+            let mut quote: Option<char> = None;
+            while index < chars.len() {
+                let ch = chars[index];
+                index += 1;
+                if let Some(open) = quote {
+                    if ch == open {
+                        quote = None;
+                    } else if ch == '\\' && open == '"' {
+                        index += 1;
+                    }
+                    continue;
+                }
+                match ch {
+                    '\'' | '"' => quote = Some(ch),
+                    '\\' => index += 1,
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((chars[start + 2..index - 1].iter().collect(), index));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn mentions_protected_config(text: &str) -> bool {
@@ -871,6 +937,7 @@ fn read_only_command(cmd: &str, operands: &[&str], raw: &[&str]) -> bool {
         "shk" => subcommand_words(operands)
             .first()
             .is_some_and(|sub| SHK_READ_ONLY_SUBCOMMANDS.contains(sub)),
+        "tar" | "bsdtar" | "gtar" => tar_lists_only(operands),
         cmd => READ_ONLY_COMMANDS.contains(&cmd),
     }
 }
@@ -978,6 +1045,24 @@ fn replaces_paths(cmd: &str, operands: &[&str]) -> Option<Reach> {
     .then_some(Reach::Name)
 }
 
+/// True when `tar`'s words (lower case) only list the archive (`-t`,
+/// `--list`) and do not create, extract, update or append.
+fn tar_lists_only(operands: &[&str]) -> bool {
+    tar_has_operation(operands, 't', "--list")
+        && !archive_extracts(operands)
+        && !tar_has_operation(operands, 'c', "--create")
+        && !tar_has_operation(operands, 'r', "--append")
+        && !tar_has_operation(operands, 'u', "--update")
+}
+
+fn tar_has_operation(operands: &[&str], letter: char, long: &str) -> bool {
+    operands.iter().enumerate().any(|(index, word)| {
+        *word == long
+            || (is_short_options(word) && word.contains(letter))
+            || (index == 0 && !word.starts_with('-') && word.contains(letter))
+    })
+}
+
 /// True when an archiver's words (lower case) ask it to extract.
 fn archive_extracts(operands: &[&str]) -> bool {
     operands.iter().any(|word| {
@@ -1061,6 +1146,9 @@ fn written_paths(
         matches!(*word, "--remove-files" | "--move" | "-sdel")
             || (cmd == "zip" && is_short_options(word) && word.contains('m'))
     });
+    if matches!(cmd, "tar" | "bsdtar" | "gtar") && tar_lists_only(lower) {
+        return Vec::new();
+    }
     if (ARCHIVE_COMMANDS.contains(&cmd) || cmd == "zip")
         && !archive_extracts(lower)
         && !removes_packed
