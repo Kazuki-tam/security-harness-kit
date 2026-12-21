@@ -522,6 +522,17 @@ pub struct ActionGuardSection {
     pub allow: Vec<String>,
     #[serde(default)]
     pub deny: Vec<String>,
+    /// What a write by the AI agent to shk's own configuration (`shk.toml`,
+    /// `.shk/`, AI hook settings) leads to: `ask` (default) for the user's
+    /// approval, `deny`, or `allow`. Independent of `enabled`, `profile` and
+    /// `allow`. The project's own policy decides; a policy that only a
+    /// payload path leads to may tighten this to `deny` but cannot loosen it.
+    #[serde(default = "default_protected_config")]
+    pub protected_config: String,
+}
+
+fn default_protected_config() -> String {
+    "ask".into()
 }
 
 fn default_action_guard_profile() -> String {
@@ -535,6 +546,7 @@ impl Default for ActionGuardSection {
             profile: default_action_guard_profile(),
             allow: Vec::new(),
             deny: Vec::new(),
+            protected_config: default_protected_config(),
         }
     }
 }
@@ -1121,6 +1133,9 @@ enabled = true
 profile = "recommended" # minimal | recommended | strict
 allow = []
 deny = []
+# AI agent writes to shk.toml, .shk/ and AI hook settings: ask | deny | allow.
+# Applies even when the action guard is disabled.
+protected_config = "ask"
 
 # Project-specific sensitive terms. Patterns use Rust regex syntax.
 # [[custom_rules]]
@@ -1244,6 +1259,9 @@ enabled = true
 profile = "recommended" # minimal | recommended | strict
 allow = []
 deny = []
+# AI agent writes to shk.toml, .shk/ and AI hook settings: ask | deny | allow.
+# Applies even when the action guard is disabled.
+protected_config = "ask"
 
 # Project-specific sensitive terms. Patterns use Rust regex syntax.
 # [[custom_rules]]
@@ -1460,6 +1478,11 @@ deny = ["Bash(kubectl delete:*)"]
         assert_eq!(overridden.action_guard.profile, "minimal");
         assert_eq!(overridden.action_guard.allow, ["Bash(psql:*)"]);
         assert_eq!(overridden.action_guard.deny, ["Bash(kubectl delete:*)"]);
+        assert_eq!(defaulted.action_guard.protected_config, "ask");
+        assert_eq!(overridden.action_guard.protected_config, "ask");
+        let allowed: Policy =
+            toml::from_str("[action_guard]\nprotected_config = \"allow\"\n").unwrap();
+        assert_eq!(allowed.action_guard.protected_config, "allow");
     }
 
     #[test]

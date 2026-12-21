@@ -377,6 +377,21 @@ mod tests {
     }
 
     #[test]
+    fn every_skill_destination_is_protected_config() {
+        let base = Path::new("/home/me/project");
+        for tool in selected_tools(SkillTool::All) {
+            for global in [false, true] {
+                let path = dest_path_for(base, tool, global).unwrap();
+                assert!(
+                    shk_integrations::is_protected_config_path(&path.to_string_lossy()),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn all_install_collapses_shared_skill_destinations() {
         let dir = tempfile::tempdir().unwrap();
 

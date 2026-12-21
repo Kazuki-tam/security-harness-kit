@@ -9,9 +9,9 @@ use shk_core::git;
 use shk_core::policy::{Policy, SecretStoreBackend};
 use shk_core::scanner::{ScanOptions, scan_string};
 use shk_integrations::{
-    CONFIG_REL_PATH, HOOKS_FEATURE_KEY, LEGACY_HOOKS_FEATURE_KEY, RISKY_APPROVAL_POLICY,
-    RISKY_DEFAULT_PERMISSIONS, RISKY_SANDBOX_MODE, claude_deny_entry_covers,
-    claude_recommended_deny_entries,
+    CONFIG_REL_PATH, HOOKS_FEATURE_KEY, LEGACY_HOOKS_FEATURE_KEY, ProtectedConfigMode,
+    RISKY_APPROVAL_POLICY, RISKY_DEFAULT_PERMISSIONS, RISKY_SANDBOX_MODE, claude_deny_entry_covers,
+    claude_recommended_ask_entries, claude_recommended_deny_entries,
 };
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -95,6 +95,10 @@ pub struct ClaudePermissionsStatus {
     pub deny_ok: bool,
     pub sandbox_ok: bool,
     pub missing_entries: Vec<String>,
+    /// `false` when a recommended `permissions.ask` entry for protected
+    /// configuration (`Edit(shk.toml)`, ...) is missing.
+    pub ask_ok: bool,
+    pub missing_ask_entries: Vec<String>,
     /// `false` when a shk-managed `PreToolUse` block carries a matcher other
     /// than the one `shk hooks install-ai` writes today (older install or hand edit).
     pub pre_tool_matcher_ok: bool,
@@ -569,6 +573,8 @@ pub fn collect_claude_permissions_status(root: &Path) -> ClaudePermissionsStatus
             deny_ok: true,
             sandbox_ok: true,
             missing_entries: Vec::new(),
+            ask_ok: true,
+            missing_ask_entries: Vec::new(),
             pre_tool_matcher_ok: true,
             post_tool_matcher_ok: true,
             hook_on_failure_ok: true,
@@ -581,6 +587,8 @@ pub fn collect_claude_permissions_status(root: &Path) -> ClaudePermissionsStatus
             deny_ok: false,
             sandbox_ok: false,
             missing_entries: vec!["unable to read .claude/settings.json".into()],
+            ask_ok: false,
+            missing_ask_entries: Vec::new(),
             pre_tool_matcher_ok: true,
             post_tool_matcher_ok: true,
             hook_on_failure_ok: true,
@@ -592,6 +600,8 @@ pub fn collect_claude_permissions_status(root: &Path) -> ClaudePermissionsStatus
             deny_ok: false,
             sandbox_ok: false,
             missing_entries: vec!["unable to parse .claude/settings.json".into()],
+            ask_ok: false,
+            missing_ask_entries: Vec::new(),
             pre_tool_matcher_ok: true,
             post_tool_matcher_ok: true,
             hook_on_failure_ok: true,
@@ -616,11 +626,29 @@ pub fn collect_claude_permissions_status(root: &Path) -> ClaudePermissionsStatus
         .map(str::to_string)
         .collect::<Vec<_>>();
 
+    let asks = value
+        .pointer("/permissions/ask")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<&str>>()
+        })
+        .unwrap_or_default();
+    let missing_ask_entries = claude_recommended_ask_entries()
+        .into_iter()
+        .filter(|entry| !claude_deny_covers(&asks, entry))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
     ClaudePermissionsStatus {
         settings_exists: true,
         deny_ok: missing_entries.is_empty(),
         sandbox_ok: claude_sandbox_ok(&value),
         missing_entries,
+        ask_ok: missing_ask_entries.is_empty(),
+        missing_ask_entries,
         pre_tool_matcher_ok: claude_tool_matcher_ok(
             &value,
             "/hooks/PreToolUse",
@@ -692,6 +720,16 @@ fn print_claude_permissions_status(status: &ClaudePermissionsStatus) {
     } else {
         println!("claude permissions: missing recommended action deny entries:");
         for pat in &status.missing_entries {
+            println!("  - {pat}");
+        }
+    }
+    // Without the deny entries the advice above (`--apply-deny`) adds these
+    // too; on their own they mean an install from before they existed.
+    if status.deny_ok && !status.ask_ok {
+        println!(
+            "claude permissions: missing recommended ask entries for protected shk/hook configuration (rerun `shk hooks install-ai --tool claude-code --apply-deny`):"
+        );
+        for pat in &status.missing_ask_entries {
             println!("  - {pat}");
         }
     }
@@ -1474,6 +1512,7 @@ struct DoctorReport {
     opencode_plugin_drift: Option<String>,
     grok_project_root_drift: Option<&'static str>,
     tool_output_mask: ToolOutputMaskStatus,
+    protected_config_warning: Option<String>,
     warning_count: usize,
 }
 
@@ -1493,6 +1532,7 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
     let opencode_plugin_drift = crate::hooks::opencode_plugin_drift(root);
     let grok_project_root_drift = crate::hooks::grok_project_root_drift(root);
     let tool_output_mask = collect_tool_output_mask_status(root, &policy);
+    let protected_config_warning = protected_config_warning(&policy);
     let warning_count = doctor_warning_count(DoctorWarningInputs {
         hook_ok,
         ai_managed,
@@ -1508,6 +1548,7 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
         opencode_plugin_drift: opencode_plugin_drift.as_deref(),
         grok_project_root_drift,
         tool_output_mask: &tool_output_mask,
+        protected_config_warning: protected_config_warning.as_deref(),
     });
     Ok(DoctorReport {
         hook_ok,
@@ -1524,7 +1565,20 @@ fn collect_doctor_report(root: &Path) -> Result<DoctorReport> {
         opencode_plugin_drift,
         grok_project_root_drift,
         tool_output_mask,
+        protected_config_warning,
         warning_count,
+    })
+}
+
+/// A warning when `[action_guard] protected_config` holds a value shk does
+/// not know: it is read as `ask`, which may not be what was meant.
+fn protected_config_warning(policy: &Policy) -> Option<String> {
+    let raw = policy.action_guard.protected_config.as_str();
+    let mode = ProtectedConfigMode::parse(raw);
+    (!raw.trim().eq_ignore_ascii_case(mode.as_str())).then(|| {
+        format!(
+            "shk.toml [action_guard] protected_config = {raw:?} is not \"ask\", \"deny\" or \"allow\"; shk treats it as \"ask\""
+        )
     })
 }
 
@@ -1604,6 +1658,7 @@ pub fn run_all(root: &Path, json: bool, strict: bool) -> Result<()> {
             },
         });
         v["toolOutputMask"] = serde_json::to_value(&report.tool_output_mask)?;
+        v["protectedConfigWarning"] = serde_json::to_value(&report.protected_config_warning)?;
         println!("{}", serde_json::to_string_pretty(&v)?);
         return finish_doctor(strict, warning_count);
     }
@@ -1638,6 +1693,9 @@ pub fn run_all(root: &Path, json: bool, strict: bool) -> Result<()> {
     }
     if let Some(drift) = report.grok_project_root_drift {
         println!("  warning: {drift}");
+    }
+    if let Some(warning) = &report.protected_config_warning {
+        println!("  warning: {warning}");
     }
     println!();
     print_shk_executable_status(&report.executable);
@@ -1682,6 +1740,7 @@ struct DoctorWarningInputs<'a> {
     opencode_plugin_drift: Option<&'a str>,
     grok_project_root_drift: Option<&'static str>,
     tool_output_mask: &'a ToolOutputMaskStatus,
+    protected_config_warning: Option<&'a str>,
 }
 
 fn doctor_warning_count(inputs: DoctorWarningInputs<'_>) -> usize {
@@ -1692,6 +1751,7 @@ fn doctor_warning_count(inputs: DoctorWarningInputs<'_>) -> usize {
     warnings += usize::from(!inputs.ignore.missing_patterns.is_empty());
     if inputs.claude.settings_exists {
         warnings += usize::from(!inputs.claude.deny_ok);
+        warnings += usize::from(inputs.claude.deny_ok && !inputs.claude.ask_ok);
         warnings += usize::from(!inputs.claude.sandbox_ok);
         warnings += usize::from(!inputs.claude.pre_tool_matcher_ok);
         warnings += usize::from(!inputs.claude.post_tool_matcher_ok);
@@ -1709,6 +1769,7 @@ fn doctor_warning_count(inputs: DoctorWarningInputs<'_>) -> usize {
     warnings += inputs.secret_store.warning_count;
     warnings += usize::from(inputs.opencode_plugin_drift.is_some());
     warnings += usize::from(inputs.grok_project_root_drift.is_some());
+    warnings += usize::from(inputs.protected_config_warning.is_some());
     warnings += inputs.tool_output_mask.warning_count();
     warnings
 }
@@ -1936,6 +1997,51 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn unknown_protected_config_values_are_warned_about() {
+        let mut policy = Policy::default();
+        for known in ["ask", "deny", "allow", " Deny "] {
+            policy.action_guard.protected_config = known.into();
+            assert_eq!(protected_config_warning(&policy), None, "{known}");
+        }
+        for unknown in ["alow", "off", ""] {
+            policy.action_guard.protected_config = unknown.into();
+            let warning = protected_config_warning(&policy).expect(unknown);
+            assert!(warning.contains("treats it as \"ask\""), "{warning}");
+        }
+    }
+
+    #[test]
+    fn claude_permissions_report_missing_protected_config_ask_entries() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join(".claude")).unwrap();
+        let deny = claude_recommended_deny_entries();
+        let settings = serde_json::json!({ "permissions": { "deny": deny } });
+        fs::write(
+            dir.path().join(".claude/settings.json"),
+            settings.to_string(),
+        )
+        .unwrap();
+        let status = collect_claude_permissions_status(dir.path());
+        assert!(status.deny_ok);
+        assert!(!status.ask_ok);
+        assert_eq!(
+            status.missing_ask_entries.len(),
+            claude_recommended_ask_entries().len()
+        );
+
+        let settings = serde_json::json!({
+            "permissions": { "deny": deny, "ask": claude_recommended_ask_entries() }
+        });
+        fs::write(
+            dir.path().join(".claude/settings.json"),
+            settings.to_string(),
+        )
+        .unwrap();
+        let status = collect_claude_permissions_status(dir.path());
+        assert!(status.ask_ok, "{:?}", status.missing_ask_entries);
+    }
 
     #[cfg(unix)]
     fn make_executable(path: &Path) {

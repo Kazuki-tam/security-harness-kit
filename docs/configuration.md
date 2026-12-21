@@ -101,6 +101,9 @@ enabled = true
 profile = "recommended"
 allow = []
 deny = []
+# AI agent writes to shk.toml, .shk/ and AI hook settings: ask | deny | allow.
+# Applies even when the action guard is disabled.
+protected_config = "ask"
 
 [doctor.ignore]
 required_patterns = [
@@ -241,6 +244,7 @@ Notes:
 | `profile` | `recommended` | Built-in coverage level: `minimal`, `recommended`, or `strict`. Any other value falls back to `recommended`. |
 | `allow` | `[]` | Action patterns that bypass action guard, for project-approved operations. |
 | `deny` | `[]` | Extra project-specific action patterns to block. |
+| `protected_config` | `ask` | What an AI agent's write to shk's own configuration leads to: `ask` (the user approves each write; tools without an approval prompt deny it), `deny`, or `allow`. Not affected by `enabled`, `profile`, `allow` or `deny`. See [Protected configuration](#protected-configuration). |
 
 Action patterns use tool-like strings with `*` wildcards, such as `Bash(psql:*)`, `Bash(kubectl delete:*)`, `Read(.env)`, or `Write(tokens/*.json)`. `*` matches any characters, including `/`, and it may match an empty span. It does not stop at a path separator, so `Write(*.env.schema)` also matches `prod.env.schema`; `Write(*/.env.schema)` keeps the final component exact. A shell pattern's `:*)` is rewritten to `*)` before matching, so `Bash(psql:*)` matches a command that starts with `psql`. `allow` is checked before built-in and custom deny rules.
 
@@ -251,6 +255,31 @@ OpenCode 2.x Code Mode (the `execute` tool, which runs model-written JavaScript)
 Commands that print a secret from a credential store (`op read`, `aws secretsmanager get-secret-value`, `gh auth token`, …) are denied as `secret_dump_command` in every profile. Commands that turn off a proxy or TLS verification (`unset HTTPS_PROXY`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `git -c http.sslVerify=false`, …) are denied as `broker_bypass` in the `recommended` and `strict` profiles, not in `minimal`. Both lists are under [`shk hooks install-ai`](commands.md#shk-hooks-install-ai). Allow what a project needs, for example `allow = ["Bash(op read op://dev/*)"]`. The upgrade steps, including `shk doctor` checks, are in [Migrating to deny-by-default credential guards](migration/deny-by-default.md).
 
 The `strict` profile also blocks opaque execution forms such as `bash -c`, `sh -c`, `zsh -c`, `python -c`, `python3 -c`, `node -e`, `node --eval`, `ruby -e`, and `perl -e` instead of trying to fully interpret embedded scripts.
+
+### Protected configuration
+
+The files that decide what the guard blocks can be changed by the agent the guard watches: an `allow` entry added to `shk.toml`, `enabled = false`, or a hook taken out of `.claude/settings.json` would switch the guard off for the rest of the session. Blocking pre hooks therefore treat a write to these files as a change the user has to approve:
+
+- `shk.toml`, in any directory;
+- anything under a `.shk/` directory (the audit log);
+- the hook configuration `shk hooks install-ai` writes, project and user level: `.claude/settings.json`, `.claude/settings.local.json`, `.cursor/hooks.json`, `.codex/config.toml`, `.github/hooks/shk-security.json`, `~/.copilot/hooks/shk-security.json`, `.agents/hooks.json`, `~/.gemini/config/hooks.json`, `.grok/hooks/shk-security.json`, the OpenCode `plugins/shk-security.js`, `.windsurf/hooks.json`, and `~/.codeium/windsurf/hooks.json`;
+- the bundled `shk` agent skill (`skills/shk/` under any of the skill directories `shk skills install` writes), since it tells agents how to treat the guard.
+
+A write is a file tool that writes such a path (`Write`, `Edit`, `NotebookEdit`, an MCP filesystem tool, a copy to one, a move whose source or destination is one; not an editor's `view`), a patch (`apply_patch`) that adds, updates, deletes or moves one, `shk hooks install-ai` (except with `--dry-run`), `shk init` (except with `--no-ai-hooks` and no `--force`), `shk policy init --force`, `shk skills install`, and a shell command that names one. A shell command that only reads is not a write: `cat`, `less`, `head`, `tail`, `grep`, `rg`, `jq`, `yq` (without `-i`), `awk`, `sort`, `cut`, `diff`, `ls`, `stat`, `mkdir`, `find` (without `-delete` or `-exec`), `sed` (without `-i` or a `w` command that names a protected file), `git diff`, `git log`, `git show`, `git status`, `git add`, `git commit`, `git rm --cached`, `tar -t` / `tar --list`, `shk scan`, `shk doctor` and the like. An output redirection to a protected file (`> shk.toml`, `>> .shk/audit.log`, `>|`, `&>`, `>&`) and an output option (`--output shk.toml`, `--log-file=shk.toml`, `dd of=shk.toml`) are writes whatever the command, and so is a script handed to an interpreter (`python3 -c …`, a heredoc, also behind a runner such as `uv run`) that names a protected file, even one that only reads it (`python3 -m json.tool .claude/settings.json` asks). Creating an archive writes only the archive (`tar -czf out.tgz *`). Comments are not read. Removing, moving or copying over a directory that holds protected files (`rm -rf .claude`, `mv .shk x`, `cp -r other/.claude .`, `cp -r bak/. .claude`, `cp -T bak .claude`, `rm -rf sub` where `sub/shk.toml` exists) is a write too, as is extracting an archive into one (`tar -xf a.tar -C .claude`, `unzip a.zip -d .claude`) and linking a protected file or directory (`ln shk.toml h`, `ln -s .claude cfg`), which would let a later command change it under another name. Paths are read as the command would: after a `cd` earlier in the command line, and with quotes and backslashes inside a name removed (`sh''k.toml`), brace lists expanded (`rm s{hk,x}.toml`) and unquoted globs (`rm *.toml`, `rm .claude/*`, `> [s]hk.toml`) matched against the files on disk; a quoted pattern (`find . -name '*.toml'`) is the command's, not the shell's. Symlinks are followed: a write to a link that leads to `shk.toml` counts. A shell that runs a script shk cannot see (`printf … | sh`) is a write when the command line names a protected file.
+
+`protected_config` decides what a write leads to:
+
+| Value | Claude Code | Other tools |
+|-------|-------------|-------------|
+| `ask` (default) | The hook answers `ask`: Claude Code shows the reason in its approval prompt, in every permission mode. Under `claude -p` or `dontAsk`, where nobody can answer, the call is denied. | Denied, with a reason that asks the agent to tell the user what it wants to change. Codex and Cursor's `preToolUse` would run the call unconfirmed on an `ask`, so shk does not send one. |
+| `deny` | Denied. | Denied. |
+| `allow` | Allowed, as before this check existed. | Allowed. |
+
+Any other value counts as `ask`, and `shk doctor` warns about it; it does not fail the policy. The check runs before the content scan and after the rest of the action guard: a policy error or another guard match still denies, and a content finding that blocks still blocks rather than asks. It runs whether or not the action guard is `enabled`, under every `profile`, and `allow` entries do not exempt from it, because the file that holds them is the one being protected. Only the policy of the project the hook runs for (and the process's working directory) can loosen it; a `shk.toml` that only the payload's `cwd` leads to can make it `deny` but not `allow`.
+
+Use `allow` only where agents are meant to maintain shk's configuration on their own, such as a sandbox you rebuild. With `ask`, an approved change goes through; review it as you would review a change to CI configuration. `--audit` hooks do not run the action guard, so this check does not run in audit mode either. `shk hooks install-ai --apply-deny` also adds Claude Code `permissions.ask` entries for `shk.toml`, `.shk/` and Claude Code's settings, which ask for approval of file-tool edits even where the hook does not run.
+
+The check reads the command line, like the rest of the guard. A path put together at run time (`python3 -c "open('shk'+'.toml','w')"`, `xargs`), a script file that writes a protected file (`bash setup.sh`), a patch applied by `git apply` or `patch`, an archive extracted into the working directory without `-C` or `-d` (`tar xzf a.tgz`), a git command that does not name the file (`git checkout other-branch`, `git stash pop`), a link to a protected file made under another name before this check existed, a directory that holds `shk.toml` deeper than one level, a replaced `shk` binary, and the Git pre-commit hook are not covered. Protect these files in review as well, for example with a `CODEOWNERS` entry for `shk.toml` and the hook configuration.
 
 ## Pseudonymize Settings
 

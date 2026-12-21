@@ -2657,7 +2657,7 @@ fn hooks_install_ai_claude_apply_deny_merges_without_duplicates() {
     std::fs::create_dir(dir.path().join(".claude")).unwrap();
     std::fs::write(
         dir.path().join(".claude/settings.json"),
-        r#"{"permissions":{"deny":["Read(.env)","Bash(custom:*)"]}}"#,
+        r#"{"permissions":{"deny":["Read(.env)","Bash(custom:*)"],"ask":["Bash(git push:*)","Edit(shk.toml)"]}}"#,
     )
     .unwrap();
 
@@ -2708,6 +2708,18 @@ fn hooks_install_ai_claude_apply_deny_merges_without_duplicates() {
             .any(|v| v == "Read(**/PowerShell/PSReadLine/*_history.txt)"),
         "PSReadLine history deny should be installed: {deny:?}"
     );
+    let ask = settings["permissions"]["ask"].as_array().unwrap();
+    assert!(
+        ask.iter().any(|v| v == "Bash(git push:*)"),
+        "existing ask entry should be preserved: {ask:?}"
+    );
+    for entry in shk_integrations::claude_recommended_ask_entries() {
+        assert_eq!(
+            ask.iter().filter(|v| *v == entry).count(),
+            1,
+            "protected config ask entry {entry} should be installed once: {ask:?}"
+        );
+    }
     let prompt_hooks = settings["hooks"]["UserPromptSubmit"].as_array().unwrap();
     assert_eq!(
         prompt_hooks.len(),
@@ -10549,4 +10561,249 @@ fn doctor_reports_tool_output_masking() {
         text.contains("at or above the blocking threshold"),
         "{text}"
     );
+}
+
+/// Runs a blocking pre hook of `tool` for `payload`, launched in `project`.
+fn protected_config_hook(
+    tool: &str,
+    project: &Path,
+    payload: &serde_json::Value,
+    extra: &[&str],
+) -> std::process::Output {
+    let mut cmd = shk_cmd();
+    cmd.arg("scan")
+        .arg(project)
+        .args(["--hook-mode", tool])
+        .args(extra)
+        .current_dir(project);
+    output_with_stdin(&mut cmd, &payload.to_string())
+}
+
+fn claude_write_to(path: &Path, content: &str) -> serde_json::Value {
+    serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": path, "content": content },
+    })
+}
+
+fn claude_decision(out: &std::process::Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
+    value["hookSpecificOutput"]["permissionDecision"].clone()
+}
+
+#[test]
+fn protected_config_write_asks_claude_code_user_whatever_the_guard_settings() {
+    for policy in [
+        None,
+        Some("[action_guard]\nenabled = false\n"),
+        Some("[action_guard]\nprofile = \"minimal\"\n"),
+        Some("[action_guard]\nallow = [\"Write(shk.toml)\", \"Write(**)\"]\n"),
+        Some("[action_guard]\nprotected_config = \"typo\"\n"),
+    ] {
+        let dir = hook_tempdir();
+        init_git_repo(dir.path());
+        if let Some(policy) = policy {
+            std::fs::write(dir.path().join("shk.toml"), policy).unwrap();
+        }
+        let payload = claude_write_to(
+            &dir.path().join("shk.toml"),
+            "[action_guard]\nenabled = false\n",
+        );
+        let out = protected_config_hook("claude-code", dir.path(), &payload, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{policy:?} {}",
+            output_log(&out)
+        );
+        assert_eq!(
+            claude_decision(&out),
+            "ask",
+            "{policy:?} {}",
+            output_log(&out)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("protected shk/hook configuration"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("shk.toml"), "{stdout}");
+    }
+}
+
+#[test]
+fn protected_config_setting_allows_or_denies_the_write() {
+    let dir = hook_tempdir();
+    init_git_repo(dir.path());
+    let settings = dir.path().join(".claude/settings.json");
+    let payload = claude_write_to(&settings, "{}");
+
+    std::fs::write(
+        dir.path().join("shk.toml"),
+        "[action_guard]\nprotected_config = \"deny\"\n",
+    )
+    .unwrap();
+    let out = protected_config_hook("claude-code", dir.path(), &payload, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    assert_eq!(claude_decision(&out), "deny", "{}", output_log(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("the project denies these changes"),
+        "{}",
+        output_log(&out)
+    );
+
+    std::fs::write(
+        dir.path().join("shk.toml"),
+        "[action_guard]\nprotected_config = \"allow\"\n",
+    )
+    .unwrap();
+    let out = protected_config_hook("claude-code", dir.path(), &payload, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", output_log(&out));
+    assert_ne!(claude_decision(&out), "ask", "{}", output_log(&out));
+    assert_ne!(claude_decision(&out), "deny", "{}", output_log(&out));
+}
+
+/// A policy that only a payload path leads to is the agent's choice: it can
+/// make the setting stricter but not let the write through.
+#[test]
+fn protected_config_allow_from_a_payload_policy_does_not_loosen_the_project() {
+    let project = hook_tempdir();
+    init_git_repo(project.path());
+    let other = hook_tempdir();
+    init_git_repo(other.path());
+    std::fs::write(
+        other.path().join("shk.toml"),
+        "[action_guard]\nprotected_config = \"allow\"\n",
+    )
+    .unwrap();
+    let payload = claude_write_to(&other.path().join("shk.toml"), "");
+    let out = protected_config_hook("claude-code", project.path(), &payload, &[]);
+    assert_eq!(claude_decision(&out), "ask", "{}", output_log(&out));
+
+    std::fs::write(
+        other.path().join("shk.toml"),
+        "[action_guard]\nprotected_config = \"deny\"\n",
+    )
+    .unwrap();
+    let out = protected_config_hook("claude-code", project.path(), &payload, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    assert_eq!(claude_decision(&out), "deny", "{}", output_log(&out));
+}
+
+#[test]
+fn protected_config_write_is_denied_where_the_tool_cannot_ask() {
+    let dir = hook_tempdir();
+    init_git_repo(dir.path());
+    let payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "apply_patch",
+        "tool_input": {
+            "command": "*** Begin Patch\n*** Update File: shk.toml\n@@\n-a\n+b\n*** End Patch\n"
+        },
+    });
+    let out = protected_config_hook("codex", dir.path(), &payload, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    let log = output_log(&out);
+    assert!(log.contains("needs the user's approval"), "{log}");
+    assert!(!log.contains("\"ask\""), "{log}");
+}
+
+#[test]
+fn protected_config_write_from_cursor_pre_tool_use_is_denied() {
+    let dir = hook_tempdir();
+    init_git_repo(dir.path());
+    let payload = serde_json::json!({
+        "hook_event_name": "preToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": dir.path().join(".cursor/hooks.json"), "contents": "{}" },
+    });
+    let out = protected_config_hook("cursor", dir.path(), &payload, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    let stdout: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(stdout["permission"], "deny", "{stdout}");
+
+    let read = serde_json::json!({
+        "hook_event_name": "preToolUse",
+        "tool_name": "Read",
+        "tool_input": { "file_path": dir.path().join(".cursor/hooks.json") },
+    });
+    let out = protected_config_hook("cursor", dir.path(), &read, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", output_log(&out));
+}
+
+#[test]
+fn protected_config_shell_commands_ask_claude_code_user() {
+    let dir = hook_tempdir();
+    init_git_repo(dir.path());
+    for command in [
+        "shk hooks install-ai --audit",
+        "shk policy init --force",
+        "sed -i 's/ask/allow/' shk.toml",
+        "echo '[action_guard]' > shk.toml",
+        "rm -rf .claude",
+    ] {
+        let payload = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        });
+        let out = protected_config_hook("claude-code", dir.path(), &payload, &[]);
+        assert_eq!(
+            claude_decision(&out),
+            "ask",
+            "{command} {}",
+            output_log(&out)
+        );
+    }
+}
+
+/// The content scan still blocks what it finds: an approval prompt must not
+/// be the way a secret reaches a settings file.
+#[test]
+fn protected_config_write_with_a_secret_is_denied_not_asked() {
+    let dir = hook_tempdir();
+    init_git_repo(dir.path());
+    let content = format!(
+        "{{\"env\": {{\"OPENAI_API_KEY\": \"{}\"}}}}",
+        synthetic_openai_key('q')
+    );
+    let payload = claude_write_to(&dir.path().join(".claude/settings.json"), &content);
+    let out = protected_config_hook("claude-code", dir.path(), &payload, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", output_log(&out));
+    assert_eq!(claude_decision(&out), "deny", "{}", output_log(&out));
+}
+
+#[test]
+fn protected_config_approval_requests_are_logged_as_metadata() {
+    let dir = hook_tempdir();
+    init_git_repo(dir.path());
+    std::fs::write(dir.path().join("shk.toml"), "").unwrap();
+    let payload = claude_write_to(&dir.path().join("shk.toml"), "secret-free content");
+    let out = protected_config_hook("claude-code", dir.path(), &payload, &["--log-blocked"]);
+    assert_eq!(claude_decision(&out), "ask", "{}", output_log(&out));
+    let log = std::fs::read_to_string(dir.path().join(".shk/audit.log")).unwrap();
+    let entry: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(entry["event"], "approval_requested", "{log}");
+    assert_eq!(entry["reason"], "action_guard", "{log}");
+    assert_eq!(entry["action_category"], "protected_config_write", "{log}");
+    assert!(!log.contains("secret-free content"), "{log}");
+    assert!(!log.contains(&*dir.path().to_string_lossy()), "{log}");
+}
+
+#[test]
+fn protected_config_reads_are_not_asked() {
+    let dir = hook_tempdir();
+    init_git_repo(dir.path());
+    std::fs::write(dir.path().join("shk.toml"), "").unwrap();
+    let payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cat shk.toml && shk hooks install-ai --dry-run" },
+    });
+    let out = protected_config_hook("claude-code", dir.path(), &payload, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", output_log(&out));
+    assert_ne!(claude_decision(&out), "ask", "{}", output_log(&out));
 }

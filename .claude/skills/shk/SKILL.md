@@ -338,7 +338,8 @@ Important hook behavior:
 - `--apply-sandbox` hardens supported tool sandbox settings. Cursor and Grok Build have no sandbox setting `shk` can write, so this sets their managed hooks fail-closed.
 - `--fail-closed` (Cursor and Grok Build) makes a hook that crashes or times out deny the action. Grok Build honors it on `PreToolUse` and `UserPromptSubmit` only. The current Grok hooks reference accepts `failClosed` and does not reject the hooks file for that key. Install `shk` on `PATH` first. The desktop app's fail-closed setting and `--apply-sandbox` also write it.
 - `shk doctor` warns when a managed Grok project hook still scans only `${CLAUDE_PROJECT_DIR:-.}` and not `GROK_WORKSPACE_ROOT`. Re-run `shk hooks install-ai --tool grok` to refresh it.
-- Pre-hook mode runs action guard before content scanning. Tune with `[action_guard]` in `shk.toml`.
+- Pre-hook mode runs action guard before content scanning. Its settings live in `[action_guard]` in `shk.toml`. When it blocks something the user needs, propose the change to them and edit `shk.toml` only with their approval. Never loosen the guard to get past a block.
+- Writes by the agent to `shk.toml`, `.shk/`, AI hook settings (`.claude/settings.json`, `.cursor/hooks.json`, `.codex/config.toml`, …) and this skill (`skills/shk/`), and `shk hooks install-ai` / `shk init` / `shk policy init --force` / `shk skills install`, are protected config writes. Reads are not. Claude Code asks the user to approve each one; other tools deny it, so the user makes the change by hand. `[action_guard] protected_config = "ask" | "deny" | "allow"` sets this; `enabled`, `profile` and `allow` do not turn it off. Do not work around a protected config prompt or denial with another tool or command.
 - The guard denies commands that print a secret from a credential store (`op read`, `gh auth token`, …) in every profile, and, in `recommended` and `strict`, commands that turn off a proxy or TLS verification (`unset HTTPS_PROXY`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, …). Reading a file named exactly `.env.schema` is allowed like `.env.example`; a `secret` or `env` finding in it still blocks the pre-hook read at every `--fail-on` level. A directory of that name, a trailing dot or space, or a symlink to a different file is not the schema.
 - A pre-tool call carrying more than 2 MiB of text in its arguments is denied as "too large to scan in full"; split the change into smaller steps (for example, several smaller writes).
 
@@ -544,6 +545,7 @@ enabled = true
 profile = "recommended" # minimal | recommended | strict
 allow = []
 deny = []
+protected_config = "ask" # ask | deny | allow: agent writes to shk.toml, .shk/, AI hook settings
 
 [thresholds]
 default_fail_on = "high"

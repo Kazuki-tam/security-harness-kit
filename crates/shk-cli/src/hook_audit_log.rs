@@ -12,6 +12,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 pub const EVENT_BLOCKED: &str = "blocked";
+/// A pre hook put the call to the user for approval (a protected config
+/// write); whether the user approved it is not known to the hook.
+pub const EVENT_APPROVAL_REQUESTED: &str = "approval_requested";
 pub const REASON_FINDING_THRESHOLD: &str = "finding_threshold";
 pub const REASON_ACTION_GUARD: &str = "action_guard";
 pub const REASON_POLICY_ERROR: &str = "policy_error";
@@ -114,8 +117,17 @@ pub fn blocked_action_guard_payload(
     event: HookEvent,
     guard_match: &ActionGuardMatch,
 ) -> serde_json::Value {
+    action_guard_payload(EVENT_BLOCKED, tool, event, guard_match)
+}
+
+fn action_guard_payload(
+    event_name: &str,
+    tool: AiTool,
+    event: HookEvent,
+    guard_match: &ActionGuardMatch,
+) -> serde_json::Value {
     serde_json::json!({
-        "event": EVENT_BLOCKED,
+        "event": event_name,
         "tool": tool.kebab_str(),
         "hook": hook_phase_name(event),
         "reason": REASON_ACTION_GUARD,
@@ -191,6 +203,23 @@ pub fn append_blocked_action_guard(
     audit_log::append_line(repo_root, payload)?;
     eprintln!(
         "shk blocked: action_guard category={} (see .shk/audit.log)",
+        guard_match.category,
+    );
+    Ok(())
+}
+
+/// Records that an action guard match was put to the user for approval
+/// instead of being blocked.
+pub fn append_action_guard_approval_request(
+    repo_root: &Path,
+    tool: AiTool,
+    event: HookEvent,
+    guard_match: &ActionGuardMatch,
+) -> Result<()> {
+    let payload = action_guard_payload(EVENT_APPROVAL_REQUESTED, tool, event, guard_match);
+    audit_log::append_line(repo_root, payload)?;
+    eprintln!(
+        "shk: approval requested: action_guard category={} (see .shk/audit.log)",
         guard_match.category,
     );
     Ok(())
@@ -387,6 +416,26 @@ mod tests {
         assert_eq!(payload["hook"], "pre");
         assert!(!encoded.contains("blocked command"));
         assert!(!encoded.contains("guard_match"));
+    }
+
+    #[test]
+    fn approval_request_payload_is_metadata_only() {
+        let guard = ActionGuardMatch {
+            category: "protected_config_write",
+            reason: "Write(/home/me/project/shk.toml)".into(),
+        };
+        let payload = action_guard_payload(
+            EVENT_APPROVAL_REQUESTED,
+            AiTool::ClaudeCode,
+            HookEvent::PreToolUse,
+            &guard,
+        );
+
+        assert_eq!(payload["event"], EVENT_APPROVAL_REQUESTED);
+        assert_eq!(payload["reason"], REASON_ACTION_GUARD);
+        assert_eq!(payload["action_category"], "protected_config_write");
+        assert_eq!(payload["hook"], "pre");
+        assert!(!payload.to_string().contains("/home/me"));
     }
 
     #[test]

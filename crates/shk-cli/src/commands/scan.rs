@@ -9,7 +9,7 @@ use shk_core::scanner::{
     GitHistoryPreview, InlineIgnores, ScanOptions, ScanPart, ScanResult, preview_git_history,
     scan_parts, scan_path,
 };
-use shk_integrations::ActionGuardMatch;
+use shk_integrations::{ActionGuardMatch, ProtectedConfigMode, ProtectedConfigWrite};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::Read;
@@ -628,9 +628,11 @@ fn run_hook_mode_inner(
         event: hook_event,
         repo_root: &repo_root,
     };
-    if deny_dangerous_hook_action(&scan, cwd, path_arg.as_path(), stdin_trim)? {
-        return Ok(());
-    }
+    let pending_ask = match run_hook_action_guard(&scan, cwd, path_arg.as_path(), stdin_trim)? {
+        GuardOutcome::Denied => return Ok(()),
+        GuardOutcome::Ask(write) => Some(write),
+        GuardOutcome::Clear => None,
+    };
 
     let shk_integrations::HookBody {
         display: disp,
@@ -714,7 +716,14 @@ fn run_hook_mode_inner(
             }
         });
 
-    emit_hook_scan_decision(&scan, &disp, &res, truncated, output.as_ref())
+    emit_hook_scan_decision(
+        &scan,
+        &disp,
+        &res,
+        truncated,
+        output.as_ref(),
+        pending_ask.as_ref(),
+    )
 }
 
 /// The path a hook segment is matched against path-based policy under (see
@@ -886,17 +895,32 @@ struct HookScan<'a> {
     repo_root: &'a Path,
 }
 
-/// Returns true when the call was denied and the hook response is already written.
-fn deny_dangerous_hook_action(
+/// What the action guard decided for a pre hook.
+enum GuardOutcome {
+    /// The call was denied and the hook response is already written.
+    Denied,
+    /// A protected config write the user is to approve, unless the content
+    /// scan finds a reason to block it.
+    Ask(ProtectedConfigWrite),
+    /// Nothing for the action guard to stop.
+    Clear,
+}
+
+fn run_hook_action_guard(
     scan: &HookScan<'_>,
     cwd: &Path,
     path_arg: &Path,
     stdin_trim: &str,
-) -> Result<bool> {
+) -> Result<GuardOutcome> {
     if !should_run_action_guard(scan.post, scan.audit) {
-        return Ok(false);
+        return Ok(GuardOutcome::Clear);
     }
+    let content_cwd = resolve_hook_content_cwd(cwd, scan.repo_root);
     let trusted_guard_roots = hook_action_guard_trusted_policy_roots(cwd, path_arg);
+    let launch_root = hook_root_for_path(cwd);
+    // `[action_guard] protected_config` of each policy evaluated, with
+    // whether it comes from launch context rather than from a payload path.
+    let mut protected_modes = Vec::new();
     for guard_root in hook_action_guard_policy_roots(cwd, path_arg, stdin_trim) {
         let (policy, _) = match Policy::load_from_dir(&guard_root) {
             Ok(loaded) => loaded,
@@ -913,9 +937,14 @@ fn deny_dangerous_hook_action(
                     &reason,
                     BlockLog::PolicyError,
                 )?;
-                return Ok(true);
+                return Ok(GuardOutcome::Denied);
             }
         };
+        let trusted = guard_root == launch_root || trusted_guard_roots.contains(&guard_root);
+        protected_modes.push((
+            trusted,
+            ProtectedConfigMode::parse(&policy.action_guard.protected_config),
+        ));
         let action_guard_config = action_guard_config_from_policy(&policy);
         if !action_guard_config.enabled {
             continue;
@@ -923,7 +952,7 @@ fn deny_dangerous_hook_action(
         let guard_match = match shk_integrations::detect_dangerous_action_in(
             stdin_trim,
             &action_guard_config,
-            &resolve_hook_content_cwd(cwd, scan.repo_root),
+            &content_cwd,
         )? {
             None if scan.tool == AiTool::Opencode => {
                 shk_integrations::detect_opencode_code_mode_egress(
@@ -943,18 +972,87 @@ fn deny_dangerous_hook_action(
                 &reason,
                 BlockLog::ActionGuard(&guard_match),
             )?;
-            return Ok(true);
+            return Ok(GuardOutcome::Denied);
         }
     }
-    Ok(false)
+
+    let Some(write) = shk_integrations::detect_protected_config_write(stdin_trim, &content_cwd)?
+    else {
+        return Ok(GuardOutcome::Clear);
+    };
+    let mode = protected_config_mode(&protected_modes);
+    if mode == ProtectedConfigMode::Allow {
+        return Ok(GuardOutcome::Clear);
+    }
+    if mode == ProtectedConfigMode::Ask && hook_output::supports_ask(scan.tool, scan.event) {
+        return Ok(GuardOutcome::Ask(write));
+    }
+    deny_hook_with_log(
+        scan.repo_root,
+        scan.log_blocked,
+        scan.tool,
+        scan.event,
+        &write.deny_reason(mode),
+        BlockLog::ActionGuard(&write.guard_match()),
+    )?;
+    Ok(GuardOutcome::Denied)
 }
 
+/// The `protected_config` setting a hook applies: the strictest of the
+/// policies of the project it runs for (`ask` when none sets it). A policy
+/// that only a payload path leads to is chosen by the agent, so it may make
+/// the setting stricter (`deny`) but never loosen it.
+fn protected_config_mode(modes: &[(bool, ProtectedConfigMode)]) -> ProtectedConfigMode {
+    let trusted = modes
+        .iter()
+        .filter(|(trusted, _)| *trusted)
+        .map(|(_, mode)| *mode)
+        .max()
+        .unwrap_or_default();
+    let untrusted_deny = modes
+        .iter()
+        .any(|(trusted, mode)| !trusted && *mode == ProtectedConfigMode::Deny);
+    if untrusted_deny {
+        ProtectedConfigMode::Deny
+    } else {
+        trusted
+    }
+}
+
+/// Puts a protected config write to the user for approval.
+fn ask_hook_with_log(scan: &HookScan<'_>, write: &ProtectedConfigWrite) -> Result<()> {
+    let Some(stdout) =
+        hook_output::ask_stdout_for_event(scan.tool, scan.event, &write.ask_reason())
+    else {
+        // `run_hook_action_guard` asks only where the tool can; anywhere
+        // else the write is denied.
+        return deny_hook(
+            scan.tool,
+            scan.event,
+            &write.deny_reason(ProtectedConfigMode::Ask),
+        );
+    };
+    append_hook_audit(scan.repo_root, scan.log_blocked, "shk", || {
+        hook_audit_log::append_action_guard_approval_request(
+            scan.repo_root,
+            scan.tool,
+            scan.event,
+            &write.guard_match(),
+        )
+    });
+    println!("{stdout}");
+    Ok(())
+}
+
+/// `pending_ask` is a protected config write the action guard put to the
+/// user: a block the scan finds wins over it, otherwise the user is asked.
 fn emit_hook_scan_decision(
     scan: &HookScan<'_>,
     disp: &str,
     res: &ScanResult,
     truncated: bool,
     output: Option<&PostOutput<'_>>,
+    pending_ask: Option<&ProtectedConfigWrite>,
 ) -> Result<()> {
     if scan.audit {
         if scan.post {
@@ -1037,6 +1135,10 @@ fn emit_hook_scan_decision(
             HOOK_DENY_REASON_PAYLOAD_TOO_LARGE,
             BlockLog::PayloadTooLarge,
         );
+    }
+
+    if let Some(write) = pending_ask {
+        return ask_hook_with_log(scan, write);
     }
 
     println!(
@@ -1138,6 +1240,28 @@ enum BlockLog<'a> {
     RedactionMarkerWrite,
 }
 
+/// Appends a hook audit-log entry when `--log-blocked` is on. A failure to
+/// log is reported on stderr (prefixed with `label`) and never changes the
+/// hook decision.
+fn append_hook_audit(
+    repo_root: &Path,
+    log_blocked: bool,
+    label: &str,
+    append: impl FnOnce() -> Result<()>,
+) {
+    if !log_blocked {
+        return;
+    }
+    match safety::require_project_policy(repo_root, "scan --log-blocked") {
+        Ok(_) => {
+            if let Err(err) = append() {
+                eprintln!("{label}: unable to write .shk/audit.log: {err:#}");
+            }
+        }
+        Err(err) => eprintln!("{label}: audit log not written: {err:#}"),
+    }
+}
+
 fn deny_hook_with_log(
     repo_root: &Path,
     log_blocked: bool,
@@ -1146,49 +1270,24 @@ fn deny_hook_with_log(
     reason: &str,
     block_log: BlockLog<'_>,
 ) -> Result<()> {
-    if log_blocked {
-        match safety::require_project_policy(repo_root, "scan --log-blocked") {
-            Ok(_) => {
-                let append_result = match block_log {
-                    BlockLog::Scan {
-                        display_path,
-                        result,
-                    } => hook_audit_log::append_blocked_scan(
-                        repo_root,
-                        tool,
-                        event,
-                        display_path,
-                        result,
-                    ),
-                    BlockLog::ActionGuard(guard_match) => {
-                        hook_audit_log::append_blocked_action_guard(
-                            repo_root,
-                            tool,
-                            event,
-                            guard_match,
-                        )
-                    }
-                    BlockLog::PolicyError => {
-                        hook_audit_log::append_blocked_policy_error(repo_root, tool, event)
-                    }
-                    BlockLog::PayloadTooLarge => {
-                        hook_audit_log::append_blocked_payload_too_large(repo_root, tool, event)
-                    }
-                    BlockLog::RedactionMarkerWrite => {
-                        hook_audit_log::append_blocked_redaction_marker_write(
-                            repo_root, tool, event,
-                        )
-                    }
-                };
-                if let Err(err) = append_result {
-                    eprintln!("shk blocked: unable to write .shk/audit.log: {err:#}");
-                }
-            }
-            Err(err) => {
-                eprintln!("shk blocked: audit log not written: {err:#}");
-            }
+    append_hook_audit(repo_root, log_blocked, "shk blocked", || match block_log {
+        BlockLog::Scan {
+            display_path,
+            result,
+        } => hook_audit_log::append_blocked_scan(repo_root, tool, event, display_path, result),
+        BlockLog::ActionGuard(guard_match) => {
+            hook_audit_log::append_blocked_action_guard(repo_root, tool, event, guard_match)
         }
-    }
+        BlockLog::PolicyError => {
+            hook_audit_log::append_blocked_policy_error(repo_root, tool, event)
+        }
+        BlockLog::PayloadTooLarge => {
+            hook_audit_log::append_blocked_payload_too_large(repo_root, tool, event)
+        }
+        BlockLog::RedactionMarkerWrite => {
+            hook_audit_log::append_blocked_redaction_marker_write(repo_root, tool, event)
+        }
+    });
     deny_hook(tool, event, reason)
 }
 
