@@ -198,6 +198,22 @@ pub fn deny_stdout_for_event(tool: AiTool, event: HookEvent, reason: &str) -> St
     }
 }
 
+/// True when `tool` can put a call to the user for approval from a hook on
+/// `event`. Only these pairs get an "ask" answer; every other pair gets a
+/// deny in its place, because several tools run the call unconfirmed when a
+/// hook answers "ask" (Codex, Cursor `preToolUse`).
+pub fn supports_ask(tool: AiTool, event: HookEvent) -> bool {
+    matches!((tool, event), (AiTool::ClaudeCode, HookEvent::PreToolUse))
+}
+
+/// The stdout of a hook that asks the user to approve the call, for the
+/// pairs [`supports_ask`] accepts. Claude Code shows `reason` in its
+/// approval prompt, on every permission mode; when nobody can answer it
+/// (`claude -p`, `dontAsk`) the call is denied and the model reads `reason`.
+pub fn ask_stdout_for_event(tool: AiTool, event: HookEvent, reason: &str) -> Option<String> {
+    supports_ask(tool, event).then(|| permission_output(event, "ask", reason).to_string())
+}
+
 pub fn allow_stdout_for_event(tool: AiTool, event: HookEvent, info: Option<&str>) -> String {
     match tool {
         AiTool::Antigravity if event == HookEvent::PostToolUse => "{}".to_string(),
@@ -371,6 +387,43 @@ mod tests {
 
     fn parse_json(output: &str) -> Value {
         serde_json::from_str(output).expect("valid hook output JSON")
+    }
+
+    const ALL_EVENTS: [HookEvent; 4] = [
+        HookEvent::PreToolUse,
+        HookEvent::PermissionRequest,
+        HookEvent::PostToolUse,
+        HookEvent::UserPromptSubmit,
+    ];
+
+    #[test]
+    fn claude_pre_tool_use_asks_with_the_reason() {
+        let output =
+            ask_stdout_for_event(AiTool::ClaudeCode, HookEvent::PreToolUse, "approve?").unwrap();
+        let value = parse_json(&output);
+        assert_eq!(value["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "ask");
+        assert_eq!(
+            value["hookSpecificOutput"]["permissionDecisionReason"],
+            "approve?"
+        );
+    }
+
+    /// "ask" goes only to the pairs known to prompt the user: a tool that
+    /// does not enforce it (Codex, Cursor `preToolUse`) runs the call.
+    #[test]
+    fn ask_is_answered_only_where_the_tool_prompts() {
+        for tool in AiTool::all() {
+            for event in ALL_EVENTS {
+                let expected = matches!((tool, event), (AiTool::ClaudeCode, HookEvent::PreToolUse));
+                assert_eq!(supports_ask(tool, event), expected, "{tool:?} {event:?}");
+                assert_eq!(
+                    ask_stdout_for_event(tool, event, "r").is_some(),
+                    expected,
+                    "{tool:?} {event:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -727,6 +727,53 @@ fn merge_claude_permissions_deny(root: &mut Value) -> Result<usize> {
     Ok(added)
 }
 
+/// Adds shk's recommended `permissions.ask` entries (approval for edits of
+/// protected configuration) that are not there yet. Returns how many it
+/// added.
+fn merge_claude_permissions_ask(root: &mut Value) -> Result<usize> {
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("Claude settings root must be a JSON object"))?;
+    let permissions = obj.entry("permissions").or_insert_with(|| json!({}));
+    let ask = permissions
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("permissions must be an object"))?
+        .entry("ask")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("permissions.ask must be an array"))?;
+    let mut added = 0;
+    for entry in shk_integrations::claude_recommended_ask_entries() {
+        let present = ask
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|existing| shk_integrations::claude_deny_entry_covers(existing, entry));
+        if !present {
+            ask.push(json!(entry));
+            added += 1;
+        }
+    }
+    Ok(added)
+}
+
+/// Takes shk's recommended `permissions.ask` entries out again.
+fn remove_claude_permissions_ask(root: &mut Value) -> usize {
+    let Some(ask) = root
+        .pointer_mut("/permissions/ask")
+        .and_then(Value::as_array_mut)
+    else {
+        return 0;
+    };
+    let recommended = shk_integrations::claude_recommended_ask_entries();
+    let before = ask.len();
+    ask.retain(|entry| {
+        entry
+            .as_str()
+            .is_none_or(|entry| !recommended.contains(&entry))
+    });
+    before - ask.len()
+}
+
 /// True when every shk-recommended deny entry is present, i.e. the deny
 /// feature is effectively on. Mirrors the doctor check.
 fn claude_deny_fully_applied(root: &Value) -> bool {
@@ -924,7 +971,7 @@ fn apply_claude(
     push_managed_claude(&mut root, "PreToolUse", pre_block)?;
     push_managed_claude(&mut root, "PostToolUse", post_block)?;
     let deny_added = if opts.apply_deny {
-        merge_claude_permissions_deny(&mut root)?
+        merge_claude_permissions_deny(&mut root)? + merge_claude_permissions_ask(&mut root)?
     } else {
         0
     };
@@ -984,9 +1031,9 @@ fn configure_claude_safety(
     // is present (the feature was on). Otherwise matching entries are the
     // user's own, and "off" just mirrors the current state.
     let deny_count = if enable_deny {
-        merge_claude_permissions_deny(&mut root)?
+        merge_claude_permissions_deny(&mut root)? + merge_claude_permissions_ask(&mut root)?
     } else if claude_deny_fully_applied(&root) {
-        remove_claude_permissions_deny(&mut root)?
+        remove_claude_permissions_deny(&mut root)? + remove_claude_permissions_ask(&mut root)
     } else {
         0
     };
@@ -1025,7 +1072,11 @@ fn apply_cursor(
     fail_closed: bool,
     root_arg: Option<&str>,
 ) -> Result<String> {
+    // `preToolUse` covers the agent's file edits (Write, Delete), which no
+    // `before*` event sees. It answers allow or deny only: an `ask` there
+    // runs the call unconfirmed.
     const PRE_KEYS: &[&str] = &[
+        "preToolUse",
         "beforeReadFile",
         "beforeShellExecution",
         "beforeMCPExecution",
@@ -1103,6 +1154,7 @@ fn apply_cursor(
 #[allow(dead_code)]
 fn remove_cursor_scan_hooks(path: &Path, dry_run: bool) -> Result<String> {
     const KEYS: &[&str] = &[
+        "preToolUse",
         "beforeReadFile",
         "beforeShellExecution",
         "beforeMCPExecution",
@@ -2393,6 +2445,7 @@ mod tests {
 
         let root: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         for key in [
+            "preToolUse",
             "beforeReadFile",
             "beforeShellExecution",
             "beforeMCPExecution",
@@ -3669,6 +3722,33 @@ sandbox_mode = "danger-full-access"
         }
     }
 
+    #[test]
+    fn claude_safety_toggles_the_protected_config_ask_entries_with_deny() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"permissions":{"ask":["Bash(git push:*)"]}}"#).unwrap();
+        let ask_entries = |path: &Path| -> Vec<String> {
+            load_json(path).unwrap()["permissions"]["ask"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry.as_str().map(str::to_string))
+                .collect()
+        };
+
+        configure_claude_safety(&path, false, true, false, false).unwrap();
+        let ask = ask_entries(&path);
+        for entry in shk_integrations::claude_recommended_ask_entries() {
+            assert!(
+                ask.iter().any(|existing| existing == entry),
+                "{entry}: {ask:?}"
+            );
+        }
+
+        configure_claude_safety(&path, false, false, false, false).unwrap();
+        assert_eq!(ask_entries(&path), vec!["Bash(git push:*)".to_string()]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn configure_ai_ignores_symlinked_dirs_of_tools_it_does_not_write() {
@@ -3787,6 +3867,36 @@ sandbox_mode = "danger-full-access"
         assert!(!codex_off.contains("approval_policy"), "{codex_off}");
     }
 
+    /// The protected config guard keeps the agent from rewriting the hook
+    /// settings this installer writes, so it has to know every one of them.
+    #[test]
+    fn every_installed_hook_config_is_protected_config() {
+        let home = Path::new("/home/user");
+        for tool in AiTool::all() {
+            for path in [
+                PathBuf::from(ai_config_relative_path(tool)),
+                home.join(ai_config_global_relative_path(tool)),
+            ] {
+                assert!(
+                    shk_integrations::is_protected_config_path(&path.to_string_lossy()),
+                    "{tool:?}: {}",
+                    path.display()
+                );
+            }
+        }
+        let xdg = std::env::temp_dir().join("xdg-config");
+        for global in [
+            opencode_global_plugin_path(home, None),
+            opencode_global_plugin_path(home, Some(xdg.as_os_str())),
+        ] {
+            assert!(
+                shk_integrations::is_protected_config_path(&global.to_string_lossy()),
+                "{}",
+                global.display()
+            );
+        }
+    }
+
     #[test]
     fn ai_config_global_relative_path_matches_each_tool() {
         assert_eq!(
@@ -3862,7 +3972,7 @@ sandbox_mode = "danger-full-access"
 
         let cursor_removed = remove_cursor_scan_hooks(&cursor_path, false).unwrap();
         assert!(
-            cursor_removed.contains("removed 6 managed Cursor hook entry(s)"),
+            cursor_removed.contains("removed 7 managed Cursor hook entry(s)"),
             "{cursor_removed}"
         );
         let cursor_after: Value =

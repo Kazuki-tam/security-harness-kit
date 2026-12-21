@@ -1,5 +1,12 @@
 //! Pre-tool action guard for AI hook payloads.
 
+mod protected_config;
+
+pub use protected_config::{
+    ProtectedConfigMode, ProtectedConfigWrite, claude_recommended_ask_entries,
+    detect_protected_config_write, is_protected_config_path,
+};
+
 use crate::hook_payload::parse_hook_payload;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -487,6 +494,10 @@ enum ActionCategory {
     OpaqueExecution,
     BrokerBypass,
     CustomPolicy,
+    /// A write to shk's own policy, state or AI hook configuration. Only the
+    /// protected-config pass (`protected_config`) looks for it: its outcome
+    /// is decided by `[action_guard] protected_config`, not by the profile.
+    ProtectedConfigWrite,
 }
 
 impl ActionCategory {
@@ -503,6 +514,7 @@ impl ActionCategory {
             Self::OpaqueExecution => "opaque_execution",
             Self::BrokerBypass => "broker_bypass",
             Self::CustomPolicy => "custom_policy",
+            Self::ProtectedConfigWrite => protected_config::CATEGORY,
         }
     }
 }
@@ -1996,27 +2008,34 @@ pub fn detect_dangerous_action_with_config(
         )));
     }
 
+    Ok(detect_payload_commands(
+        candidate_command_strings(&v),
+        profile,
+        config,
+    ))
+}
+
+/// The first match among the payload's command strings under `profile`.
+fn detect_payload_commands(
+    candidates: Vec<CommandCandidate>,
+    profile: ActionGuardProfile,
+    config: &ActionGuardConfig,
+) -> Option<ActionGuardMatch> {
     // One budget for the whole payload, so nested re-parsing stays bounded no
     // matter how many candidate strings the payload carries or how many ways
     // each of them is read.
-    let candidates = candidate_command_strings(&v);
     let budget = ScanBudget::for_payload(candidates.iter().map(|c| c.text.len()).sum());
     // Likewise the policy lists are prepared once, not per command part.
     let policy = GuardPolicy::new(config);
-    for candidate in candidates {
-        let matched = detect_candidate_command(
+    candidates.into_iter().find_map(|candidate| {
+        detect_candidate_command(
             &candidate.text,
             candidate.command_typed,
             profile,
             &policy,
             &budget,
-        );
-        if matched.is_some() {
-            return Ok(matched);
-        }
-    }
-
-    Ok(None)
+        )
+    })
 }
 
 /// Allow/deny action name for network access from OpenCode Code Mode.
@@ -2316,6 +2335,9 @@ enum ActionGuardProfile {
     Minimal,
     Recommended,
     Strict,
+    /// The protected-config pass: looks for writes to shk's own
+    /// configuration and nothing else, whatever the project's profile.
+    ProtectedConfig,
 }
 
 impl ActionGuardProfile {
@@ -2328,7 +2350,11 @@ impl ActionGuardProfile {
     }
 
     fn includes(self, category: ActionCategory) -> bool {
+        if matches!(category, ActionCategory::ProtectedConfigWrite) {
+            return matches!(self, Self::ProtectedConfig);
+        }
         match self {
+            Self::ProtectedConfig => false,
             Self::Minimal => matches!(
                 category,
                 ActionCategory::SecretFileAccess
@@ -5957,6 +5983,12 @@ fn detect_builtin_command(
     // Compare by basename so absolute/relative paths (`/bin/cat`,
     // `/usr/bin/curl`, …) cannot bypass the command categories below.
     let cmd = command_basename(words.first().copied().unwrap_or_default());
+
+    if profile.includes(ActionCategory::ProtectedConfigWrite)
+        && let Some(action) = protected_config::command_write(&normalized, cmd, &words, ansi_c)
+    {
+        return Some(guard_match(ActionCategory::ProtectedConfigWrite, action));
+    }
 
     if profile.includes(ActionCategory::SecretDumpCommand)
         && (sensitive_file_access_command(&normalized, cmd, &words, ansi_c, command_typed)
