@@ -734,6 +734,43 @@ mod tests {
     }
 
     #[test]
+    fn quoted_globbed_and_braced_names_are_found() {
+        for command in [
+            "echo x > sh''k.toml",
+            "tee s\"h\"k.toml < /dev/null",
+            "tee sh\\k.toml < /dev/null",
+            "rm s{hk,x}.toml",
+            "tee .claude/{settings,other}.json",
+            "uniq README.md shk.toml",
+            "uniq -c -f 1 README.md .claude/settings.json",
+            "cat <<< \"x\"\necho evil >| shk.toml",
+            "cat <<<x\necho evil &> shk.toml",
+        ] {
+            assert!(bash(command).is_some(), "{command}");
+        }
+        for command in [
+            "sort shk.toml | uniq",
+            "uniq -c shk.toml",
+            "uniq -f 2 shk.toml",
+            "echo ${arr[0]} {a,b}",
+            "cat <<< \"x\" > out.txt",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bracket_glob_in_a_redirection_is_matched_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shk.toml"), "").unwrap();
+        let detect =
+            |command: &str| detect_in(claude("Bash", json!({ "command": command })), dir.path());
+        assert!(detect("echo x > [s]hk.toml").is_some());
+        assert_eq!(detect("echo x > [r]eadme.md"), None);
+    }
+
+    #[test]
     fn every_spelling_of_an_output_redirection_is_found() {
         for command in [
             ">shk.toml",

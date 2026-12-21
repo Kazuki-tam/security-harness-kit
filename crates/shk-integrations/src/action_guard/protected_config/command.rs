@@ -5,9 +5,9 @@
 //! substitutions and calls [`command_write`] for each simple command it finds.
 
 use super::super::{
-    ActionGuardConfig, ActionGuardProfile, CommandCandidate, candidate_command_strings,
-    detect_payload_commands, glob_matches_any, is_patch_tool_payload, shell_words,
-    shell_words_unquoted, strip_redirection_operator,
+    ActionGuardConfig, ActionGuardProfile, CommandCandidate, brace_expansions,
+    candidate_command_strings, detect_payload_commands, glob_matches_any, is_patch_tool_payload,
+    shell_words, shell_words_unquoted, strip_redirection_operator,
 };
 use super::{
     CATEGORY, PROTECTED_FILE_SUFFIXES, ProtectedConfigWrite, contains_protected_config,
@@ -20,12 +20,13 @@ use std::path::{Path, PathBuf};
 
 /// Words in a command that may lead to protected configuration: the names
 /// of the protected files and of the directories that hold them, the
-/// commands that remove, move, copy or extract over a directory, and glob
-/// characters. A command without any of them is not read again by the
-/// protected-config pass, so the pass costs little for most commands. A
-/// path spelt so that none of them appears (built from parts at run time,
-/// or reached through a symlink of another name made earlier) is beyond
-/// what a hook can see.
+/// commands that remove, move, copy or extract over a directory, and the
+/// characters of globs and brace lists. A command without any of them is
+/// not read again by the protected-config pass, so the pass costs little
+/// for most commands. They are looked for with quotes and backslashes taken
+/// out, as the shell reads the words (`sh''k.toml`). A path spelt so that
+/// none of them appears (built from parts at run time, or reached through a
+/// symlink of another name made earlier) is beyond what a hook can see.
 const COMMAND_MARKERS: &[&str] = &[
     "shk",
     "settings",
@@ -66,6 +67,8 @@ const COMMAND_MARKERS: &[&str] = &[
     "7z",
     "*",
     "?",
+    "[",
+    "{",
 ];
 
 /// A shell command in the payload that changes protected configuration.
@@ -172,9 +175,13 @@ fn redirection_targets(text: &str) -> Vec<RedirectionTarget> {
             continue;
         }
         match ch {
+            // A here-string (`<<< word`) is one word, not a heredoc.
+            '<' if chars.get(index) == Some(&'<') && chars.get(index + 1) == Some(&'<') => {
+                index += 2;
+            }
             // A heredoc's body is text for the command, not shell: it is
             // skipped up to the delimiter line.
-            '<' if chars.get(index) == Some(&'<') && chars.get(index + 1) != Some(&'<') => {
+            '<' if chars.get(index) == Some(&'<') => {
                 index += 1;
                 if chars.get(index) == Some(&'-') {
                     index += 1;
@@ -234,10 +241,10 @@ fn redirection_targets(text: &str) -> Vec<RedirectionTarget> {
                 }
                 let (target, next) = read_redirection_word(&chars, index);
                 index = next;
-                let descriptor = target.text.is_empty()
-                    || target.text == "-"
-                    || target.text.chars().all(|c| c.is_ascii_digit());
-                if !(duplicates && descriptor) && !target.text.is_empty() {
+                // `2>&1` and `>&-` duplicate or close a descriptor.
+                let descriptor = duplicates
+                    && (target.text == "-" || target.text.chars().all(|c| c.is_ascii_digit()));
+                if !target.text.is_empty() && !descriptor {
                     targets.push(target);
                 }
             }
@@ -287,7 +294,16 @@ fn read_redirection_word(chars: &[char], start: usize) -> (RedirectionTarget, us
 
 fn mentions_protected_config(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    COMMAND_MARKERS.iter().any(|marker| lower.contains(marker))
+    if COMMAND_MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    if !lower.contains(['\'', '"', '\\']) {
+        return false;
+    }
+    let unquoted = lower.replace(['\'', '"', '\\'], "");
+    COMMAND_MARKERS
+        .iter()
+        .any(|marker| unquoted.contains(marker))
 }
 
 fn names_protected_path(text: &str) -> bool {
@@ -386,22 +402,26 @@ impl CommandContext {
         context
     }
 
-    /// The paths `word` may stand for: itself, the same inside each
-    /// directory the command changes to, and what a glob in it matches on
-    /// disk.
+    /// The paths `word` may stand for: each form a brace list in it
+    /// expands to (`s{hk,x}.toml`), the same inside each directory the
+    /// command changes to, and what a glob in it matches on disk.
     fn forms(&self, word: &str) -> Vec<String> {
-        let mut forms = vec![word.to_string()];
-        let relative = !Path::new(word).is_absolute() && !word.starts_with('~');
-        if relative {
-            forms.extend(
-                self.directories
-                    .iter()
-                    .map(|directory| format!("{}/{word}", directory.trim_end_matches('/'))),
-            );
-        }
-        if self.globs.contains(word) {
-            forms.extend(expand_glob(word, &self.bases));
-            forms.extend(protected_glob_matches(word));
+        let glob = self.globs.contains(word);
+        let mut forms = Vec::new();
+        for word in brace_expansions(word) {
+            let relative = !Path::new(&word).is_absolute() && !word.starts_with('~');
+            if relative {
+                forms.extend(
+                    self.directories
+                        .iter()
+                        .map(|directory| format!("{}/{word}", directory.trim_end_matches('/'))),
+                );
+            }
+            if glob {
+                forms.extend(expand_glob(&word, &self.bases));
+                forms.extend(protected_glob_matches(&word));
+            }
+            forms.push(word);
         }
         forms
     }
@@ -792,7 +812,6 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "cut",
     "tr",
     "column",
-    "uniq",
     "mkdir",
 ];
 
@@ -842,6 +861,8 @@ fn read_only_command(cmd: &str, operands: &[&str], raw: &[&str]) -> bool {
         "less" | "tree" | "sort" | "base64" => !has_short('o'),
         // `xxd -r IN OUT` writes OUT.
         "xxd" => !has_short('r'),
+        // `uniq IN OUT` writes OUT.
+        "uniq" => uniq_file_operands(operands) < 2,
         // `yq -i` edits in place; `-I` sets the indent.
         "yq" => {
             !raw.iter()
@@ -873,6 +894,22 @@ fn read_only_command(cmd: &str, operands: &[&str], raw: &[&str]) -> bool {
             .is_some_and(|sub| SHK_READ_ONLY_SUBCOMMANDS.contains(sub)),
         cmd => READ_ONLY_COMMANDS.contains(&cmd),
     }
+}
+
+/// How many files a `uniq` command line names: its words that are not
+/// options or the values of `-f`, `-s` and `-w`.
+fn uniq_file_operands(operands: &[&str]) -> usize {
+    let mut files = 0;
+    let mut index = 0;
+    while let Some(word) = operands.get(index) {
+        index += 1;
+        if matches!(*word, "-f" | "-s" | "-w") {
+            index += 1;
+        } else if !word.starts_with('-') || *word == "-" {
+            files += 1;
+        }
+    }
+    files
 }
 
 /// Shells, which run the script they are handed.
