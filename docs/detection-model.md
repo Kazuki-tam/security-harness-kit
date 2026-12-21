@@ -148,6 +148,12 @@ syntax (`set -e HTTPS_PROXY`, `$env:HTTPS_PROXY = ''`), a program's own option (
 tool other than `curl` and `wget`), and a setting written to a file (`.npmrc`, `.gitconfig`,
 `.curlrc`) are not matched.
 
+Writes to shk's own configuration (`shk.toml`, `.shk/`, the AI hook settings `shk hooks install-ai`
+manages, and the bundled `shk` skill) are a check of their own, `protected_config_write`. It runs
+whatever `[action_guard]` `enabled`, `profile` and `allow` say, and its match asks the user (Claude
+Code) or denies (other tools) instead of always denying, as `[action_guard] protected_config` sets.
+See [Protected configuration](configuration.md#protected-configuration).
+
 These checks close the routes an agent takes by habit or under prompt injection. They do not make a
 secret unreachable for an agent that runs as the same user as the credential broker or the
 credential store: a debugger attached to the broker's process still reads it. Run the agent in a

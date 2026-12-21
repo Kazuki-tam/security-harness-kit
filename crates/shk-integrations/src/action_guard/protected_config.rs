@@ -156,6 +156,11 @@ pub fn claude_recommended_ask_entries() -> Vec<&'static str> {
 /// shk's state directory: the audit log lives there.
 const STATE_DIR: &str = ".shk";
 
+/// The bundled agent skill's directory, under each tool's skill directory
+/// (`.claude/skills/shk/SKILL.md`, `~/.copilot/skills/shk/SKILL.md`): it
+/// tells agents how to treat the guard.
+const SKILL_DIR: [&str; 2] = ["skills", "shk"];
+
 /// True when `path` names a protected file: the policy, a file in shk's
 /// state directory, or an AI tool's hook configuration. Matched by its
 /// trailing components after lexical normalisation, so it does not matter
@@ -169,6 +174,7 @@ fn protected_components(components: &[String]) -> bool {
         return false;
     };
     parents.iter().any(|component| component == STATE_DIR)
+        || parents.windows(2).any(|pair| pair == SKILL_DIR)
         || PROTECTED_FILE_SUFFIXES.iter().any(|suffix| {
             components.len() >= suffix.len()
                 && components[components.len() - suffix.len()..]
@@ -187,6 +193,7 @@ fn is_protected_config_ancestor(path: &str) -> bool {
         return false;
     };
     last == STATE_DIR
+        || components.ends_with(&SKILL_DIR.map(String::from))
         || PROTECTED_FILE_SUFFIXES.iter().any(|suffix| {
             (1..suffix.len()).any(|len| {
                 components.len() >= len
@@ -217,6 +224,11 @@ fn contains_protected_config(path: &str, bases: &[PathBuf]) -> bool {
         .filter(|directory| directory.is_dir())
         .any(|directory| {
             directory.join(STATE_DIR).exists()
+                || directory.join(SKILL_DIR.join("/")).is_dir()
+                || (directory
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(SKILL_DIR[0]))
+                    && directory.join(SKILL_DIR[1]).is_dir())
                 || PROTECTED_FILE_SUFFIXES
                     .iter()
                     .any(|suffix| directory.join(suffix.join("/")).exists())
@@ -885,6 +897,8 @@ const SHK_SUBCOMMAND_VALUE_OPTIONS: &[&str] = &["--tool"];
 /// - `init` installs AI hooks (unless `--no-ai-hooks`) and with `--force`
 ///   overwrites `shk.toml`.
 /// - `policy init --force` overwrites `shk.toml` with the starter policy.
+/// - `skills install` writes the bundled skill, which tells agents how to
+///   treat the guard.
 ///
 /// Other subcommands either only read it or, like `env key migrate`, change
 /// settings the guard does not use.
@@ -895,6 +909,7 @@ fn shk_subcommand_write(arguments: &[&str]) -> Option<String> {
         ["hooks", "install-ai", ..] if !has("--dry-run") => Some("shk hooks install-ai".into()),
         ["init", ..] if has("--force") || !has("--no-ai-hooks") => Some("shk init".into()),
         ["policy", "init", ..] if has("--force") => Some("shk policy init --force".into()),
+        ["skills", "install", ..] => Some("shk skills install".into()),
         _ => None,
     }
 }
@@ -986,6 +1001,9 @@ mod tests {
             ".windsurf/hooks.json",
             "~/.codeium/windsurf/hooks.json",
             "file:///repo/.claude/settings.json",
+            ".claude/skills/shk/SKILL.md",
+            "~/.copilot/skills/shk/SKILL.md",
+            ".agents/skills/shk/references/notes.md",
         ] {
             assert!(is_protected_config_path(path), "{path}");
         }
@@ -1004,6 +1022,9 @@ mod tests {
             ".codex/AGENTS.md",
             "src/hooks.json",
             "shk.toml/../README.md",
+            "crates/shk-cli/src/skills/shk.md",
+            ".claude/skills/other/SKILL.md",
+            ".claude/skills/shk",
         ] {
             assert!(!is_protected_config_path(path), "{path}");
         }
@@ -1148,6 +1169,7 @@ mod tests {
             "shk init --no-ai-hooks --force",
             "shk policy init --force",
             "shk --no-color policy init --strict --force",
+            "shk skills install --tool claude-code",
         ] {
             assert!(bash(command).is_some(), "{command}");
         }
@@ -1161,7 +1183,7 @@ mod tests {
             "shk scan . --json",
             "shk doctor",
             "shk env key migrate --to 1password",
-            "shk skills install",
+            "shk skills list",
             "echo shk hooks install-ai",
             "git commit -m 'run shk hooks install-ai later'",
             "ls",
@@ -1282,6 +1304,7 @@ mod tests {
             "ln -s ../shk.toml",
             "git rm -r .claude",
             "Remove-Item -Recurse .claude",
+            "rm -rf .claude/skills/shk",
         ] {
             assert!(bash(command).is_some(), "{command}");
         }

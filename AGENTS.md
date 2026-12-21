@@ -255,6 +255,13 @@ redaction = "match"
 [hooks]
 mask_tool_output = false   # post hooks mask tool output (Claude Code / Codex / Copilot CLI); pre hooks block writing [REDACTED] back
 
+[action_guard]
+enabled = true
+profile = "recommended"     # minimal | recommended | strict
+allow = []
+deny = []
+protected_config = "ask"    # ask | deny | allow: AI agent writes to shk.toml, .shk/, AI hook settings and the shk skill; not affected by enabled/profile/allow
+
 [doctor.ignore]
 required_patterns = [".env", ".env.*", "!.env.example", "secrets/**", "*.pem", "*.key"]
 
