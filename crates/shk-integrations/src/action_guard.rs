@@ -2354,7 +2354,10 @@ impl ActionGuardProfile {
             return matches!(self, Self::ProtectedConfig);
         }
         match self {
-            Self::ProtectedConfig => false,
+            // A shell that runs a script it does not show (`printf … | sh`)
+            // may write anything; the pass decides whether the command
+            // named protected configuration.
+            Self::ProtectedConfig => matches!(category, ActionCategory::OpaqueExecution),
             Self::Minimal => matches!(
                 category,
                 ActionCategory::SecretFileAccess
@@ -5269,6 +5272,16 @@ fn interpreter_script_match(
     profile: ActionGuardProfile,
 ) -> Option<ActionGuardMatch> {
     let lower = body.to_ascii_lowercase();
+    if profile.includes(ActionCategory::ProtectedConfigWrite)
+        && let Some(path) = shell_words(&lower)
+            .into_iter()
+            .find(|word| protected_config::is_protected_config_path(word))
+    {
+        return Some(guard_match(
+            ActionCategory::ProtectedConfigWrite,
+            format!("`{interpreter}` script on {path}"),
+        ));
+    }
     if profile.includes(ActionCategory::SecretDumpCommand)
         && last_dotenv_like(&lower).is_some()
         && shell_words(&lower).iter().any(|word| is_dotenv_path(word))
@@ -5985,7 +5998,7 @@ fn detect_builtin_command(
     let cmd = command_basename(words.first().copied().unwrap_or_default());
 
     if profile.includes(ActionCategory::ProtectedConfigWrite)
-        && let Some(action) = protected_config::command_write(&normalized, cmd, &words, ansi_c)
+        && let Some(action) = protected_config::command_write(command, cmd, &words, ansi_c)
     {
         return Some(guard_match(ActionCategory::ProtectedConfigWrite, action));
     }

@@ -9,16 +9,18 @@
 //! in a trusted policy decides what a match leads to (see
 //! [`ProtectedConfigMode`]).
 
+mod command;
+
+pub(super) use command::command_write;
+use command::command_write_in_payload;
+
 use super::{
-    ActionGuardConfig, ActionGuardMatch, ActionGuardProfile, COMMAND_DIRECTORY_KEYS, COMMAND_KEYS,
-    CommandCandidate, GENERIC_COMMAND_KEYS, REPOSITORY_CONTEXT_KEYS, TARGET_PATH_KEYS,
-    candidate_command_strings, collect_strings, collect_strings_for_keys, detect_payload_commands,
-    is_patch_tool_payload, parse_hook_payload, payload_tool_writes, shell_words,
-    shell_words_unquoted, strip_redirection_operator,
+    ActionGuardMatch, COMMAND_DIRECTORY_KEYS, COMMAND_KEYS, GENERIC_COMMAND_KEYS,
+    REPOSITORY_CONTEXT_KEYS, TARGET_PATH_KEYS, TOOL_NAME_KEYS, collect_strings,
+    collect_strings_for_keys, is_patch_tool_payload, parse_hook_payload, payload_tool_writes,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 /// Audit-log category of a protected config write.
@@ -305,48 +307,6 @@ const PATCH_TARGET_HEADERS: &[&str] = &[
 /// Start of a patch body.
 const PATCH_BODY_MARKER: &str = "*** Begin Patch";
 
-/// Words in a command that may lead to protected configuration: the names
-/// of the protected files and of the directories that hold them, and the
-/// commands that remove, move or copy a directory. A command without any of
-/// them is not read again by the protected-config pass, so the pass costs
-/// little for most commands. A path spelt so that none of them appears
-/// (built from parts at run time) is beyond what a hook can see.
-const COMMAND_MARKERS: &[&str] = &[
-    "shk",
-    "settings",
-    "hooks",
-    "config",
-    "plugins",
-    ".claude",
-    ".cursor",
-    ".codex",
-    ".github",
-    ".copilot",
-    ".agents",
-    ".gemini",
-    ".grok",
-    "opencode",
-    ".windsurf",
-    ".codeium",
-    "rm",
-    "mv",
-    "cp",
-    "ln",
-    "unlink",
-    "install",
-    "shred",
-    "trash",
-    "rsync",
-    "ditto",
-    "del",
-    "rd",
-    "move",
-    "copy",
-    "ren",
-    "erase",
-    "item",
-];
-
 /// The protected config write a hook payload is about to make, if any.
 ///
 /// `project_dir` is the directory a relative path is resolved in when its
@@ -384,7 +344,7 @@ fn resolution_bases(v: &Value, project_dir: &Path) -> Vec<PathBuf> {
 /// words anywhere in the payload: a read of `shk.toml` whose path or content
 /// says "edit" stays a read.
 fn file_tool_write(v: &Value, bases: &[PathBuf]) -> Option<ProtectedConfigWrite> {
-    if !payload_tool_writes(v) {
+    if !(payload_tool_writes(v) || tool_name_copies(v)) || editor_views(v) {
         return None;
     }
     let mut paths = Vec::new();
@@ -394,6 +354,23 @@ fn file_tool_write(v: &Value, bases: &[PathBuf]) -> Option<ProtectedConfigWrite>
         .iter()
         .find(|path| reaches_protected_config(path, bases))
         .map(|path| ProtectedConfigWrite::new(format!("Write({})", path.trim())))
+}
+
+/// A tool that copies files (MCP filesystem `copy_file`) writes its
+/// destination.
+fn tool_name_copies(v: &Value) -> bool {
+    TOOL_NAME_KEYS
+        .iter()
+        .filter_map(|key| v.get(key).and_then(Value::as_str))
+        .any(|name| name.to_ascii_lowercase().contains("copy"))
+}
+
+/// An editor tool that takes its operation as `command` (Anthropic's
+/// `str_replace_editor`) and is asked to show a file.
+fn editor_views(v: &Value) -> bool {
+    v.pointer("/tool_input/command")
+        .and_then(Value::as_str)
+        .is_some_and(|command| command.eq_ignore_ascii_case("view"))
 }
 
 /// A patch that adds, updates, deletes or moves a protected file: a call of
@@ -420,516 +397,6 @@ fn patch_write(v: &Value, bases: &[PathBuf]) -> Option<ProtectedConfigWrite> {
             reaches_protected_config(target, bases)
                 .then(|| ProtectedConfigWrite::new(format!("apply_patch({target})")))
         })
-}
-
-/// A shell command that changes protected configuration, read with the
-/// action guard's command parser under the protected-config profile. A call
-/// of the patch tool holds a patch, not commands: [`patch_write`] reads it.
-fn command_write_in_payload(v: &Value, bases: &[PathBuf]) -> Option<ProtectedConfigWrite> {
-    if is_patch_tool_payload(v) {
-        return None;
-    }
-    let candidates: Vec<CommandCandidate> = candidate_command_strings(v)
-        .into_iter()
-        .filter(|candidate| mentions_protected_config(&candidate.text))
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    let matched = with_command_bases(bases, || {
-        detect_payload_commands(
-            candidates,
-            ActionGuardProfile::ProtectedConfig,
-            &ActionGuardConfig::default(),
-        )
-    })?;
-    // The parser also answers that it could not finish (nesting too deep, a
-    // budget run out). Such a command named protected configuration, so it
-    // is treated as a write to it.
-    Some(if matched.category == CATEGORY {
-        ProtectedConfigWrite::new(matched.reason)
-    } else {
-        ProtectedConfigWrite::new("a command that shk could not fully analyse")
-    })
-}
-
-fn mentions_protected_config(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    COMMAND_MARKERS.iter().any(|marker| lower.contains(marker))
-}
-
-thread_local! {
-    /// Directories a relative path in a command is resolved in, while the
-    /// command parser runs for [`command_write_in_payload`]: the parser
-    /// calls [`command_write`] once per simple command it finds.
-    static COMMAND_BASES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
-}
-
-fn with_command_bases<T>(bases: &[PathBuf], run: impl FnOnce() -> T) -> T {
-    struct Reset(Vec<PathBuf>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            let previous = std::mem::take(&mut self.0);
-            COMMAND_BASES.with(|current| *current.borrow_mut() = previous);
-        }
-    }
-    let previous = COMMAND_BASES.with(|current| current.replace(bases.to_vec()));
-    let _reset = Reset(previous);
-    run()
-}
-
-fn command_bases() -> Vec<PathBuf> {
-    COMMAND_BASES.with(|current| {
-        let bases = current.borrow();
-        if bases.is_empty() {
-            vec![PathBuf::from(".")]
-        } else {
-            bases.clone()
-        }
-    })
-}
-
-/// The protected config write one simple command makes, as the action it is
-/// reported by. `command` is the command text in lower case, `cmd` the
-/// command's basename and `words` its words split at quotes and punctuation,
-/// command first.
-///
-/// A command that names a protected file is a write unless it only reads
-/// (see [`read_only_command`]); an output redirection to one is a write
-/// whatever the command. Commands that remove, move or copy also change a
-/// protected file when they name a directory that holds one.
-pub(super) fn command_write(
-    command: &str,
-    cmd: &str,
-    words: &[&str],
-    ansi_c: bool,
-) -> Option<String> {
-    if cmd == "shk"
-        && let Some(action) = shk_subcommand_write(words.get(1..).unwrap_or_default())
-    {
-        return Some(action);
-    }
-    let unquoted: Vec<String> = shell_words_unquoted(command, ansi_c)
-        .into_iter()
-        .map(|word| word.text)
-        .collect();
-    let arguments = CommandArguments::read(unquoted.get(1..).unwrap_or_default());
-    let bases = command_bases();
-    if let Some(target) = arguments
-        .outputs
-        .iter()
-        .find(|path| reaches_protected_config(path, &bases))
-    {
-        return Some(format!("`{cmd}` output to {target}"));
-    }
-    if read_only_command(cmd, &arguments.operands) {
-        return None;
-    }
-    let written = written_operands(cmd, &arguments.operands, &bases);
-    if let Some(path) = written
-        .iter()
-        .find(|path| reaches_protected_config(path, &bases))
-    {
-        return Some(format!("`{cmd}` on {path}"));
-    }
-    if INTERPRETER_COMMANDS.contains(&cmd) || cmd.starts_with("python") {
-        // A script names its files inside one quoted word:
-        // `python3 -c "open('shk.toml', 'w')"`.
-        if let Some(path) = arguments
-            .operands
-            .iter()
-            .flat_map(|operand| shell_words(operand))
-            .find(|word| is_protected_config_path(word))
-        {
-            return Some(format!("`{cmd}` on {path}"));
-        }
-    }
-    if moves_or_removes(cmd, &arguments.operands) {
-        let directory = written.iter().find(|path| {
-            is_protected_config_ancestor(path) || contains_protected_config(path, &bases)
-        });
-        if let Some(directory) = directory {
-            return Some(format!("`{cmd}` on {directory}"));
-        }
-    }
-    None
-}
-
-/// A simple command's words after the command, sorted by what the command
-/// does with them.
-struct CommandArguments<'w> {
-    /// Files written by a redirection (`>`, `>>`, `>|`, `&>`) or an output
-    /// option (`--output FILE`).
-    outputs: Vec<&'w str>,
-    /// Files read by an input redirection (`< FILE`).
-    inputs: Vec<&'w str>,
-    /// Every other word: options and operands.
-    operands: Vec<&'w str>,
-}
-
-impl<'w> CommandArguments<'w> {
-    fn read(words: &'w [String]) -> Self {
-        let mut arguments = Self {
-            outputs: Vec::new(),
-            inputs: Vec::new(),
-            operands: Vec::new(),
-        };
-        let mut index = 0;
-        while let Some(word) = words.get(index) {
-            index += 1;
-            let target = match strip_redirection_operator(word) {
-                Some(rest) => {
-                    let operator = &word[..word.len() - rest.len()];
-                    let target = if rest.is_empty() {
-                        let next = words.get(index).map(String::as_str);
-                        index += usize::from(next.is_some());
-                        next
-                    } else {
-                        Some(rest)
-                    };
-                    match target {
-                        // `<<EOF` and `<<<word` read no file.
-                        Some(_) if operator.contains("<<") => None,
-                        Some(target) if operator.contains('>') => {
-                            arguments.outputs.push(target);
-                            None
-                        }
-                        Some(target) => {
-                            arguments.inputs.push(target);
-                            None
-                        }
-                        None => None,
-                    }
-                }
-                None if OUTPUT_OPTIONS.contains(&word.as_str()) => {
-                    if let Some(target) = words.get(index) {
-                        index += 1;
-                        arguments.outputs.push(target);
-                    }
-                    None
-                }
-                None => match OUTPUT_OPTIONS
-                    .iter()
-                    .find_map(|option| word.strip_prefix(option)?.strip_prefix('='))
-                {
-                    Some(target) => {
-                        arguments.outputs.push(target);
-                        None
-                    }
-                    None => Some(word.as_str()),
-                },
-            };
-            arguments.operands.extend(target);
-        }
-        arguments
-    }
-}
-
-/// Long options that name a file the command writes its output to
-/// (`git diff --output=FILE`).
-const OUTPUT_OPTIONS: &[&str] = &["--output", "--output-file", "--out-file"];
-
-/// Commands that only read the files they name, given no option that makes
-/// them write. A protected file they name is a read.
-const READ_ONLY_COMMANDS: &[&str] = &[
-    "cat",
-    "bat",
-    "batcat",
-    "more",
-    "head",
-    "tail",
-    "nl",
-    "grep",
-    "egrep",
-    "fgrep",
-    "rg",
-    "ag",
-    "ack",
-    "wc",
-    "diff",
-    "cmp",
-    "file",
-    "stat",
-    "ls",
-    "dir",
-    "jq",
-    "echo",
-    "printf",
-    "test",
-    "[",
-    "realpath",
-    "readlink",
-    "basename",
-    "dirname",
-    "sha1sum",
-    "sha256sum",
-    "sha512sum",
-    "md5sum",
-    "shasum",
-    "cksum",
-    "od",
-    "hexdump",
-    "strings",
-    "du",
-    "cd",
-    "pushd",
-    "type",
-    "which",
-];
-
-/// `find` primaries that delete, run a command or write a file.
-const FIND_WRITE_PRIMARIES: &[&str] = &[
-    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
-];
-
-/// Git subcommands that do not write the working tree files they name.
-const GIT_READ_ONLY_SUBCOMMANDS: &[&str] = &[
-    "diff",
-    "log",
-    "show",
-    "blame",
-    "annotate",
-    "status",
-    "add",
-    "commit",
-    "ls-files",
-    "ls-tree",
-    "grep",
-    "rev-parse",
-    "cat-file",
-    "check-ignore",
-    "check-attr",
-    "shortlog",
-];
-
-/// Git options that take the next word as their value.
-const GIT_VALUE_OPTIONS: &[&str] = &["-c", "-C", "--git-dir", "--work-tree", "--namespace"];
-
-/// `shk` subcommands that only read the files they name.
-const SHK_READ_ONLY_SUBCOMMANDS: &[&str] = &["scan", "doctor", "audit", "mcp", "deps", "help"];
-
-/// True when the command reads the files it names and writes none of them.
-/// `operands` are its words after the command, output targets taken out.
-fn read_only_command(cmd: &str, operands: &[&str]) -> bool {
-    match cmd {
-        // `less -o FILE` and `tree -o FILE` copy their output to FILE.
-        "less" | "tree" => !operands.iter().any(|word| word.starts_with("-o")),
-        // `sed -i` edits in place (`-I` on BSD; the words are lower case).
-        "sed" => !operands.iter().any(|word| {
-            word.starts_with("--in-place") || (is_short_options(word) && word.contains('i'))
-        }),
-        "find" => !operands
-            .iter()
-            .any(|word| FIND_WRITE_PRIMARIES.contains(word)),
-        "git" => {
-            git_subcommand(operands).is_some_and(|sub| GIT_READ_ONLY_SUBCOMMANDS.contains(&sub))
-        }
-        "shk" => subcommand_words(operands)
-            .first()
-            .is_some_and(|sub| SHK_READ_ONLY_SUBCOMMANDS.contains(sub)),
-        cmd => READ_ONLY_COMMANDS.contains(&cmd),
-    }
-}
-
-fn is_short_options(word: &str) -> bool {
-    word.starts_with('-') && !word.starts_with("--")
-}
-
-/// The git subcommand of `git`'s words after the command.
-fn git_subcommand<'w>(operands: &[&'w str]) -> Option<&'w str> {
-    let mut index = 0;
-    while let Some(word) = operands.get(index).copied() {
-        if GIT_VALUE_OPTIONS
-            .iter()
-            .any(|option| option.eq_ignore_ascii_case(word))
-        {
-            index += 2;
-        } else if word.starts_with('-') {
-            index += 1;
-        } else {
-            return Some(word);
-        }
-    }
-    None
-}
-
-/// Commands that remove, move, copy over or link a path: a directory they
-/// name takes the files in it along.
-const MOVE_OR_REMOVE_COMMANDS: &[&str] = &[
-    "rm",
-    "rmdir",
-    "unlink",
-    "mv",
-    "cp",
-    "ln",
-    "install",
-    "shred",
-    "trash",
-    "rsync",
-    "ditto",
-    "del",
-    "erase",
-    "rd",
-    "move",
-    "copy",
-    "ren",
-    "rename",
-    "remove-item",
-    "move-item",
-    "copy-item",
-    "rename-item",
-];
-
-fn moves_or_removes(cmd: &str, operands: &[&str]) -> bool {
-    MOVE_OR_REMOVE_COMMANDS.contains(&cmd)
-        || (cmd == "git"
-            && git_subcommand(operands)
-                .is_some_and(|sub| matches!(sub, "rm" | "mv" | "clean" | "checkout" | "restore")))
-}
-
-/// Commands that copy or link their sources to a destination: only the
-/// destination is written.
-const COPY_COMMANDS: &[&str] = &["cp", "ln", "install", "rsync", "ditto", "copy", "copy-item"];
-
-/// Options of the copy commands that name the destination directory
-/// (`cp -t DIR SOURCE...`).
-const TARGET_DIRECTORY_OPTIONS: &[&str] = &["-t", "--target-directory", "-destination"];
-
-/// The paths a command may write. A copy writes its destination, and when
-/// that is a directory the sources' names in it (`cp -r src/.claude .`
-/// writes `./.claude`): the destination is the `-t` directory, else the last
-/// operand (`ln -s TARGET` with one operand links TARGET's name here). Any
-/// other command may write any of its words.
-fn written_operands(cmd: &str, operands: &[&str], bases: &[PathBuf]) -> Vec<String> {
-    if !COPY_COMMANDS.contains(&cmd) {
-        return operands.iter().map(|word| word.to_string()).collect();
-    }
-    let mut sources = Vec::new();
-    let mut destination = None;
-    let mut index = 0;
-    while let Some(word) = operands.get(index).copied() {
-        index += 1;
-        if TARGET_DIRECTORY_OPTIONS.contains(&word) {
-            destination = operands.get(index).copied();
-            index += 1;
-        } else if let Some(directory) = TARGET_DIRECTORY_OPTIONS
-            .iter()
-            .find_map(|option| word.strip_prefix(option)?.strip_prefix('='))
-        {
-            destination = Some(directory);
-        } else if !word.starts_with('-') {
-            sources.push(word);
-        }
-    }
-    let (destination, directory) = match destination {
-        Some(destination) => (destination, true),
-        None if sources.len() == 1 && cmd == "ln" => (".", true),
-        None => match sources.pop() {
-            Some(destination) => (destination, sources.len() > 1),
-            None => return Vec::new(),
-        },
-    };
-    let mut written = vec![destination.to_string()];
-    let directory = directory
-        || destination.ends_with(['/', '\\'])
-        || matches!(destination, "." | "..")
-        || is_directory(destination, bases);
-    if !directory {
-        return written;
-    }
-    for source in sources {
-        let name = source
-            .trim_end_matches(['/', '\\'])
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(source);
-        if !name.is_empty() {
-            written.push(format!(
-                "{}/{name}",
-                destination.trim_end_matches(['/', '\\'])
-            ));
-        }
-    }
-    written
-}
-
-/// True when `path`, tried against each of `bases`, is a directory.
-fn is_directory(path: &str, bases: &[PathBuf]) -> bool {
-    let path = Path::new(path);
-    if path.is_absolute() {
-        return path.is_dir();
-    }
-    !path.starts_with("~") && bases.iter().any(|base| base.join(path).is_dir())
-}
-
-/// Commands that run a script given on the command line, whose file names
-/// sit inside one quoted word.
-const INTERPRETER_COMMANDS: &[&str] = &[
-    "node",
-    "nodejs",
-    "deno",
-    "bun",
-    "perl",
-    "ruby",
-    "php",
-    "lua",
-    "awk",
-    "gawk",
-    "mawk",
-    "nawk",
-    "osascript",
-    "pwsh",
-    "powershell",
-];
-
-/// Options of `shk` itself that take a value (`--project-root DIR`).
-const SHK_GLOBAL_VALUE_OPTIONS: &[&str] = &["--project-root"];
-
-/// Options of `shk` subcommands that take a value, so that the value is not
-/// read as the next subcommand word.
-const SHK_SUBCOMMAND_VALUE_OPTIONS: &[&str] = &["--tool"];
-
-/// The `shk` subcommands that rewrite protected configuration:
-/// - `hooks install-ai` replaces the managed hook entries, so a run without
-///   the options of the current install (`--log-blocked`, `--fail-closed`)
-///   weakens it, and `--audit` makes every hook non-blocking. A `--dry-run`
-///   only prints.
-/// - `init` installs AI hooks (unless `--no-ai-hooks`) and with `--force`
-///   overwrites `shk.toml`.
-/// - `policy init --force` overwrites `shk.toml` with the starter policy.
-/// - `skills install` writes the bundled skill, which tells agents how to
-///   treat the guard.
-///
-/// Other subcommands either only read it or, like `env key migrate`, change
-/// settings the guard does not use.
-fn shk_subcommand_write(arguments: &[&str]) -> Option<String> {
-    let subcommands = subcommand_words(arguments);
-    let has = |option: &str| arguments.contains(&option);
-    match subcommands.as_slice() {
-        ["hooks", "install-ai", ..] if !has("--dry-run") => Some("shk hooks install-ai".into()),
-        ["init", ..] if has("--force") || !has("--no-ai-hooks") => Some("shk init".into()),
-        ["policy", "init", ..] if has("--force") => Some("shk policy init --force".into()),
-        ["skills", "install", ..] => Some("shk skills install".into()),
-        _ => None,
-    }
-}
-
-/// The words of a `shk` command line that are not options or their values.
-fn subcommand_words<'w>(arguments: &[&'w str]) -> Vec<&'w str> {
-    let mut words = Vec::new();
-    let mut index = 0;
-    while let Some(word) = arguments.get(index).copied() {
-        if SHK_GLOBAL_VALUE_OPTIONS.contains(&word) || SHK_SUBCOMMAND_VALUE_OPTIONS.contains(&word)
-        {
-            index += 2;
-            continue;
-        }
-        if !word.starts_with('-') {
-            words.push(word);
-        }
-        index += 1;
-    }
-    words
 }
 
 #[cfg(test)]
@@ -1248,6 +715,60 @@ mod tests {
     }
 
     #[test]
+    fn writes_the_review_found_missing_are_found() {
+        for command in [
+            "python3 - <<'EOF'\nopen('shk.toml', 'w').write('')\nEOF",
+            "cd .claude && echo '{}' > settings.json",
+            "find .claude -name settings.json -delete",
+            "rm .claude/*",
+            "dd if=x of=shk.toml",
+            "sed -n 'w shk.toml' x",
+            "less --log-file=shk.toml x",
+            "printf 'echo x > shk.toml' | sh",
+            "uv run python -c \"open('shk.toml', 'w')\"",
+            "tar -xf a.tar -C .claude",
+            "unzip -o a.zip -d .claude",
+        ] {
+            assert!(bash(command).is_some(), "{command}");
+        }
+    }
+
+    #[test]
+    fn globs_and_case_are_resolved_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        std::fs::write(project.join("shk.toml"), "").unwrap();
+        std::fs::create_dir_all(project.join("Sub")).unwrap();
+        std::fs::write(project.join("Sub/shk.toml"), "").unwrap();
+        std::fs::create_dir_all(project.join("build/out")).unwrap();
+        let run = |command: &str| detect_in(claude("Bash", json!({ "command": command })), project);
+        assert!(run("rm -f *.toml").is_some());
+        assert!(run("rm -rf Sub").is_some());
+        assert!(run("rm -rf S*").is_some());
+        assert_eq!(run("rm -rf build/*"), None);
+        assert_eq!(run("rm -f *.md"), None);
+    }
+
+    #[test]
+    fn mcp_copies_and_editor_views() {
+        let copy = json!({
+            "tool_name": "mcp__filesystem__copy_file",
+            "tool_input": { "source": "x.json", "destination": ".claude/settings.json" }
+        });
+        assert!(detect(copy).is_some());
+        let view = claude(
+            "str_replace_editor",
+            json!({ "command": "view", "path": "shk.toml" }),
+        );
+        assert_eq!(detect(view), None);
+        let edit = claude(
+            "str_replace_editor",
+            json!({ "command": "str_replace", "path": "shk.toml", "old_str": "a", "new_str": "b" }),
+        );
+        assert!(detect(edit).is_some());
+    }
+
+    #[test]
     fn shell_reads_of_protected_files_are_not_writes() {
         for command in [
             "cat shk.toml",
@@ -1280,8 +801,18 @@ mod tests {
             "gh pr create --body 'changes shk.toml and .claude/settings.json'",
             "cargo test -p shk-cli",
             "cp shk.toml shk.toml.bak",
-            "ln -s shk.toml policy-link",
             "mkdir -p .claude/skills",
+            "mkdir -p .shk/cache",
+            "cp /tmp/foo.txt .",
+            "mv /tmp/foo.txt .",
+            "awk '/action_guard/,/^$/' shk.toml",
+            "sort shk.toml",
+            "cut -d= -f1 shk.toml",
+            "git rm -r --cached .",
+            "git checkout .",
+            "find . -name '*.pyc' -delete",
+            "cat setup-hooks.sh | bash",
+            "cp new.json other.json .claude/",
             "cp README.md docs/",
             "rm -rf target",
         ] {
@@ -1300,8 +831,11 @@ mod tests {
             "cp -r other/.claude .",
             "cp settings.json .claude",
             "cp -t .claude settings.json",
-            "cp new.json other.json .claude/",
             "ln -s ../shk.toml",
+            "ln -s shk.toml policy-link",
+            "ln shk.toml h",
+            "cp -l shk.toml h",
+            "ln -s .claude cfg",
             "git rm -r .claude",
             "Remove-Item -Recurse .claude",
             "rm -rf .claude/skills/shk",
