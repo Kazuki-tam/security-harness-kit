@@ -234,10 +234,10 @@ fn redirection_targets(text: &str) -> Vec<RedirectionTarget> {
                 }
                 let (target, next) = read_redirection_word(&chars, index);
                 index = next;
-                let descriptor = target.text.is_empty()
-                    || target.text == "-"
-                    || target.text.chars().all(|c| c.is_ascii_digit());
-                if !(duplicates && descriptor) && !target.text.is_empty() {
+                // `2>&1` and `>&-` duplicate or close a descriptor.
+                let duplication = duplicates
+                    && (target.text == "-" || target.text.chars().all(|c| c.is_ascii_digit()));
+                if !(target.text.is_empty() || duplication) {
                     targets.push(target);
                 }
             }
