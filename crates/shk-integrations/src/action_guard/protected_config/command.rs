@@ -159,6 +159,7 @@ fn redirection_targets(text: &str) -> Vec<RedirectionTarget> {
     let chars: Vec<char> = text.chars().collect();
     let mut targets = Vec::new();
     let mut quote: Option<char> = None;
+    let mut heredocs: Vec<String> = Vec::new();
     let mut index = 0;
     while let Some(&ch) = chars.get(index) {
         index += 1;
@@ -171,6 +172,40 @@ fn redirection_targets(text: &str) -> Vec<RedirectionTarget> {
             continue;
         }
         match ch {
+            // A heredoc's body is text for the command, not shell: it is
+            // skipped up to the delimiter line.
+            '<' if chars.get(index) == Some(&'<') && chars.get(index + 1) != Some(&'<') => {
+                index += 1;
+                if chars.get(index) == Some(&'-') {
+                    index += 1;
+                }
+                while chars
+                    .get(index)
+                    .is_some_and(|next| matches!(next, ' ' | '\t'))
+                {
+                    index += 1;
+                }
+                let (delimiter, next) = read_redirection_word(&chars, index);
+                index = next;
+                if !delimiter.text.is_empty() {
+                    heredocs.push(delimiter.text);
+                }
+            }
+            '\n' if !heredocs.is_empty() => {
+                for delimiter in std::mem::take(&mut heredocs) {
+                    while index < chars.len() {
+                        let end = chars[index..]
+                            .iter()
+                            .position(|next| *next == '\n')
+                            .map_or(chars.len(), |offset| index + offset);
+                        let line: String = chars[index..end].iter().collect();
+                        index = (end + 1).min(chars.len());
+                        if line.trim() == delimiter {
+                            break;
+                        }
+                    }
+                }
+            }
             '\\' => index += 1,
             '\'' | '"' => quote = Some(ch),
             '#' if index == 1
@@ -280,6 +315,12 @@ thread_local! {
     static COMMAND_CONTEXT: RefCell<CommandContext> = RefCell::new(CommandContext::default());
 }
 
+/// Words that may stand in front of a command in its segment
+/// (`if cd .claude; then …`, `builtin cd .claude`).
+const COMMAND_PREFIX_WORDS: &[&str] = &[
+    "then", "do", "else", "if", "elif", "while", "until", "!", "time", "builtin", "command",
+];
+
 /// Commands that change the working directory of the commands after them.
 const DIRECTORY_CHANGE_COMMANDS: &[&str] = &["cd", "pushd", "chdir", "set-location", "sl"];
 
@@ -291,11 +332,10 @@ impl CommandContext {
             // after a separator, or after a keyword that starts a body.
             for segment in candidate.text.split([';', '&', '|', '\n', '(', '{']) {
                 let words = shell_words(segment);
-                let start = usize::from(
-                    words
-                        .first()
-                        .is_some_and(|word| matches!(*word, "then" | "do" | "else")),
-                );
+                let start = words
+                    .iter()
+                    .take_while(|word| COMMAND_PREFIX_WORDS.contains(*word))
+                    .count();
                 let (Some(command), Some(directory)) = (words.get(start), words.get(start + 1))
                 else {
                     continue;
@@ -567,7 +607,11 @@ pub(in crate::action_guard) fn command_write(
     // A word that opens with a quote is text, even one that reads `> FILE`.
     let quoted: Vec<bool> = parsed
         .iter()
-        .map(|word| text[word.start..].starts_with(['\'', '"', '$']))
+        .map(|word| {
+            let raw = &text[word.start..];
+            let raw = raw.strip_prefix('$').unwrap_or(raw);
+            raw.starts_with(['\'', '"']) && !raw.starts_with("''") && !raw.starts_with("\"\"")
+        })
         .collect();
     let unquoted: Vec<String> = parsed.into_iter().map(|word| word.text).collect();
     let arguments = CommandArguments::read(
@@ -1012,7 +1056,15 @@ fn written_paths(
     lower: &[&str],
     context: &CommandContext,
 ) -> Vec<WrittenPath> {
-    if (ARCHIVE_COMMANDS.contains(&cmd) || cmd == "zip") && !archive_extracts(lower) {
+    // `tar --remove-files`, `zip -m` and `7z a -sdel` delete what they pack.
+    let removes_packed = lower.iter().any(|word| {
+        matches!(*word, "--remove-files" | "--move" | "-sdel")
+            || (cmd == "zip" && is_short_options(word) && word.contains('m'))
+    });
+    if (ARCHIVE_COMMANDS.contains(&cmd) || cmd == "zip")
+        && !archive_extracts(lower)
+        && !removes_packed
+    {
         return created_archive(cmd, operands)
             .map(|archive| WrittenPath::new(archive, true))
             .into_iter()
@@ -1076,8 +1128,11 @@ fn written_paths(
             || matches!(*source, "." | "./")
             || source.ends_with("/.")
             || source.ends_with("\\.")
-            || (matches!(cmd, "cp" | "rsync") && source.len() > 1 && source.ends_with('/'));
-        if contents {
+            || (cmd == "rsync" && source.len() > 1 && source.ends_with('/'));
+        // `cp -r src/ dst` copies src's contents on macOS and src itself
+        // into dst with GNU cp: both are counted.
+        let either = cmd == "cp" && source.len() > 1 && source.ends_with('/');
+        if contents || either {
             match directory_entries(source, context) {
                 Some(names) => written.extend(
                     names
@@ -1086,7 +1141,8 @@ fn written_paths(
                 ),
                 None => written.push(WrittenPath::new(destination, true)),
             }
-        } else if directory {
+        }
+        if directory && !contents {
             for name in source_names(source, context) {
                 written.push(WrittenPath::new(format!("{into}/{name}"), true));
             }

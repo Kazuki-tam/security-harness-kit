@@ -772,6 +772,24 @@ mod tests {
         assert!(bash("# note\nrm shk.toml").is_some());
         assert!(bash("sed 's/a/b/w .shk/shk.toml' x").is_some());
         assert!(bash("cp -T bak .claude").is_some());
+        for command in [
+            "if cd .claude; then echo {} > settings.json; fi",
+            "builtin cd .claude && echo {} > settings.json",
+            "! cd .claude || echo {} > settings.json",
+            "cp -r shk/ skills/",
+            "tar -cf x.tar --remove-files shk.toml",
+            "zip -m out.zip shk.toml",
+            "cat <<'EOF' > shk.toml\nx\nEOF",
+            "cat <<EOF\nx\nEOF\necho x >| shk.toml",
+        ] {
+            assert!(bash(command).is_some(), "{command}");
+        }
+        for command in [
+            "gh pr create --body-file - <<'EOF'\nSettings now go > .claude/settings.json\nit's fine\nEOF",
+            "git commit -F - <<EOF\nwrite >| shk.toml\nEOF",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path();
@@ -797,8 +815,11 @@ mod tests {
         std::fs::create_dir_all(project.join("bak")).unwrap();
         std::fs::write(project.join("bak/settings.json"), "{}").unwrap();
         std::fs::create_dir_all(project.join(".claude")).unwrap();
+        std::fs::create_dir_all(project.join("foo/.claude")).unwrap();
+        std::fs::write(project.join("foo/.claude/settings.json"), "{}").unwrap();
         let run = |command: &str| detect_in(claude("Bash", json!({ "command": command })), project);
         for command in [
+            "cp -r foo/.claude/ .",
             "cp -r bak/. .claude",
             "cp -a bak/. .claude/",
             "cp -rT bak .claude",
