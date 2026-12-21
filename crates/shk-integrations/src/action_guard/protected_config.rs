@@ -843,6 +843,30 @@ mod tests {
         assert!(run("tar -czf shk.toml dist").is_some());
         assert!(run("tar -xzf a.tgz -C .claude").is_some());
         assert!(run("find . -name *.toml -delete").is_some());
+        assert_eq!(run("tar -tf .shk/x.tgz"), None);
+        assert_eq!(run("tar tf .shk/x.tgz"), None);
+        assert_eq!(run("tar --list -f .shk/x.tgz"), None);
+        assert!(run("tar -cf .shk/x.tgz dist").is_some());
+    }
+
+    #[test]
+    fn redirections_inside_quoted_command_substitutions_are_found() {
+        for command in [
+            r#"echo "$(echo x >| shk.toml)""#,
+            r#"echo "$(echo x > shk.toml)""#,
+            r#"echo "$(echo x &> shk.toml)""#,
+            "echo \"`echo x >| shk.toml`\"",
+            r#"true "$(printf x >| .claude/settings.json)""#,
+        ] {
+            assert!(bash(command).is_some(), "{command}");
+        }
+        for command in [
+            r#"echo "$(echo x >| notes.txt)""#,
+            r#"echo '$(echo x >| shk.toml)'"#,
+            r#"echo ">(shk.toml)""#,
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
     }
 
     #[test]
@@ -946,6 +970,8 @@ mod tests {
             "sort shk.toml",
             "cut -d= -f1 shk.toml",
             "git rm -r --cached .",
+            "tar -tf .shk/x.tgz",
+            "tar --list -f shk.toml",
             "git checkout .",
             "find . -name '*.pyc' -delete",
             "cat setup-hooks.sh | bash",
