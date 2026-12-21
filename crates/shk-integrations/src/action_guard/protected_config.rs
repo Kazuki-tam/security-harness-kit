@@ -734,6 +734,85 @@ mod tests {
     }
 
     #[test]
+    fn every_spelling_of_an_output_redirection_is_found() {
+        for command in [
+            ">shk.toml",
+            "x 2>|shk.toml",
+            "echo x 1>|shk.toml",
+            "x &>shk.toml",
+            "x &>> shk.toml",
+            "cat x >& shk.toml",
+            "cat x >'.claude/settings.json'",
+            "bash -c 'x 2>|shk.toml'",
+        ] {
+            assert!(bash(command).is_some(), "{command}");
+        }
+        for command in [
+            "x 2>&1",
+            "x >&-",
+            "echo '> shk.toml'",
+            "make # > shk.toml",
+            "x > >(tee log)",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn comments_and_quoted_globs_are_not_paths() {
+        for command in [
+            "cargo build # touches shk.toml",
+            "$'# update docs for shk.toml\\ncargo test'",
+            "# rm -rf .claude",
+            "yq -I4 . .shk/shk.toml",
+            "grep -rn cd .claude; echo '{}' > settings.json",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        assert!(bash("# note\nrm shk.toml").is_some());
+        assert!(bash("sed 's/a/b/w .shk/shk.toml' x").is_some());
+        assert!(bash("cp -T bak .claude").is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        std::fs::write(project.join("shk.toml"), "").unwrap();
+        std::fs::create_dir_all(project.join("dist")).unwrap();
+        std::fs::write(project.join("dist/app.js"), "").unwrap();
+        let run = |command: &str| detect_in(claude("Bash", json!({ "command": command })), project);
+        assert_eq!(run("find . -name '*.toml' -exec wc -l {} +"), None);
+        assert_eq!(run("cp -r dist/* ."), None);
+        assert_eq!(run("cp -r dist/. ."), None);
+        assert_eq!(run("tar -czf /tmp/out.tgz *"), None);
+        assert_eq!(run("tar cf out.tar *"), None);
+        assert_eq!(run("zip -r out.zip ."), None);
+        assert!(run("tar -czf shk.toml dist").is_some());
+        assert!(run("tar -xzf a.tgz -C .claude").is_some());
+        assert!(run("find . -name *.toml -delete").is_some());
+    }
+
+    #[test]
+    fn copies_of_a_directory_s_contents_over_protected_config_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        std::fs::create_dir_all(project.join("bak")).unwrap();
+        std::fs::write(project.join("bak/settings.json"), "{}").unwrap();
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        let run = |command: &str| detect_in(claude("Bash", json!({ "command": command })), project);
+        for command in [
+            "cp -r bak/. .claude",
+            "cp -a bak/. .claude/",
+            "cp -rT bak .claude",
+            "ditto bak .claude",
+            "cp -r bak/ .claude",
+            "cp bak/* .claude/",
+            "cp -a /nonexistent/evil/. .claude/",
+        ] {
+            assert!(run(command).is_some(), "{command}");
+        }
+        assert_eq!(run("cp -r bak/. backup"), None);
+    }
+
+    #[test]
     fn globs_and_case_are_resolved_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path();

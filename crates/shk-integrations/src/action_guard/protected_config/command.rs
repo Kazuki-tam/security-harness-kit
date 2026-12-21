@@ -15,6 +15,7 @@ use super::{
 };
 use serde_json::Value;
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Words in a command that may lead to protected configuration: the names
@@ -88,13 +89,33 @@ pub(super) fn command_write_in_payload(
         .iter()
         .any(|candidate| names_protected_path(&candidate.text));
     let context = CommandContext::new(bases, &candidates);
-    let matched = context.enter(|| {
-        detect_payload_commands(
+    let texts: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.text.clone())
+        .collect();
+    let (matched, redirected) = context.enter(|| {
+        let matched = detect_payload_commands(
             candidates,
             ActionGuardProfile::ProtectedConfig,
             &ActionGuardConfig::default(),
-        )
-    })?;
+        );
+        if matched
+            .as_ref()
+            .is_some_and(|matched| matched.category == CATEGORY)
+        {
+            return (matched, None);
+        }
+        // The parser splits `>|` and `&>` at their `|` and `&`; the text
+        // as written is read for them.
+        let redirected = texts
+            .iter()
+            .find_map(|text| redirected_protected_file(text));
+        (matched, redirected)
+    });
+    if let Some(target) = redirected {
+        return Some(ProtectedConfigWrite::new(format!("output to {target}")));
+    }
+    let matched = matched?;
     if matched.category == CATEGORY {
         return Some(ProtectedConfigWrite::new(matched.reason));
     }
@@ -104,6 +125,129 @@ pub(super) fn command_write_in_payload(
     // for a write to it.
     names_protected_path
         .then(|| ProtectedConfigWrite::new("a command that shk could not fully analyse"))
+}
+
+/// The first file an output redirection in `text` writes that reaches
+/// protected configuration. Read from the text as written, apart from the
+/// parser, so that every spelling of the operator counts (`>`, `>>`, `>|`,
+/// `>&`, `&>`, `&>>`, with or without a file descriptor and spaces).
+fn redirected_protected_file(text: &str) -> Option<String> {
+    let mut context = CommandContext::current();
+    let targets = redirection_targets(text);
+    context.globs = targets
+        .iter()
+        .filter(|target| target.glob)
+        .map(|target| target.text.clone())
+        .collect();
+    targets
+        .into_iter()
+        .map(|target| target.text)
+        .find(|target| context.reaches_protected_file(target))
+}
+
+/// A file named after an output redirection operator.
+struct RedirectionTarget {
+    text: String,
+    /// The name holds an unquoted glob character.
+    glob: bool,
+}
+
+/// The files the output redirections in `text` name, quotes removed. Text
+/// in quotes and in comments is skipped; a duplication of a file
+/// descriptor (`2>&1`, `>&-`) names no file.
+fn redirection_targets(text: &str) -> Vec<RedirectionTarget> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut targets = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut index = 0;
+    while let Some(&ch) = chars.get(index) {
+        index += 1;
+        if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+            } else if ch == '\\' && open == '"' {
+                index += 1;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => index += 1,
+            '\'' | '"' => quote = Some(ch),
+            '#' if index == 1
+                || chars
+                    .get(index - 2)
+                    .is_some_and(|before| before.is_whitespace() || ";&|(".contains(*before)) =>
+            {
+                while chars.get(index).is_some_and(|next| *next != '\n') {
+                    index += 1;
+                }
+            }
+            '>' => {
+                let mut duplicates = false;
+                while let Some(next) = chars
+                    .get(index)
+                    .filter(|next| matches!(next, '>' | '|' | '&'))
+                {
+                    duplicates |= *next == '&';
+                    index += 1;
+                }
+                while chars
+                    .get(index)
+                    .is_some_and(|next| matches!(next, ' ' | '\t'))
+                {
+                    index += 1;
+                }
+                let (target, next) = read_redirection_word(&chars, index);
+                index = next;
+                let descriptor = target.text.is_empty()
+                    || target.text == "-"
+                    || target.text.chars().all(|c| c.is_ascii_digit());
+                if !(duplicates && descriptor) && !target.text.is_empty() {
+                    targets.push(target);
+                }
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+/// The shell word that starts at `start`, quotes and backslashes removed,
+/// and the index after it.
+fn read_redirection_word(chars: &[char], start: usize) -> (RedirectionTarget, usize) {
+    let mut text = String::new();
+    let mut glob = false;
+    let mut quote: Option<char> = None;
+    let mut index = start;
+    while let Some(&ch) = chars.get(index) {
+        if let Some(open) = quote {
+            index += 1;
+            if ch == open {
+                quote = None;
+            } else {
+                text.push(ch);
+            }
+            continue;
+        }
+        if ch.is_whitespace() || ";&|()<>".contains(ch) {
+            break;
+        }
+        index += 1;
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '\\' => {
+                if let Some(&next) = chars.get(index) {
+                    text.push(next);
+                    index += 1;
+                }
+            }
+            _ => {
+                glob |= matches!(ch, '*' | '?' | '[');
+                text.push(ch);
+            }
+        }
+    }
+    (RedirectionTarget { text, glob }, index)
 }
 
 fn mentions_protected_config(text: &str) -> bool {
@@ -127,6 +271,9 @@ struct CommandContext {
     /// Directories the command changes to (`cd .claude && …`), as written:
     /// a relative path is also read as one inside them.
     directories: Vec<String>,
+    /// Words of the command being read that hold an unquoted glob, which
+    /// the shell expands; a quoted `'*.toml'` is a pattern for the command.
+    globs: HashSet<String>,
 }
 
 thread_local! {
@@ -140,13 +287,24 @@ impl CommandContext {
     fn new(bases: &[PathBuf], candidates: &[CommandCandidate]) -> Self {
         let mut directories: Vec<String> = Vec::new();
         for candidate in candidates {
-            let words = shell_words(&candidate.text);
-            for pair in words.windows(2) {
-                if DIRECTORY_CHANGE_COMMANDS.contains(&pair[0].to_ascii_lowercase().as_str())
-                    && !pair[1].starts_with('-')
-                    && !directories.iter().any(|known| known == pair[1])
+            // A directory change is a command of its own: the first word
+            // after a separator, or after a keyword that starts a body.
+            for segment in candidate.text.split([';', '&', '|', '\n', '(', '{']) {
+                let words = shell_words(segment);
+                let start = usize::from(
+                    words
+                        .first()
+                        .is_some_and(|word| matches!(*word, "then" | "do" | "else")),
+                );
+                let (Some(command), Some(directory)) = (words.get(start), words.get(start + 1))
+                else {
+                    continue;
+                };
+                if DIRECTORY_CHANGE_COMMANDS.contains(&command.to_ascii_lowercase().as_str())
+                    && !directory.starts_with('-')
+                    && !directories.iter().any(|known| known == directory)
                 {
-                    directories.push(pair[1].to_string());
+                    directories.push(directory.to_string());
                 }
             }
         }
@@ -162,6 +320,7 @@ impl CommandContext {
         Self {
             bases: all_bases,
             directories,
+            globs: HashSet::new(),
         }
     }
 
@@ -175,6 +334,7 @@ impl CommandContext {
         }
         let previous = COMMAND_CONTEXT.with(|current| current.replace(self));
         let _reset = Reset(previous);
+        GLOB_STATE.with(|state| *state.borrow_mut() = GlobState::new());
         run()
     }
 
@@ -199,7 +359,7 @@ impl CommandContext {
                     .map(|directory| format!("{}/{word}", directory.trim_end_matches('/'))),
             );
         }
-        if has_glob(word) {
+        if self.globs.contains(word) {
             forms.extend(expand_glob(word, &self.bases));
             forms.extend(protected_glob_matches(word));
         }
@@ -247,10 +407,69 @@ fn has_glob(word: &str) -> bool {
 /// followed further.
 const GLOB_EXPANSION_LIMIT: usize = 1024;
 
+/// Most entries read from one directory while expanding a glob.
+const GLOB_DIRECTORY_ENTRY_LIMIT: usize = 4096;
+
+/// Most directory entries read for one payload, over all its globs.
+const GLOB_ENTRY_BUDGET: usize = 16384;
+
+/// The directory reading done for one payload: what is left of
+/// [`GLOB_ENTRY_BUDGET`], and the globs already expanded.
+struct GlobState {
+    budget: usize,
+    expanded: HashMap<String, Vec<String>>,
+}
+
+impl GlobState {
+    fn new() -> Self {
+        Self {
+            budget: GLOB_ENTRY_BUDGET,
+            expanded: HashMap::new(),
+        }
+    }
+}
+
+thread_local! {
+    static GLOB_STATE: RefCell<GlobState> = RefCell::new(GlobState::new());
+}
+
+/// The names in `directory`, at most [`GLOB_DIRECTORY_ENTRY_LIMIT`] of them
+/// and no more than the payload's budget has left.
+fn directory_names(directory: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let allowed = GLOB_STATE.with(|state| state.borrow().budget.min(GLOB_DIRECTORY_ENTRY_LIMIT));
+    let names: Vec<String> = entries
+        .take(allowed)
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    GLOB_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.budget = state.budget.saturating_sub(names.len().max(1));
+    });
+    names
+}
+
 /// The paths on disk a shell glob matches, component by component, tried
 /// against each of `bases` for a relative glob. A leading `.` is matched
 /// only by a pattern that starts with one, as in the shell.
 fn expand_glob(pattern: &str, bases: &[PathBuf]) -> Vec<String> {
+    if let Some(known) = GLOB_STATE.with(|state| state.borrow().expanded.get(pattern).cloned()) {
+        return known;
+    }
+    let matches = expand_glob_uncached(pattern, bases);
+    GLOB_STATE.with(|state| {
+        state
+            .borrow_mut()
+            .expanded
+            .insert(pattern.to_string(), matches.clone());
+    });
+    matches
+}
+
+fn expand_glob_uncached(pattern: &str, bases: &[PathBuf]) -> Vec<String> {
     let path = Path::new(pattern);
     let roots: Vec<PathBuf> = if path.is_absolute() {
         vec![PathBuf::from("/")]
@@ -276,16 +495,12 @@ fn expand_glob(pattern: &str, bases: &[PathBuf]) -> Vec<String> {
                     }
                     continue;
                 }
-                let Ok(entries) = std::fs::read_dir(directory) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
+                for name in directory_names(directory) {
                     if name.starts_with('.') && !component.starts_with('.') {
                         continue;
                     }
                     if glob_matches_any(component, &[name.as_str()]) {
-                        next.push(entry.path());
+                        next.push(directory.join(name));
                     }
                     if next.len() >= GLOB_EXPANSION_LIMIT {
                         break;
@@ -329,18 +544,42 @@ pub(in crate::action_guard) fn command_write(
     {
         return Some(action);
     }
-    let unquoted: Vec<String> = shell_words_unquoted(command.trim(), ansi_c)
-        .into_iter()
-        .map(|word| word.text)
+    let text = command.trim();
+    let mut parsed = shell_words_unquoted(text, ansi_c);
+    // A comment is not part of the command (`cargo build # see shk.toml`).
+    if let Some(comment) = parsed
+        .iter()
+        .position(|word| text[word.start..].starts_with('#'))
+    {
+        if comment == 0 {
+            return None;
+        }
+        let start = parsed[comment].start;
+        let end = text[start..].find('\n').map(|offset| start + offset);
+        parsed.retain(|word| word.start < start || end.is_some_and(|end| word.start > end));
+    }
+    let mut context = CommandContext::current();
+    context.globs = parsed
+        .iter()
+        .filter(|word| word.glob)
+        .map(|word| word.text.clone())
         .collect();
-    let arguments = CommandArguments::read(unquoted.get(1..).unwrap_or_default());
+    // A word that opens with a quote is text, even one that reads `> FILE`.
+    let quoted: Vec<bool> = parsed
+        .iter()
+        .map(|word| text[word.start..].starts_with(['\'', '"', '$']))
+        .collect();
+    let unquoted: Vec<String> = parsed.into_iter().map(|word| word.text).collect();
+    let arguments = CommandArguments::read(
+        unquoted.get(1..).unwrap_or_default(),
+        quoted.get(1..).unwrap_or_default(),
+    );
     let lower: Vec<String> = arguments
         .operands
         .iter()
         .map(|word| word.to_ascii_lowercase())
         .collect();
     let lower: Vec<&str> = lower.iter().map(String::as_str).collect();
-    let context = CommandContext::current();
 
     if let Some(target) = arguments
         .outputs
@@ -349,10 +588,21 @@ pub(in crate::action_guard) fn command_write(
     {
         return Some(format!("`{cmd}` output to {target}"));
     }
-    if read_only_command(cmd, &lower) {
+    if read_only_command(cmd, &lower, &arguments.operands) {
         return None;
     }
-    let written = written_paths(cmd, &arguments.operands, &lower, &context.bases);
+    // The script a shell is handed on its command line (`bash -c '… 2>|
+    // shk.toml'`), read for redirections as written.
+    if SHELL_COMMANDS.contains(&cmd)
+        && let Some(target) = arguments
+            .operands
+            .iter()
+            .filter(|operand| operand.contains('>'))
+            .find_map(|operand| redirected_protected_file(operand))
+    {
+        return Some(format!("`{cmd}` output to {target}"));
+    }
+    let written = written_paths(cmd, &arguments.operands, &lower, &context);
     if let Some(path) = written
         .iter()
         .find(|path| context.reaches_protected_file(&path.path))
@@ -395,15 +645,17 @@ struct CommandArguments<'w> {
 }
 
 impl<'w> CommandArguments<'w> {
-    fn read(words: &'w [String]) -> Self {
+    /// `quoted` tells, word by word, whether the word opens with a quote.
+    fn read(words: &'w [String], quoted: &[bool]) -> Self {
         let mut arguments = Self {
             outputs: Vec::new(),
             operands: Vec::new(),
         };
         let mut index = 0;
         while let Some(word) = words.get(index) {
+            let literal = quoted.get(index).copied().unwrap_or(false);
             index += 1;
-            if let Some(rest) = strip_redirection_operator(word) {
+            if let Some(rest) = strip_redirection_operator(word).filter(|_| !literal) {
                 // The operator is ASCII, so this is a char boundary.
                 let operator = &word[..word.len() - rest.len()];
                 let target = if rest.is_empty() {
@@ -533,8 +785,8 @@ const SHK_READ_ONLY_SUBCOMMANDS: &[&str] = &["scan", "doctor", "audit", "mcp", "
 
 /// True when the command reads the files it names and writes none of them.
 /// `operands` are its lower-case words after the command, output targets
-/// taken out.
-fn read_only_command(cmd: &str, operands: &[&str]) -> bool {
+/// taken out, and `raw` the same words as written.
+fn read_only_command(cmd: &str, operands: &[&str], raw: &[&str]) -> bool {
     let has_short = |letter: char| {
         operands
             .iter()
@@ -546,8 +798,12 @@ fn read_only_command(cmd: &str, operands: &[&str]) -> bool {
         "less" | "tree" | "sort" | "base64" => !has_short('o'),
         // `xxd -r IN OUT` writes OUT.
         "xxd" => !has_short('r'),
-        // `yq -i` edits in place.
-        "yq" => !has_short('i') && !operands.contains(&"--inplace"),
+        // `yq -i` edits in place; `-I` sets the indent.
+        "yq" => {
+            !raw.iter()
+                .any(|word| is_short_options(word) && word.contains('i'))
+                && !operands.contains(&"--inplace")
+        }
         // `sed -i` edits in place (`-I` on BSD; the words are lower case),
         // and a script may write a file (`w FILE`).
         "sed" => {
@@ -575,14 +831,18 @@ fn read_only_command(cmd: &str, operands: &[&str]) -> bool {
     }
 }
 
+/// Shells, which run the script they are handed.
+const SHELL_COMMANDS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "eval"];
+
 /// Text processors whose script may write a file it names.
 const SCRIPT_WRITING_COMMANDS: &[&str] = &["sed", "awk", "gawk", "mawk", "nawk"];
 
 /// True when a script word (not itself a path) names a protected file:
 /// `sed -n 'w shk.toml'`, `awk '{print > "shk.toml"}'`.
 fn script_names_protected_path(operands: &[&str]) -> bool {
+    // A script has spaces in it (`s/a/b/w shk.toml`); a file name rarely.
     operands.iter().any(|operand| {
-        !is_protected_config_path(operand)
+        operand.contains(char::is_whitespace)
             && shell_words(operand)
                 .iter()
                 .any(|word| is_protected_config_path(word))
@@ -659,12 +919,7 @@ fn replaces_paths(cmd: &str, operands: &[&str]) -> Option<Reach> {
         return Some(Reach::Contents);
     }
     if ARCHIVE_COMMANDS.contains(&cmd) {
-        let extracts = operands.iter().any(|word| {
-            matches!(*word, "--extract" | "--get" | "x" | "e")
-                || (word.starts_with('-') && !word.starts_with("--") && word.contains('x'))
-                || (!word.starts_with('-') && operands.first() == Some(word) && word.contains('x'))
-        });
-        return extracts.then_some(Reach::Contents);
+        return archive_extracts(operands).then_some(Reach::Contents);
     }
     // These name a directory by a pattern more often than they mean it:
     // only a directory of a protected name counts (`find .claude -delete`,
@@ -677,6 +932,41 @@ fn replaces_paths(cmd: &str, operands: &[&str]) -> Option<Reach> {
         && git_subcommand(operands)
             .is_some_and(|sub| matches!(sub, "rm" | "mv" | "clean" | "checkout" | "restore")))
     .then_some(Reach::Name)
+}
+
+/// True when an archiver's words (lower case) ask it to extract.
+fn archive_extracts(operands: &[&str]) -> bool {
+    operands.iter().any(|word| {
+        matches!(*word, "--extract" | "--get" | "x" | "e")
+            || (word.starts_with('-') && !word.starts_with("--") && word.contains('x'))
+            || (!word.starts_with('-') && operands.first() == Some(word) && word.contains('x'))
+    })
+}
+
+/// The archive an archiver that does not extract writes: the value of
+/// `-f` (`tar -czf out.tgz *`, `tar cf out.tar …`, `--file=out.tar`) or
+/// the first operand of `zip` and the second of `7z a`. The files it packs
+/// are only read.
+fn created_archive<'w>(cmd: &str, operands: &[&'w str]) -> Option<&'w str> {
+    let plain: Vec<&str> = operands
+        .iter()
+        .copied()
+        .filter(|word| !word.starts_with('-'))
+        .collect();
+    match cmd {
+        "zip" => plain.first().copied(),
+        "7z" | "7za" => plain.get(1).copied(),
+        _ => operands.iter().enumerate().find_map(|(index, word)| {
+            if let Some(value) = word.strip_prefix("--file=") {
+                return Some(value);
+            }
+            let bundled = (word.starts_with('-') && !word.starts_with("--"))
+                || (index == 0 && !word.starts_with('-'));
+            (*word == "--file" || (bundled && word.ends_with('f')))
+                .then(|| operands.get(index + 1).copied())
+                .flatten()
+        }),
+    }
 }
 
 /// Commands that copy or link their sources to a destination.
@@ -710,15 +1000,24 @@ impl WrittenPath {
 /// or the sources' names in it when that is a directory (`cp -r src/.claude
 /// .` writes `./.claude`); the destination is the `-t` directory, else the
 /// last operand (`ln -s TARGET` with one operand links TARGET's name here).
-/// A move also removes its sources, and a link (`ln`, `cp -l`, `cp -s`)
-/// makes a second name for them through which they can be written. Any
-/// other command may write any of its words.
+/// A copy of a directory's contents (`cp -r bak/. .claude`, `cp -T`,
+/// `ditto`, `rsync src/ dst`) writes the names in that directory, or, when
+/// they cannot be listed, replaces the destination. A move also removes its
+/// sources, and a link (`ln`, `cp -l`, `cp -s`) makes a second name for them
+/// through which they can be written. Any other command may write any of
+/// its words.
 fn written_paths(
     cmd: &str,
     operands: &[&str],
     lower: &[&str],
-    bases: &[PathBuf],
+    context: &CommandContext,
 ) -> Vec<WrittenPath> {
+    if (ARCHIVE_COMMANDS.contains(&cmd) || cmd == "zip") && !archive_extracts(lower) {
+        return created_archive(cmd, operands)
+            .map(|archive| WrittenPath::new(archive, true))
+            .into_iter()
+            .collect();
+    }
     let moves = MOVE_COMMANDS.contains(&cmd);
     if !moves && !COPY_COMMANDS.contains(&cmd) {
         return operands
@@ -732,13 +1031,20 @@ fn written_paths(
                 matches!(*word, "--link" | "--symbolic-link")
                     || (is_short_options(word) && (word.contains('l') || word.contains('s')))
             }));
+    // `-T` (`--no-target-directory`) copies onto the destination itself.
+    let onto = operands.iter().any(|word| {
+        word.eq_ignore_ascii_case("--no-target-directory")
+            || (is_short_options(word) && word.contains('T'))
+    });
     let mut sources = Vec::new();
     let mut destination = None;
     let mut index = 0;
     while let Some(word) = operands.get(index).copied() {
         index += 1;
         let lower_word = word.to_ascii_lowercase();
-        if TARGET_DIRECTORY_OPTIONS.contains(&lower_word.as_str()) {
+        // `-t` is case-sensitive (`-T` is the opposite); the long and
+        // PowerShell spellings are not.
+        if word == "-t" || matches!(lower_word.as_str(), "--target-directory" | "-destination") {
             destination = operands.get(index).copied();
             index += 1;
         } else if let Some(option) = TARGET_DIRECTORY_OPTIONS.iter().find(|option| {
@@ -757,23 +1063,32 @@ fn written_paths(
             None => return Vec::new(),
         },
     };
-    let directory = directory
-        || destination.ends_with(['/', '\\'])
-        || matches!(destination, "." | "..")
-        || is_directory(destination, bases);
+    let directory = !onto
+        && (directory
+            || destination.ends_with(['/', '\\'])
+            || matches!(destination, "." | "..")
+            || is_directory(destination, &context.bases));
+    let into = destination.trim_end_matches(['/', '\\']);
     let mut written = vec![WrittenPath::new(destination, !directory)];
     for source in &sources {
-        if directory {
-            let name = source
-                .trim_end_matches(['/', '\\'])
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(source);
-            if !name.is_empty() && name != "." && name != ".." {
-                written.push(WrittenPath::new(
-                    format!("{}/{name}", destination.trim_end_matches(['/', '\\'])),
-                    true,
-                ));
+        let contents = onto
+            || cmd == "ditto"
+            || matches!(*source, "." | "./")
+            || source.ends_with("/.")
+            || source.ends_with("\\.")
+            || (matches!(cmd, "cp" | "rsync") && source.len() > 1 && source.ends_with('/'));
+        if contents {
+            match directory_entries(source, context) {
+                Some(names) => written.extend(
+                    names
+                        .into_iter()
+                        .map(|name| WrittenPath::new(format!("{into}/{name}"), true)),
+                ),
+                None => written.push(WrittenPath::new(destination, true)),
+            }
+        } else if directory {
+            for name in source_names(source, context) {
+                written.push(WrittenPath::new(format!("{into}/{name}"), true));
             }
         }
         if moves || links {
@@ -781,6 +1096,49 @@ fn written_paths(
         }
     }
     written
+}
+
+/// The names a copied source takes in the destination directory: its last
+/// component, or for a glob the last components of what it matches.
+fn source_names(source: &str, context: &CommandContext) -> Vec<String> {
+    let last = |path: &str| {
+        path.trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+            .to_string()
+    };
+    let names = if context.globs.contains(source) {
+        expand_glob(source, &context.bases)
+            .iter()
+            .map(|path| last(path))
+            .collect()
+    } else {
+        vec![last(source)]
+    };
+    names
+        .into_iter()
+        .filter(|name| !name.is_empty() && name != "." && name != "..")
+        .collect()
+}
+
+/// The names in the directory `source` leads to, or `None` when it is not
+/// a directory shk can list.
+fn directory_entries(source: &str, context: &CommandContext) -> Option<Vec<String>> {
+    let path = Path::new(source);
+    if source.starts_with('~') {
+        return None;
+    }
+    let directory = if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        context
+            .bases
+            .iter()
+            .map(|base| base.join(path))
+            .find(|joined| joined.is_dir())
+    }?;
+    directory.is_dir().then(|| directory_names(&directory))
 }
 
 /// True when `path`, tried against each of `bases`, is a directory.
