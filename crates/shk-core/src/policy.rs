@@ -525,8 +525,8 @@ pub struct ActionGuardSection {
     /// What a write by the AI agent to shk's own configuration (`shk.toml`,
     /// `.shk/`, AI hook settings) leads to: `ask` (default) for the user's
     /// approval, `deny`, or `allow`. Independent of `enabled`, `profile` and
-    /// `allow`. Hooks read it only from the policy of the project they run
-    /// for, never from one a payload path leads to.
+    /// `allow`. The project's own policy decides; a policy that only a
+    /// payload path leads to may tighten this to `deny` but cannot loosen it.
     #[serde(default = "default_protected_config")]
     pub protected_config: String,
 }
