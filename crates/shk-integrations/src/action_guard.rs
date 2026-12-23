@@ -5429,6 +5429,8 @@ struct ShellWord {
     end: usize,
     /// The word holds an unquoted `*`, `?` or `[`, so the shell may expand it.
     glob: bool,
+    /// The word holds an unquoted `{`, so the shell may expand a brace list.
+    brace: bool,
 }
 
 /// Splits a simple command into words the way a POSIX shell does: quotes and
@@ -5442,6 +5444,7 @@ fn shell_words_unquoted(command: &str, ansi_c: bool) -> Vec<ShellWord> {
         text: &mut String,
         start: &mut Option<usize>,
         glob: &mut bool,
+        brace: &mut bool,
         end: usize,
     ) {
         if let Some(start) = start.take() {
@@ -5450,6 +5453,7 @@ fn shell_words_unquoted(command: &str, ansi_c: bool) -> Vec<ShellWord> {
                 start,
                 end,
                 glob: std::mem::take(glob),
+                brace: std::mem::take(brace),
             });
         }
     }
@@ -5458,6 +5462,7 @@ fn shell_words_unquoted(command: &str, ansi_c: bool) -> Vec<ShellWord> {
     let mut text = String::new();
     let mut start = None;
     let mut glob = false;
+    let mut brace = false;
     let mut quote = None;
     let mut after_dollar = false;
     let mut chars = command.char_indices().peekable();
@@ -5501,7 +5506,9 @@ fn shell_words_unquoted(command: &str, ansi_c: bool) -> Vec<ShellWord> {
             None => {}
         }
         if ch.is_whitespace() {
-            flush(&mut words, &mut text, &mut start, &mut glob, index);
+            flush(
+                &mut words, &mut text, &mut start, &mut glob, &mut brace, index,
+            );
             continue;
         }
         if start.is_none() {
@@ -5526,7 +5533,9 @@ fn shell_words_unquoted(command: &str, ansi_c: bool) -> Vec<ShellWord> {
                     && !text.ends_with(['<', '>', '&'])
                     && !text.chars().all(|c| c.is_ascii_digit())
                 {
-                    flush(&mut words, &mut text, &mut start, &mut glob, index);
+                    flush(
+                        &mut words, &mut text, &mut start, &mut glob, &mut brace, index,
+                    );
                     start = Some(index);
                 }
                 text.push(ch);
@@ -5535,11 +5544,19 @@ fn shell_words_unquoted(command: &str, ansi_c: bool) -> Vec<ShellWord> {
                 // `$$` is the PID parameter: a quote after it is a plain quote.
                 after_dollar = ch == '$' && !was_after_dollar;
                 glob |= matches!(ch, '*' | '?' | '[');
+                brace |= ch == '{';
                 text.push(ch);
             }
         }
     }
-    flush(&mut words, &mut text, &mut start, &mut glob, command.len());
+    flush(
+        &mut words,
+        &mut text,
+        &mut start,
+        &mut glob,
+        &mut brace,
+        command.len(),
+    );
     words
 }
 

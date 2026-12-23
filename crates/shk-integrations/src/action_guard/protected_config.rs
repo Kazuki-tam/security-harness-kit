@@ -745,6 +745,12 @@ mod tests {
             "uniq -c -f 1 README.md .claude/settings.json",
             "cat <<< \"x\"\necho evil >| shk.toml",
             "cat <<<x\necho evil &> shk.toml",
+            "echo x > sh\\\nk.toml",
+            "echo x > sh''\\\nk.toml",
+            r#"echo x > $'\x73hk.toml'"#,
+            r#"echo x > $'\163hk.toml'"#,
+            r#"echo x > sh$'\x6b'.toml"#,
+            "echo x > $\\\n'\\x73hk.toml'",
         ] {
             assert!(bash(command).is_some(), "{command}");
         }
@@ -752,6 +758,10 @@ mod tests {
             "sort shk.toml | uniq",
             "uniq -c shk.toml",
             "uniq -f 2 shk.toml",
+            "uniq shk.toml /tmp/out",
+            "uniq --skip-fields 1 shk.toml",
+            "uniq --skip-fields=1 shk.toml",
+            "rm 's{hk,x}.toml'",
             "echo ${arr[0]} {a,b}",
             "cat <<< \"x\" > out.txt",
         ] {

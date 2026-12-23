@@ -6,8 +6,9 @@
 
 use super::super::{
     ActionGuardConfig, ActionGuardProfile, CommandCandidate, brace_expansions,
-    candidate_command_strings, detect_payload_commands, glob_matches_any, is_patch_tool_payload,
-    shell_words, shell_words_unquoted, strip_redirection_operator,
+    candidate_command_strings, decode_ansi_c_quotes, detect_payload_commands, glob_matches_any,
+    is_patch_tool_payload, join_line_continuations, shell_words, shell_words_unquoted,
+    strip_redirection_operator,
 };
 use super::{
     CATEGORY, PROTECTED_FILE_SUFFIXES, ProtectedConfigWrite, contains_protected_config,
@@ -23,10 +24,12 @@ use std::path::{Path, PathBuf};
 /// commands that remove, move, copy or extract over a directory, and the
 /// characters of globs and brace lists. A command without any of them is
 /// not read again by the protected-config pass, so the pass costs little
-/// for most commands. They are looked for with quotes and backslashes taken
-/// out, as the shell reads the words (`sh''k.toml`). A path spelt so that
-/// none of them appears (built from parts at run time, or reached through a
-/// symlink of another name made earlier) is beyond what a hook can see.
+/// for most commands. They are looked for after the shell's own reading:
+/// line continuations joined, ANSI-C quoting decoded, and quotes and
+/// backslashes taken out (`sh''k.toml`, `$'\x73hk.toml'`). A path spelt so
+/// that none of them appears (built from parts at run time, or reached
+/// through a symlink of another name made earlier) is beyond what a hook
+/// can see.
 const COMMAND_MARKERS: &[&str] = &[
     "shk",
     "settings",
@@ -142,6 +145,11 @@ fn redirected_protected_file(text: &str) -> Option<String> {
         .filter(|target| target.glob)
         .map(|target| target.text.clone())
         .collect();
+    context.braces = targets
+        .iter()
+        .filter(|target| target.brace)
+        .map(|target| target.text.clone())
+        .collect();
     targets
         .into_iter()
         .map(|target| target.text)
@@ -153,6 +161,8 @@ struct RedirectionTarget {
     text: String,
     /// The name holds an unquoted glob character.
     glob: bool,
+    /// The name holds an unquoted `{`.
+    brace: bool,
 }
 
 /// The files the output redirections in `text` name, quotes removed. Text
@@ -272,6 +282,7 @@ fn redirection_targets_at(text: &str, depth: usize) -> Vec<RedirectionTarget> {
 fn read_redirection_word(chars: &[char], start: usize) -> (RedirectionTarget, usize) {
     let mut text = String::new();
     let mut glob = false;
+    let mut brace = false;
     let mut quote: Option<char> = None;
     let mut index = start;
     while let Some(&ch) = chars.get(index) {
@@ -298,11 +309,12 @@ fn read_redirection_word(chars: &[char], start: usize) -> (RedirectionTarget, us
             }
             _ => {
                 glob |= matches!(ch, '*' | '?' | '[');
+                brace |= ch == '{';
                 text.push(ch);
             }
         }
     }
-    (RedirectionTarget { text, glob }, index)
+    (RedirectionTarget { text, glob, brace }, index)
 }
 
 /// The body of a `$(…)` or backtick substitution that starts at `start`,
@@ -359,6 +371,28 @@ fn command_substitution_body(chars: &[char], start: usize) -> Option<(String, us
 }
 
 fn mentions_protected_config(text: &str) -> bool {
+    if markers_in(text) {
+        return true;
+    }
+    // Continuations and ANSI-C quoting can hide a marker in the raw text
+    // (`sh\` newline `k.toml`, `$'\x73hk.toml'`). Try both shell readings.
+    if text.contains("\\\n") {
+        for ansi_c in [false, true] {
+            let joined = join_line_continuations(text, ansi_c);
+            if markers_in(&joined) || decoded_markers_in(&joined) {
+                return true;
+            }
+        }
+        return false;
+    }
+    decoded_markers_in(text)
+}
+
+fn decoded_markers_in(text: &str) -> bool {
+    text.contains("$'") && markers_in(&decode_ansi_c_quotes(text))
+}
+
+fn markers_in(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if COMMAND_MARKERS.iter().any(|marker| lower.contains(marker)) {
         return true;
@@ -391,6 +425,9 @@ struct CommandContext {
     /// Words of the command being read that hold an unquoted glob, which
     /// the shell expands; a quoted `'*.toml'` is a pattern for the command.
     globs: HashSet<String>,
+    /// Words that hold an unquoted `{`, so a brace list in them is expanded.
+    /// A quoted `'s{hk,x}.toml'` is a literal name.
+    braces: HashSet<String>,
 }
 
 thread_local! {
@@ -443,6 +480,7 @@ impl CommandContext {
             bases: all_bases,
             directories,
             globs: HashSet::new(),
+            braces: HashSet::new(),
         }
     }
 
@@ -468,13 +506,18 @@ impl CommandContext {
         context
     }
 
-    /// The paths `word` may stand for: each form a brace list in it
-    /// expands to (`s{hk,x}.toml`), the same inside each directory the
+    /// The paths `word` may stand for: each form an unquoted brace list in
+    /// it expands to (`s{hk,x}.toml`), the same inside each directory the
     /// command changes to, and what a glob in it matches on disk.
     fn forms(&self, word: &str) -> Vec<String> {
         let glob = self.globs.contains(word);
+        let expanded = if self.braces.contains(word) {
+            brace_expansions(word)
+        } else {
+            vec![word.to_string()]
+        };
         let mut forms = Vec::new();
-        for word in brace_expansions(word) {
+        for word in expanded {
             let relative = !Path::new(&word).is_absolute() && !word.starts_with('~');
             if relative {
                 forms.extend(
@@ -688,6 +731,11 @@ pub(in crate::action_guard) fn command_write(
     context.globs = parsed
         .iter()
         .filter(|word| word.glob)
+        .map(|word| word.text.clone())
+        .collect();
+    context.braces = parsed
+        .iter()
+        .filter(|word| word.brace)
         .map(|word| word.text.clone())
         .collect();
     // A word that opens with a quote is text, even one that reads `> FILE`.
@@ -964,17 +1012,36 @@ fn read_only_command(cmd: &str, operands: &[&str], raw: &[&str]) -> bool {
 }
 
 /// How many files a `uniq` command line names: its words that are not
-/// options or the values of `-f`, `-s` and `-w`.
+/// options or the values of `-f`, `-s`, `-w` and their long forms.
 fn uniq_file_operands(operands: &[&str]) -> usize {
-    let mut files = 0;
+    uniq_files(operands).len()
+}
+
+/// The file operands of `uniq`, in order. `uniq IN OUT` reads IN and writes
+/// OUT.
+fn uniq_files<'a>(operands: &'a [&'a str]) -> Vec<&'a str> {
+    let mut files = Vec::new();
     let mut index = 0;
-    while let Some(word) = operands.get(index) {
+    let mut end_options = false;
+    while let Some(word) = operands.get(index).copied() {
         index += 1;
-        if matches!(*word, "-f" | "-s" | "-w") {
-            index += 1;
-        } else if !word.starts_with('-') || *word == "-" {
-            files += 1;
+        if !end_options && word == "--" {
+            end_options = true;
+            continue;
         }
+        if !end_options
+            && matches!(
+                word,
+                "-f" | "-s" | "-w" | "--skip-fields" | "--skip-chars" | "--check-chars"
+            )
+        {
+            index += 1;
+            continue;
+        }
+        if !end_options && word.starts_with('-') && word != "-" {
+            continue;
+        }
+        files.push(word);
     }
     files
 }
@@ -1192,6 +1259,14 @@ fn written_paths(
     {
         return created_archive(cmd, operands)
             .map(|archive| WrittenPath::new(archive, true))
+            .into_iter()
+            .collect();
+    }
+    // `uniq IN OUT` writes only OUT; IN is read.
+    if cmd == "uniq" {
+        return uniq_files(operands)
+            .get(1)
+            .map(|output| WrittenPath::new(*output, true))
             .into_iter()
             .collect();
     }
