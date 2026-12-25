@@ -17,10 +17,16 @@ shk_dist_announcement() {
 }
 
 # Hand-written notes for a tag, when present, lead the release body.
+#
+# The notes live in docs/release-notes/ and link to the other docs with
+# relative paths (`../configuration.md#anchor`), which work in the repository
+# but not on a release page. Those links are pointed at the released commit,
+# or at the tag when no commit is known.
 shk_handwritten_notes() {
   local notes_file="${SHK_RELEASE_NOTES_DIR:-${ROOT}/docs/release-notes}/$1.md"
+  local docs_url="https://github.com/${GITHUB_REPOSITORY:-Kazuki-tam/security-harness-kit}/blob/${GITHUB_SHA:-$1}/docs"
   if [[ -f "$notes_file" ]]; then
-    cat "$notes_file"
+    sed -E "s#\\]\\(\\.\\./([^)[:space:]]*)\\)#](${docs_url}/\\1)#g" "$notes_file"
     echo ""
   fi
 }
