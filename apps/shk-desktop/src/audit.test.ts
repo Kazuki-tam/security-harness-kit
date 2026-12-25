@@ -230,6 +230,7 @@ describe("formatActionCategory", () => {
       "system_install",
       "opaque_execution",
       "broker_bypass",
+      "protected_config_write",
       "custom_policy",
     ];
 

@@ -1499,6 +1499,31 @@ assert_contains "combined release body includes the desktop notes" \
   "$(<"$release_body_dir/body.md")" "## Desktop notes stub"
 assert_output "release body without notes starts with the dist announcement" "## Install stub" release_body_first_line cli 9.9.9
 
+# Relative links in the notes only resolve inside the repository, so the
+# release body carries them as links to the docs at the released commit.
+cat > "$release_body_dir/notes/v1.2.4.md" <<'NOTES'
+See the [guide](../migration/guide.md) and [Hooks](../configuration.md#hooks-settings), not [PR](https://example.com/pull/1).
+NOTES
+# With a commit as its argument the body is built as on a tag push; without
+# one, as outside GitHub Actions.
+release_body_notes_line() {
+  (
+    export GITHUB_REPOSITORY=Kazuki-tam/security-harness-kit
+    unset GITHUB_SHA
+    if [[ -n "${1:-}" ]]; then
+      export GITHUB_SHA="$1"
+    fi
+    release_body_first_line cli 1.2.4
+  )
+}
+release_body_docs=https://github.com/Kazuki-tam/security-harness-kit/blob
+assert_output "release body links relative docs at the released commit" \
+  "See the [guide](${release_body_docs}/abc123/docs/migration/guide.md) and [Hooks](${release_body_docs}/abc123/docs/configuration.md#hooks-settings), not [PR](https://example.com/pull/1)." \
+  release_body_notes_line abc123
+assert_output "release body links relative docs at the tag without a commit" \
+  "See the [guide](${release_body_docs}/v1.2.4/docs/migration/guide.md) and [Hooks](${release_body_docs}/v1.2.4/docs/configuration.md#hooks-settings), not [PR](https://example.com/pull/1)." \
+  release_body_notes_line
+
 assert_eq() {
   local description="$1"
   local actual="$2"

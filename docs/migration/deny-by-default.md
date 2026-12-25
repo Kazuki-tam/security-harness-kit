@@ -1,10 +1,10 @@
 # Migrating to deny-by-default credential guards
 
-Blocking pre-hooks from [PR #550](https://github.com/Kazuki-tam/security-harness-kit/pull/550) (merge `fe1fa3931f254d0bfd3c1571071527246c2a38a2`) deny commands that used to run, and `shk doctor --json` no longer reports `.env.schema` as an env file. This page is the upgrade procedure. What `main` does is summarized in [Read before upgrading](../release-notes/unreleased.md) and specified in [`shk hooks install-ai`](../commands.md#shk-hooks-install-ai), [Action Guard Settings](../configuration.md#action-guard-settings), and [Hook Action Guard](../detection-model.md#hook-action-guard).
+As of `v0.8.3`, blocking pre-hooks deny commands that used to run ([PR #550](https://github.com/Kazuki-tam/security-harness-kit/pull/550)), and `shk doctor --json` no longer reports `.env.schema` as an env file. This page is the upgrade procedure. The change is summarized under "Read before upgrading" in the [v0.8.3 release notes](https://github.com/Kazuki-tam/security-harness-kit/releases/tag/v0.8.3) and specified in [`shk hooks install-ai`](../commands.md#shk-hooks-install-ai), [Action Guard Settings](../configuration.md#action-guard-settings), and [Hook Action Guard](../detection-model.md#hook-action-guard). <!-- shk-version-pin -->
 
 A credential broker is a proxy that adds the real credential to a request, so the agent only holds a placeholder (Varlock's `varlock proxy`, the network secrets of a cloud agent environment). `shk` does not broker credentials. The action guard, the scan, and doctor now work alongside one.
 
-`[action_guard]` still has only `enabled`, `profile`, `allow`, and `deny`. Resolver trust is not an action-guard key. It is the scan setting `[rules] trusted_resolvers`, which is implemented and defaults to empty. See [Registered Varlock resolvers](#4-registered-varlock-resolvers).
+`[action_guard]` gets no new key for these guards: `enabled`, `profile`, `allow`, and `deny` work as before. (`protected_config`, also new in this release, is a separate setting for writes to shk's own configuration; see [Protected configuration](../configuration.md#protected-configuration).) Resolver trust is not an action-guard key. It is the scan setting `[rules] trusted_resolvers`, which is implemented and defaults to empty. See [Registered Varlock resolvers](#4-registered-varlock-resolvers).
 
 ## 1. Deny-by-default command categories
 
