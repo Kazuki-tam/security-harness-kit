@@ -430,6 +430,7 @@ export const en: Messages = {
       system_install: "System install",
       opaque_execution: "Opaque shell execution",
       broker_bypass: "Proxy or TLS bypass",
+      protected_config_write: "shk configuration change",
       custom_policy: "Custom policy",
     },
     severityLabels: {

@@ -426,6 +426,7 @@ export const ja: Messages = {
       system_install: "システムのインストール",
       opaque_execution: "不透明なシェル実行",
       broker_bypass: "プロキシ・TLS 検証の回避",
+      protected_config_write: "shk 設定の変更",
       custom_policy: "カスタムポリシー",
     },
     severityLabels: {
