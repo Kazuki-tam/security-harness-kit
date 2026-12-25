@@ -6,9 +6,9 @@
 
 use super::super::{
     ActionGuardConfig, ActionGuardProfile, CommandCandidate, brace_expansions,
-    candidate_command_strings, decode_ansi_c_quotes, detect_payload_commands, glob_matches_any,
-    is_patch_tool_payload, join_line_continuations, shell_words, shell_words_unquoted,
-    strip_redirection_operator,
+    candidate_command_strings, command_basename, decode_ansi_c_quotes, detect_payload_commands,
+    glob_matches_any, is_patch_tool_payload, join_line_continuations, normalize_shell, shell_words,
+    shell_words_unquoted, strip_redirection_operator,
 };
 use super::{
     CATEGORY, PROTECTED_FILE_SUFFIXES, ProtectedConfigWrite, contains_protected_config,
@@ -95,42 +95,154 @@ pub(super) fn command_write_in_payload(
         .iter()
         .any(|candidate| names_protected_path(&candidate.text));
     let context = CommandContext::new(bases, &candidates);
-    let texts: Vec<String> = candidates
-        .iter()
-        .map(|candidate| candidate.text.clone())
-        .collect();
-    let (matched, redirected) = context.enter(|| {
-        let matched = detect_payload_commands(
-            candidates,
-            ActionGuardProfile::ProtectedConfig,
-            &ActionGuardConfig::default(),
-        );
-        if matched
-            .as_ref()
-            .is_some_and(|matched| matched.category == CATEGORY)
-        {
-            return (matched, None);
-        }
-        // The parser splits `>|` and `&>` at their `|` and `&`; the text
-        // as written is read for them.
-        let redirected = texts
-            .iter()
-            .find_map(|text| redirected_protected_file(text));
-        (matched, redirected)
-    });
-    if let Some(target) = redirected {
-        return Some(ProtectedConfigWrite::new(format!("output to {target}")));
+    // With more directory changes than are followed, a relative path may
+    // lead somewhere shk did not look.
+    if context.directories_cut && names_protected_path {
+        return Some(ProtectedConfigWrite::new(UNREAD_COMMAND));
     }
-    let matched = matched?;
-    if matched.category == CATEGORY {
-        return Some(ProtectedConfigWrite::new(matched.reason));
+    context.enter(|| {
+        let mut candidates = candidates;
+        // A protected path a loop hands to its body under a variable is read
+        // by putting the path where the variable stands and reading the
+        // command again.
+        for pass in 0..=LOOP_PASS_LIMIT {
+            // A rewritten text names a protected path where the loop
+            // variable stood.
+            let names_protected_path = names_protected_path || pass > 0;
+            if let Some(write) = command_write_in_candidates(&candidates, names_protected_path) {
+                return Some(write);
+            }
+            let (pending, unreadable) = LOOP_STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let pending = std::mem::take(&mut state.pending);
+                state
+                    .expanded
+                    .extend(pending.iter().map(|(name, _)| name.clone()));
+                (pending, state.unreadable)
+            });
+            if unreadable {
+                return Some(ProtectedConfigWrite::new(UNREAD_LOOP));
+            }
+            if pending.is_empty() {
+                return None;
+            }
+            match loop_body_candidates(&candidates, &pending) {
+                Some(rewritten) if rewritten.is_empty() => return None,
+                Some(rewritten) => candidates = rewritten,
+                None => return Some(ProtectedConfigWrite::new(UNREAD_LOOP)),
+            }
+        }
+        Some(ProtectedConfigWrite::new(UNREAD_LOOP))
+    })
+}
+
+const UNREAD_COMMAND: &str = "a command that shk could not fully analyse";
+const UNREAD_LOOP: &str = "a loop over protected configuration that shk could not fully analyse";
+
+/// One reading of `candidates` under the protected-config profile.
+fn command_write_in_candidates(
+    candidates: &[CommandCandidate],
+    names_protected_path: bool,
+) -> Option<ProtectedConfigWrite> {
+    let matched = detect_payload_commands(
+        candidates
+            .iter()
+            .map(|candidate| CommandCandidate {
+                text: candidate.text.clone(),
+                command_typed: candidate.command_typed,
+            })
+            .collect(),
+        ActionGuardProfile::ProtectedConfig,
+        &ActionGuardConfig::default(),
+    );
+    if let Some(matched) = matched
+        .as_ref()
+        .filter(|matched| matched.category == CATEGORY)
+    {
+        return Some(ProtectedConfigWrite::new(matched.reason.clone()));
+    }
+    // The parser splits `>|` and `&>` at their `|` and `&`; the text
+    // as written is read for them.
+    if let Some(target) = candidates
+        .iter()
+        .find_map(|candidate| redirected_protected_file(&candidate.text))
+    {
+        return Some(ProtectedConfigWrite::new(format!("output to {target}")));
     }
     // The parser also answers that it could not see the script a shell runs
     // (`printf … | sh`) or could not finish (nesting too deep, a budget run
     // out). Where the command names protected configuration, that is taken
     // for a write to it.
-    names_protected_path
-        .then(|| ProtectedConfigWrite::new("a command that shk could not fully analyse"))
+    (matched.is_some() && names_protected_path).then(|| ProtectedConfigWrite::new(UNREAD_COMMAND))
+}
+
+/// The command texts with each loop variable in `pending` replaced by each
+/// protected path its list stands for, for the texts that use the variable.
+/// `None` when a use cannot be replaced (`${f%.toml}`) or the texts would be
+/// too many.
+fn loop_body_candidates(
+    candidates: &[CommandCandidate],
+    pending: &[(String, Vec<String>)],
+) -> Option<Vec<CommandCandidate>> {
+    let mut rewritten = Vec::new();
+    for candidate in candidates {
+        for (name, paths) in pending {
+            for path in paths {
+                match replace_variable(&candidate.text, name, path)? {
+                    Some(_) if rewritten.len() == LOOP_TEXT_LIMIT => return None,
+                    Some(text) => rewritten.push(CommandCandidate {
+                        text,
+                        command_typed: candidate.command_typed,
+                    }),
+                    None => break,
+                }
+            }
+        }
+    }
+    Some(rewritten)
+}
+
+/// `text` with `$name` and `${name}` replaced by `value`: `Some(None)` when
+/// the variable is not used, `None` when it is used in a form whose result
+/// the text does not show (`${name%.toml}`, `${name:-x}`, `${!name}`).
+fn replace_variable(text: &str, name: &str, value: &str) -> Option<Option<String>> {
+    let is_name_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut used = false;
+    while let Some(dollar) = rest.find('$') {
+        out.push_str(&rest[..dollar]);
+        let after = &rest[dollar + 1..];
+        if let Some(braced) = after.strip_prefix('{') {
+            let inner = braced.trim_start_matches(['!', '#']);
+            if let Some(tail) = inner.strip_prefix(name)
+                && !tail.starts_with(is_name_char)
+            {
+                if inner.len() != braced.len() || !tail.starts_with('}') {
+                    return None;
+                }
+                out.push_str(value);
+                rest = &tail[1..];
+                used = true;
+                continue;
+            }
+        } else if let Some(tail) = after.strip_prefix(name)
+            && !tail.starts_with(is_name_char)
+        {
+            // zsh also reads `$f:h` and `$f[1]` as changes to the value.
+            if tail.starts_with([':', '[']) {
+                return None;
+            }
+            out.push_str(value);
+            rest = tail;
+            used = true;
+            continue;
+        }
+        out.push('$');
+        rest = after;
+    }
+    out.push_str(rest);
+    Some(used.then_some(out))
 }
 
 /// The first file an output redirection in `text` writes that reaches
@@ -428,11 +540,44 @@ struct CommandContext {
     /// Words that hold an unquoted `{`, so a brace list in them is expanded.
     /// A quoted `'s{hk,x}.toml'` is a literal name.
     braces: HashSet<String>,
+    /// The command changes directory more often than
+    /// [`DIRECTORY_CHANGE_LIMIT`], so `directories` is not all of them.
+    directories_cut: bool,
 }
 
 thread_local! {
     static COMMAND_CONTEXT: RefCell<CommandContext> = RefCell::new(CommandContext::default());
+    static LOOP_STATE: RefCell<LoopState> = RefCell::new(LoopState::default());
 }
+
+/// Directory changes of one command that are followed. Every relative path
+/// is tried in each of them, so the cost of a command grows with their
+/// number times its words; a command with more is not read to the end.
+const DIRECTORY_CHANGE_LIMIT: usize = 8;
+
+/// The `for` and `select` loops of the command being read whose word list
+/// reaches protected configuration.
+#[derive(Default)]
+struct LoopState {
+    /// Loop variables with the protected paths their lists stand for, as
+    /// the parser met them and not yet read with the paths put in.
+    pending: Vec<(String, Vec<String>)>,
+    /// Loop variables whose paths were already put into the command text.
+    expanded: HashSet<String>,
+    /// A loop that cannot be read that way.
+    unreadable: bool,
+}
+
+/// Protected paths one loop list may stand for before the loop counts as
+/// unreadable.
+const LOOP_PATH_LIMIT: usize = 16;
+
+/// Command texts one payload's loops may be rewritten into.
+const LOOP_TEXT_LIMIT: usize = 64;
+
+/// Times the command is read again with loop variables replaced: a loop
+/// inside a loop takes one more.
+const LOOP_PASS_LIMIT: usize = 3;
 
 /// Words that may stand in front of a command in its segment
 /// (`if cd .claude; then …`, `builtin cd .claude`).
@@ -446,6 +591,7 @@ const DIRECTORY_CHANGE_COMMANDS: &[&str] = &["cd", "pushd", "chdir", "set-locati
 impl CommandContext {
     fn new(bases: &[PathBuf], candidates: &[CommandCandidate]) -> Self {
         let mut directories: Vec<String> = Vec::new();
+        let mut directories_cut = false;
         for candidate in candidates {
             // A directory change is a command of its own: the first word
             // after a separator, or after a keyword that starts a body.
@@ -463,6 +609,10 @@ impl CommandContext {
                     && !directory.starts_with('-')
                     && !directories.iter().any(|known| known == directory)
                 {
+                    if directories.len() == DIRECTORY_CHANGE_LIMIT {
+                        directories_cut = true;
+                        break;
+                    }
                     directories.push(directory.to_string());
                 }
             }
@@ -481,6 +631,7 @@ impl CommandContext {
             directories,
             globs: HashSet::new(),
             braces: HashSet::new(),
+            directories_cut,
         }
     }
 
@@ -495,6 +646,7 @@ impl CommandContext {
         let previous = COMMAND_CONTEXT.with(|current| current.replace(self));
         let _reset = Reset(previous);
         GLOB_STATE.with(|state| *state.borrow_mut() = GlobState::new());
+        LOOP_STATE.with(|state| *state.borrow_mut() = LoopState::default());
         run()
     }
 
@@ -708,6 +860,20 @@ pub(in crate::action_guard) fn command_write(
     words: &[&str],
     ansi_c: bool,
 ) -> Option<String> {
+    command_write_at(command, cmd, words, ansi_c, 0)
+}
+
+/// Words in front of a command that are read through before the command
+/// counts as one shk does not know.
+const COMMAND_PREFIX_DEPTH: usize = 16;
+
+fn command_write_at(
+    command: &str,
+    cmd: &str,
+    words: &[&str],
+    ansi_c: bool,
+    depth: usize,
+) -> Option<String> {
     if cmd == "shk"
         && let Some(action) = shk_subcommand_write(words.get(1..).unwrap_or_default())
     {
@@ -747,6 +913,7 @@ pub(in crate::action_guard) fn command_write(
             raw.starts_with(['\'', '"']) && !raw.starts_with("''") && !raw.starts_with("\"\"")
         })
         .collect();
+    let starts: Vec<usize> = parsed.iter().map(|word| word.start).collect();
     let unquoted: Vec<String> = parsed.into_iter().map(|word| word.text).collect();
     let arguments = CommandArguments::read(
         unquoted.get(1..).unwrap_or_default(),
@@ -768,6 +935,42 @@ pub(in crate::action_guard) fn command_write(
     }
     if read_only_command(cmd, &lower, &arguments.operands) {
         return None;
+    }
+    let first_word = unquoted.first().map(String::as_str).unwrap_or_default();
+    let first_quoted = quoted.first().copied().unwrap_or(false);
+    // A loop header writes nothing itself: what its body does with the
+    // words is read with each protected path in the variable's place.
+    if !first_quoted
+        && matches!(first_word, "for" | "select")
+        && let Some(header) = LoopHeader::read(&arguments.operands)
+    {
+        header.note(&context);
+        return None;
+    }
+    // Neither does a word in front of a command: the command behind it is
+    // read as the command it is.
+    if !first_quoted
+        && depth < COMMAND_PREFIX_DEPTH
+        && let Some(prefix) = CommandPrefix::of(first_word, &arguments.operands)
+    {
+        let inner = match prefix {
+            CommandPrefix::Alone => None,
+            CommandPrefix::Before => (1..unquoted.len())
+                .find(|index| quoted[*index] || !is_prefix_argument(&unquoted[*index])),
+        };
+        let inner = inner?;
+        // A redirection among the prefix's own words is left to the rule
+        // for commands shk does not know.
+        if !unquoted[1..=inner]
+            .iter()
+            .any(|word| word.contains(['<', '>']))
+        {
+            let inner_text = &text[starts[inner]..];
+            let normalized = normalize_shell(inner_text);
+            let inner_words = shell_words(&normalized);
+            let inner_cmd = command_basename(inner_words.first().copied().unwrap_or_default());
+            return command_write_at(inner_text, inner_cmd, &inner_words, ansi_c, depth + 1);
+        }
     }
     // The script a shell is handed on its command line (`bash -c '… 2>|
     // shk.toml'`), read for redirections as written.
@@ -870,6 +1073,154 @@ impl<'w> CommandArguments<'w> {
             }
         }
         arguments
+    }
+}
+
+/// Shell keywords in front of a command (`if cat shk.toml; then …`).
+const KEYWORD_PREFIXES: &[&str] = &[
+    "then", "do", "else", "elif", "if", "while", "until", "{", "!",
+];
+
+/// Keywords that end a compound command, a `case` header, which names
+/// patterns, and `[[ … ]]`, which only tests.
+const KEYWORDS_ALONE: &[&str] = &["}", "fi", "done", "esac", "case", "[["];
+
+/// Wrappers that run the words after their own options as a command. Their
+/// options take numbers or nothing, so the command is the first word that
+/// is not an option, an assignment or a number. `sudo` and `doas` (options
+/// that take names), `xargs` and `watch` (what they run is not all on their
+/// command line) are left to the rule for commands shk does not know.
+const WRAPPER_PREFIXES: &[&str] = &[
+    "time",
+    "timeout",
+    "gtimeout",
+    "nice",
+    "stdbuf",
+    "caffeinate",
+    "setsid",
+    "ionice",
+    "chrt",
+    "taskset",
+    "unbuffer",
+    "command",
+    "exec",
+    "nohup",
+    "env",
+];
+
+/// A word in front of a command that names no file of its own, so that the
+/// command behind it decides what is written: `env cat shk.toml` is the
+/// read `cat shk.toml` is, and `env rm shk.toml` the write `rm shk.toml` is.
+enum CommandPrefix {
+    /// The command starts behind this word and its arguments.
+    Before,
+    /// No command follows in this segment.
+    Alone,
+}
+
+impl CommandPrefix {
+    /// `operands` are the words after `word`, as written.
+    fn of(word: &str, operands: &[&str]) -> Option<Self> {
+        if KEYWORDS_ALONE.contains(&word) {
+            return Some(Self::Alone);
+        }
+        if KEYWORD_PREFIXES.contains(&word) || is_assignment(word) {
+            return Some(Self::Before);
+        }
+        let name = word.rsplit('/').next().unwrap_or(word);
+        // `env -C DIR` runs the command in another directory and `env -S`
+        // takes it as one string; `exec -a NAME` and `command -v` take a
+        // word that is not the command.
+        let takes_words = operands.iter().any(|operand| {
+            operand.starts_with("--chdir")
+                || operand.starts_with("--split-string")
+                || (is_short_options(operand) && operand.contains(['C', 'S', 'a', 'v', 'V']))
+        });
+        (WRAPPER_PREFIXES.contains(&name) && !takes_words).then_some(Self::Before)
+    }
+}
+
+/// A word between a prefix and its command: an option, an assignment
+/// (`env FOO=1 …`), or a number, duration, range or CPU mask
+/// (`timeout 5s`, `nice -n 5`, `taskset -c 0-3`, `taskset 0x3`).
+fn is_prefix_argument(word: &str) -> bool {
+    let number = |text: &str| {
+        text.chars()
+            .all(|ch| ch.is_ascii_hexdigit() || matches!(ch, 'x' | 'X' | '.' | ',' | '-'))
+    };
+    word.starts_with('-')
+        || is_assignment(word)
+        || (word.starts_with(|ch: char| ch.is_ascii_digit())
+            && number(word.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(word)))
+}
+
+/// `NAME=value` or `NAME+=value` as the shell reads it in front of a command.
+fn is_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    is_variable_name(name.strip_suffix('+').unwrap_or(name))
+}
+
+fn is_variable_name(name: &str) -> bool {
+    name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// The header of a `for NAME in WORDS` or `select NAME in WORDS` loop.
+struct LoopHeader<'w> {
+    name: &'w str,
+    words: &'w [&'w str],
+}
+
+impl<'w> LoopHeader<'w> {
+    /// `operands` are the header's words after `for`. `None` for a header
+    /// of another form (`for ((i = 0; …))`, zsh's `for f (…)`), which is
+    /// left to the rule for commands shk does not know.
+    fn read(operands: &'w [&'w str]) -> Option<Self> {
+        match operands {
+            [name] if is_variable_name(name) => Some(Self { name, words: &[] }),
+            [name, keyword, words @ ..] if *keyword == "in" && is_variable_name(name) => {
+                Some(Self { name, words })
+            }
+            _ => None,
+        }
+    }
+
+    /// Records the protected paths the list stands for, to be read in the
+    /// variable's place once the parser is through with the command.
+    fn note(&self, context: &CommandContext) {
+        let mut paths: Vec<String> = Vec::new();
+        let mut readable = true;
+        for word in self.words {
+            for form in context.forms(word) {
+                let protected = reaches_protected_config(&form, &context.bases)
+                    || is_protected_config_ancestor(&form)
+                    || contains_protected_config(&form, &context.bases);
+                if !protected || paths.contains(&form) {
+                    continue;
+                }
+                // The path is put into the command text as it is.
+                readable &= paths.len() < LOOP_PATH_LIMIT
+                    && form.chars().all(|ch| {
+                        ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/' | '~')
+                    });
+                paths.push(form);
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        LOOP_STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            if !readable {
+                state.unreadable = true;
+            } else if !state.expanded.contains(self.name) {
+                state.pending.push((self.name.to_string(), paths));
+            }
+        });
     }
 }
 

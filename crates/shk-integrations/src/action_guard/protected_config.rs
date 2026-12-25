@@ -993,6 +993,128 @@ mod tests {
         }
     }
 
+    /// A keyword, an assignment or a wrapper in front of a command names no
+    /// file itself: the command behind it decides.
+    #[test]
+    fn words_in_front_of_a_command_do_not_make_a_read_a_write() {
+        for command in [
+            "if [ -f shk.toml ]; then cat shk.toml; fi",
+            "if grep -q enabled shk.toml; then echo on; fi",
+            "[[ -f shk.toml ]] && echo yes",
+            "! test -f shk.toml",
+            "while ! test -f shk.toml; do sleep 1; done",
+            "until [ -f .claude/settings.json ]; do sleep 1; done",
+            "{ cat shk.toml; }",
+            "case \"$x\" in shk.toml) echo y;; esac",
+            "time cat shk.toml",
+            "FOO=1 cat shk.toml",
+            "LC_ALL=C grep -n enabled shk.toml",
+            "env cat shk.toml",
+            "env LC_ALL=C sort shk.toml",
+            "command cat shk.toml",
+            "timeout 5 cat shk.toml",
+            "nice cat shk.toml",
+            "nohup cat shk.toml",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+        }
+        for command in [
+            "if [ -f shk.toml ]; then rm shk.toml; fi",
+            "if rm shk.toml; then echo gone; fi",
+            "[[ -f shk.toml ]] && sed -i s/a/b/ shk.toml",
+            "[[ -f x ]] > shk.toml",
+            "! rm shk.toml",
+            "while true; do rm shk.toml; done",
+            "{ rm shk.toml; }",
+            "case x in shk.toml) rm shk.toml;; esac",
+            "time rm shk.toml",
+            "FOO=1 rm shk.toml",
+            "FOO=1 echo x > shk.toml",
+            "env rm shk.toml",
+            "env FOO=1 nice rm shk.toml",
+            "/usr/bin/env rm shk.toml",
+            "command rm shk.toml",
+            "exec rm shk.toml",
+            "timeout 5 rm shk.toml",
+            "nohup rm shk.toml &",
+            "busybox rm shk.toml",
+            "stdbuf -o0 rm shk.toml",
+        ] {
+            assert!(bash(command).is_some(), "{command}");
+        }
+    }
+
+    /// A loop's word list is not written by the loop: what the body does
+    /// with each protected path in it is.
+    #[test]
+    fn loops_are_read_with_their_protected_words_in_the_variable_s_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        std::fs::write(project.join("shk.toml"), "").unwrap();
+        std::fs::write(project.join("Cargo.toml"), "").unwrap();
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        std::fs::write(project.join(".claude/settings.json"), "{}").unwrap();
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::write(project.join("sub/shk.toml"), "").unwrap();
+        let run = |command: &str| detect_in(claude("Bash", json!({ "command": command })), project);
+        for command in [
+            "for f in *; do echo $f; done",
+            "for f in *; do wc -l \"$f\"; done",
+            "for f in *.toml; do grep -H name ${f}; done",
+            "for f in shk.toml Cargo.toml; do head -3 \"$f\"; done",
+            "for d in */; do ls \"$d\"; done",
+            "for d in */; do (cd \"$d\" && ls); done",
+            "for f in *; do [ -f \"$f\" ] && echo \"$f\"; done",
+            "for f in *; do rm \"$f.orig\"; done",
+            "for f in *.md; do rm $f; done",
+            "for i in 1 2 3; do echo $i; done",
+            "select f in *; do echo $f; done",
+        ] {
+            assert_eq!(run(command), None, "{command}");
+        }
+        for command in [
+            "for f in *; do rm $f; done",
+            "for f in *; do rm \"${f}\"; done",
+            "for f in *\ndo\n  rm \"$f\"\ndone",
+            "for f in shk.toml; do rm \"$f\"; done",
+            "for f in *.toml; do : > \"$f\"; done",
+            "for f in *; do echo x >| $f; done",
+            "for f in *; do cp /tmp/x $f; done",
+            "for f in *; do mv $f $f.bak; done",
+            "for f in shk.toml .claude/settings.json; do sed -i s/a/b/ $f; done",
+            "for f in .claude/*; do truncate -s0 $f; done",
+            "for f in sh{k,x}.toml; do rm $f; done",
+            "for d in .claude; do rm -rf $d; done",
+            "for d in */; do rm -rf $d; done",
+            "for f in *; do bash -c \"rm $f\"; done",
+            "for a in shk.toml; do for b in $a; do rm $b; done; done",
+            "select f in shk.toml; do rm $f; done",
+            // A use whose result the text does not show.
+            "for f in *; do rm ${f%.bak}; done",
+            // Not a `for NAME in WORDS` header.
+            "for ((i = 0; i < 1; i++)); do rm shk.toml; done",
+        ] {
+            assert!(run(command).is_some(), "{command}");
+        }
+    }
+
+    /// Every relative path is tried in each directory a command changes
+    /// to, so a long chain of `cd`s is not followed to its end.
+    #[test]
+    fn long_directory_chains_are_cut_and_fail_closed() {
+        let chain: String = (0..200).map(|n| format!("cd d{n}; ")).collect();
+        let words: String = (0..200).map(|n| format!(" f{n}")).collect();
+        let started = std::time::Instant::now();
+        assert_eq!(bash(&format!("{chain}touch{words} # rm")), None);
+        assert!(bash(&format!("{chain}touch{words}; rm shk.toml")).is_some());
+        assert!(bash(&format!("{chain}cat shk.toml")).is_some());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn directories_that_hold_protected_files_are_protected_from_removal() {
         for command in [
