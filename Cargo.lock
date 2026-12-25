@@ -1306,7 +1306,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -2376,7 +2376,7 @@ dependencies = [
  "memchr",
  "regex-automata",
  "same-file",
- "walkdir 2.5.1",
+ "walkdir",
  "winapi-util",
 ]
 
@@ -2482,7 +2482,7 @@ dependencies = [
  "jni-sys 0.3.1",
  "log",
  "thiserror 1.0.69",
- "walkdir 2.5.1",
+ "walkdir",
  "windows-sys 0.45.0",
 ]
 
@@ -2499,7 +2499,7 @@ dependencies = [
  "log",
  "simd_cesu8",
  "thiserror 2.0.21",
- "walkdir 2.5.1",
+ "walkdir",
  "windows-link",
 ]
 
@@ -4348,7 +4348,7 @@ checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
 
 [[package]]
 name = "shk-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4382,7 +4382,7 @@ dependencies = [
 
 [[package]]
 name = "shk-core"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -4406,14 +4406,13 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "unicode-normalization",
- "walkdir 3.1.1",
  "zeroize",
  "zip",
 ]
 
 [[package]]
 name = "shk-deps"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4431,7 +4430,7 @@ dependencies = [
 
 [[package]]
 name = "shk-desktop"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -4453,7 +4452,7 @@ dependencies = [
 
 [[package]]
 name = "shk-integrations"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "serde",
@@ -4463,7 +4462,7 @@ dependencies = [
 
 [[package]]
 name = "shk-rules"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aho-corasick",
  "once_cell",
@@ -4864,7 +4863,7 @@ dependencies = [
  "strsim",
  "tauri-utils",
  "tauri-winres",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -4888,7 +4887,7 @@ dependencies = [
  "tauri-utils",
  "thiserror 2.0.21",
  "uuid",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -4918,7 +4917,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tauri-utils",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -5110,7 +5109,7 @@ dependencies = [
  "url",
  "urlpattern",
  "uuid",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -5763,18 +5762,6 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
-]
-
-[[package]]
-name = "walkdir"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
-dependencies = [
- "cc",
- "libc",
- "same-file",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6699,7 +6686,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

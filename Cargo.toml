@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.2"
+version = "0.8.3"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Kazuki-tam/security-harness-kit"
@@ -31,7 +31,6 @@ regex = "1.10"
 ignore = "0.4"
 rayon = "1.8"
 thiserror = "2.0"
-walkdir = "3.1"
 hmac = "0.13"
 hkdf = "0.13"
 chacha20poly1305 = "0.11"
