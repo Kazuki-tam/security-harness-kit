@@ -17,7 +17,7 @@ use super::{
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 /// Words in a command that may lead to protected configuration: the names
 /// of the protected files and of the directories that hold them, the
@@ -1199,7 +1199,23 @@ impl<'w> LoopHeader<'w> {
                 let protected = reaches_protected_config(&form, &context.bases)
                     || is_protected_config_ancestor(&form)
                     || contains_protected_config(&form, &context.bases);
-                if !protected || paths.contains(&form) {
+                if !protected {
+                    continue;
+                }
+                // What a glob matched comes back under the directory shk
+                // looked in, which may hold characters the check below
+                // refuses (a space, `C:\`). The body is read from the
+                // same directory, so the path inside it says the same.
+                let form = context
+                    .bases
+                    .iter()
+                    .find_map(|base| {
+                        let inside = Path::new(&form).strip_prefix(base).ok()?;
+                        let inside = inside.to_string_lossy().replace(MAIN_SEPARATOR, "/");
+                        (!inside.is_empty()).then_some(inside)
+                    })
+                    .unwrap_or(form);
+                if paths.contains(&form) {
                     continue;
                 }
                 // The path is put into the command text as it is.

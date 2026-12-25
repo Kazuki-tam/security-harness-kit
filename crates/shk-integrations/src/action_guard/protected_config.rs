@@ -1049,7 +1049,9 @@ mod tests {
     #[test]
     fn loops_are_read_with_their_protected_words_in_the_variable_s_place() {
         let dir = tempfile::tempdir().unwrap();
-        let project = dir.path();
+        // What a glob matches is read whatever the project's own path holds.
+        let project = &dir.path().join("my project");
+        std::fs::create_dir_all(project).unwrap();
         std::fs::write(project.join("shk.toml"), "").unwrap();
         std::fs::write(project.join("Cargo.toml"), "").unwrap();
         std::fs::create_dir_all(project.join(".claude")).unwrap();
