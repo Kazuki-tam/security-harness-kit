@@ -674,6 +674,21 @@ fn scan_text_prepared(
     )
 }
 
+/// Whether `path` names a table (delimited text or an Excel workbook). The
+/// lines around a match there are other records, whose names or free text no
+/// rule may match, so redacting them line by line cannot make them safe to
+/// report. Any extension in the name counts, whatever follows it, so that
+/// copies (`rows.csv.bak`, `rows.csv-old`) are covered too; the cost is only
+/// a missing context line.
+fn is_tabular_path(path: &str) -> bool {
+    const TABULAR: &[&str] = &["csv", "tsv", "tab", "psv", "xlsx", "xlsm", "xls"];
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.split('.')
+        .skip(1)
+        .filter_map(|part| part.split(|c: char| !c.is_ascii_alphanumeric()).next())
+        .any(|ext| TABULAR.iter().any(|t| ext.eq_ignore_ascii_case(t)))
+}
+
 fn scan_text_with_inline(
     rel: &str,
     content: &str,
@@ -684,6 +699,9 @@ fn scan_text_with_inline(
     // A leading byte order mark is not part of the first line: left in place
     // it hides that line from line-anchored rules and shifts its columns.
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    // Applied here because every scan route (paths, Git blobs, strings) ends
+    // up in this function.
+    let include_context = include_context && !is_tabular_path(rel);
     let inline = match inline_ignores {
         InlineIgnores::Honored => suppression::parse_inline_suppressions(content),
         InlineIgnores::Ignored => suppression::InlineSuppressions::default(),
@@ -1055,6 +1073,9 @@ fn scan_document_bytes(
         return Ok(Some(ScanChunk::skipped(f)));
     }
 
+    // Entry labels end in the part name (`book.xlsx:xl/sharedStrings.xml`), so
+    // the workbook is recognized by its own path here.
+    let include_context = include_context && !is_tabular_path(scan_rel);
     let mut combined = ScanChunk::empty();
     for mut entry in entries {
         let scan_label = document_entry_label(scan_rel, &entry.entry_path);
@@ -3730,5 +3751,151 @@ mod tests {
             .unwrap_or_else(|| panic!("{:?}", chunk.findings));
         assert_eq!(email.context_before, vec!["[REDACTED]".to_string()]);
         assert_eq!(email.context_after, vec!["[REDACTED] tail".to_string()]);
+    }
+
+    // not real personal data: synthetic detector fixture values only
+    fn synthetic_table() -> String {
+        format!(
+            "name,contact,note\nNEIGHBOR-A,none,on leave\nrow,user@{},x\nNEIGHBOR-B,none,on leave\n",
+            "example.com"
+        )
+    }
+
+    fn email_finding(findings: &[Finding]) -> &Finding {
+        findings
+            .iter()
+            .find(|f| f.rule_id == "pii.email")
+            .unwrap_or_else(|| panic!("{findings:?}"))
+    }
+
+    fn json_options() -> ScanOptions {
+        ScanOptions {
+            json: true,
+            ..ScanOptions::default()
+        }
+    }
+
+    fn assert_no_neighbors(findings: &[Finding]) {
+        let email = email_finding(findings);
+        assert!(email.context_before.is_empty(), "{email:?}");
+        assert!(email.context_after.is_empty(), "{email:?}");
+        let json = serde_json::to_string(findings).unwrap();
+        assert!(!json.contains("NEIGHBOR"), "{json}");
+    }
+
+    #[test]
+    fn tabular_paths_are_recognized_by_extension() {
+        for path in [
+            "a.csv",
+            "dir.d/A.CSV",
+            ".csv",
+            "a.tsv",
+            "a.tab",
+            "a.psv",
+            "a.xlsx",
+            "a.xlsm",
+            "a.xls",
+            "2026.01.a.csv",
+            "a.csv.bak",
+            "a.csv.1",
+            "a.csv.20261226.gz",
+            "a.csv~",
+            "a.csv-old",
+            "a.csv (1)",
+        ] {
+            assert!(is_tabular_path(path), "{path}");
+        }
+        for path in [
+            "",
+            "csv",
+            "a.txt",
+            "a.md",
+            "a.txt.bak",
+            "data.csv/readme",
+            "data.csv/a.txt",
+            "tab.ts",
+            "a.csvx",
+            "a-csv.rs",
+            "<clipboard>",
+        ] {
+            assert!(!is_tabular_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn tabular_text_reports_no_neighboring_rows() {
+        let table = synthetic_table();
+        for name in ["a.csv", "dir/A.CSV", "a.tsv", "a.csv.bak", "renamed.xlsx"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &table).unwrap();
+            let res = scan_path(root.path(), json_options()).unwrap();
+            assert_no_neighbors(&res.findings);
+            assert_eq!(email_finding(&res.findings).line, 3);
+
+            let res = scan_string(root.path(), name, &table, json_options()).unwrap();
+            assert_no_neighbors(&res.findings);
+        }
+    }
+
+    #[test]
+    fn plain_text_still_reports_neighboring_lines() {
+        for name in ["a.txt", "a.md", "csv"] {
+            let chunk =
+                scan_text_content(name, &synthetic_table(), &Policy::default(), true).unwrap();
+            let email = email_finding(&chunk.findings);
+            assert_eq!(email.context_before, vec!["NEIGHBOR-A,none,on leave"]);
+            assert_eq!(email.context_after, vec!["NEIGHBOR-B,none,on leave"]);
+        }
+    }
+
+    #[test]
+    fn workbook_text_reports_no_neighboring_cells() {
+        use std::io::Write;
+        let shared: String = synthetic_table()
+            .lines()
+            .map(|line| format!("<si><t>{line}</t></si>"))
+            .collect();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, body) in [
+            ("xl/workbook.xml", "<workbook/>".to_string()),
+            ("xl/sharedStrings.xml", format!("<sst>{shared}</sst>")),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("book.xlsx"), bytes).unwrap();
+
+        let res = scan_path(root.path(), json_options()).unwrap();
+        assert_no_neighbors(&res.findings);
+        assert_eq!(
+            email_finding(&res.findings).file,
+            "book.xlsx:xl/sharedStrings.xml"
+        );
+    }
+
+    #[test]
+    fn git_scans_report_no_neighboring_rows() {
+        let root = tempfile::tempdir().unwrap();
+        git_ok(root.path(), &["init", "-q"]);
+        git_ok(
+            root.path(),
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        );
+        fs::write(root.path().join("a.csv"), synthetic_table()).unwrap();
+        git_ok(root.path(), &["add", "a.csv"]);
+
+        let staged = scan_staged(root.path(), json_options()).unwrap();
+        assert_no_neighbors(&staged.findings);
+
+        git_ok(root.path(), &["commit", "-q", "-m", "table"]);
+        let changed = scan_changed_since(root.path(), "HEAD~1", json_options()).unwrap();
+        assert_no_neighbors(&changed.findings);
+        let history = scan_git_history(root.path(), json_options()).unwrap();
+        assert_no_neighbors(&history.findings);
     }
 }
