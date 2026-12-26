@@ -689,19 +689,22 @@ fn scan_text_prepared(
     )
 }
 
-/// Whether `path` names a table (delimited text or an Excel workbook). The
-/// lines around a match there are other records, whose names or free text no
-/// rule may match, so redacting them line by line cannot make them safe to
+/// Whether findings in `path` must not carry context lines: it names a table
+/// (delimited text or an Excel workbook) or a document that can hold one. The
+/// lines around a match there can be other records, whose names or free text
+/// no rule may match, so redacting them line by line cannot make them safe to
 /// report. Any extension in the name counts, whatever follows it, so that
 /// copies (`rows.csv.bak`, `rows.csv-old`) are covered too; the cost is only
 /// a missing context line.
-fn is_tabular_path(path: &str) -> bool {
-    const TABULAR: &[&str] = &["csv", "tsv", "tab", "psv", "xlsx", "xlsm", "xls"];
+fn omits_context(path: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "csv", "tsv", "tab", "psv", "xlsx", "xlsm", "xls", "docx", "pptx", "pdf",
+    ];
     let name = path.rsplit('/').next().unwrap_or(path);
     name.split('.')
         .skip(1)
         .filter_map(|part| part.split(|c: char| !c.is_ascii_alphanumeric()).next())
-        .any(|ext| TABULAR.iter().any(|t| ext.eq_ignore_ascii_case(t)))
+        .any(|ext| EXTENSIONS.iter().any(|t| ext.eq_ignore_ascii_case(t)))
 }
 
 fn scan_text_with_inline(
@@ -716,7 +719,7 @@ fn scan_text_with_inline(
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     // Applied here because every scan route (paths, Git blobs, strings) ends
     // up in this function.
-    let include_context = include_context && !is_tabular_path(rel);
+    let include_context = include_context && !omits_context(rel);
     let inline = match inline_ignores {
         InlineIgnores::Honored => suppression::parse_inline_suppressions(content),
         InlineIgnores::Ignored => suppression::InlineSuppressions::default(),
@@ -1061,9 +1064,9 @@ fn scan_document_bytes(
     for mut entry in entries {
         let scan_label = document_entry_label(scan_rel, &entry.entry_path);
         let display_label = document_entry_label(display_rel, &entry.entry_path);
-        // No context lines: extraction puts every table cell on a line of its
-        // own (or, for PDF, loses the table), so the lines around a match can
-        // be other people's data that no rule recognizes.
+        // Decided here because the entry's label ends in its part name, which
+        // `omits_context` does not recognize. Extraction puts every table
+        // cell on a line of its own (or, for PDF, loses the table).
         let chunk_result = scan_text_prepared(&scan_label, &entry.text, prepared, false);
         entry.text.zeroize();
         let mut chunk = chunk_result?;
@@ -3635,7 +3638,7 @@ mod tests {
     }
 
     #[test]
-    fn tabular_paths_are_recognized_by_extension() {
+    fn context_is_omitted_by_extension() {
         for path in [
             "a.csv",
             "dir.d/A.CSV",
@@ -3653,8 +3656,11 @@ mod tests {
             "a.csv~",
             "a.csv-old",
             "a.csv (1)",
+            "a.docx",
+            "a.pptx",
+            "a.PDF",
         ] {
-            assert!(is_tabular_path(path), "{path}");
+            assert!(omits_context(path), "{path}");
         }
         for path in [
             "",
@@ -3669,14 +3675,22 @@ mod tests {
             "a-csv.rs",
             "<clipboard>",
         ] {
-            assert!(!is_tabular_path(path), "{path}");
+            assert!(!omits_context(path), "{path}");
         }
     }
 
     #[test]
     fn tabular_text_reports_no_neighboring_rows() {
         let table = synthetic_table();
-        for name in ["a.csv", "dir/A.CSV", "a.tsv", "a.csv.bak", "renamed.xlsx"] {
+        for name in [
+            "a.csv",
+            "dir/A.CSV",
+            "a.tsv",
+            "a.csv.bak",
+            "renamed.xlsx",
+            "renamed.docx",
+            "renamed.pdf",
+        ] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
