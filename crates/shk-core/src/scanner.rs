@@ -946,8 +946,6 @@ fn scan_bytes_with_display(
                     "File is not valid UTF-8; scanned as CP932 (Shift_JIS), which is a guess — if it uses another encoding, convert it to UTF-8 and scan again"
                         .into(),
                 ));
-            }
-            if decoded.encoding == TextEncoding::Cp932 {
                 cp932_source = decoded.source;
             }
             decoded.text
