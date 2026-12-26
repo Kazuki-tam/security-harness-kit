@@ -430,6 +430,49 @@ fn scan_detects_pdf_text_layer_secret_and_pii() {
     );
 }
 
+/// Text extracted from a document never carries context lines: a neighboring
+/// line can be another cell of a table.
+#[test]
+fn scan_reports_no_context_lines_for_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    // not real personal data: synthetic detector fixture values only
+    let email = format!("user@{}", "example.com");
+    let lines = ["NEIGHBOR-A", email.as_str(), "NEIGHBOR-B"];
+    create_minimal_docx(
+        &dir.path().join("roster.docx"),
+        &lines.join("</w:t></w:r></w:p><w:p><w:r><w:t>"),
+    );
+    create_minimal_pptx(
+        &dir.path().join("roster.pptx"),
+        &lines.join("</a:t></a:r></a:p><a:p><a:r><a:t>"),
+    );
+    // `)` ends the text shown so far; `T*` moves to the next line.
+    create_pdf_with_stream(
+        &dir.path().join("roster.pdf"),
+        &format!(
+            "BT /F1 12 Tf 14 TL 72 720 Td ({}) Tj ET\n",
+            lines.join(") Tj T* (")
+        ),
+    );
+
+    let res = scan_path(dir.path(), default_scan_options()).expect("scan documents");
+
+    for file in [
+        "roster.docx:word/document.xml",
+        "roster.pptx:ppt/slides/slide1.xml",
+        "roster.pdf",
+    ] {
+        let finding = res
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "pii.email" && f.file == file)
+            .unwrap_or_else(|| panic!("{file}: {:?}", res.findings));
+        assert!(finding.line > 1, "{finding:?}");
+        assert!(finding.context_before.is_empty(), "{finding:?}");
+        assert!(finding.context_after.is_empty(), "{finding:?}");
+    }
+}
+
 #[test]
 fn scan_reports_pdf_without_extractable_text() {
     let dir = tempfile::tempdir().unwrap();
@@ -652,7 +695,10 @@ fn create_minimal_pptx(path: &Path, text: &str) {
 
 fn create_minimal_pdf(path: &Path, text: &str) {
     let escaped = pdf_string_escape(text);
-    let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET\n");
+    create_pdf_with_stream(path, &format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET\n"));
+}
+
+fn create_pdf_with_stream(path: &Path, stream: &str) {
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),

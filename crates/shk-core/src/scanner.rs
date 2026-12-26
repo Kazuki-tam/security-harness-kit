@@ -929,7 +929,7 @@ fn scan_bytes_with_display(
         return Ok(ScanChunk::skipped(f));
     }
     let mut notes = Vec::new();
-    match scan_document_bytes(scan_rel, display_rel, &bytes, prepared, include_context) {
+    match scan_document_bytes(scan_rel, display_rel, &bytes, prepared) {
         Ok(Some(chunk)) => {
             bytes.zeroize();
             return Ok(chunk);
@@ -1020,7 +1020,6 @@ fn scan_document_bytes(
     display_rel: &str,
     bytes: &[u8],
     prepared: &PreparedScan<'_>,
-    include_context: bool,
 ) -> Result<Option<ScanChunk>> {
     // Text extraction (zip expansion, PDF parsing) can use far more memory
     // than the file's size, so documents keep the regular limit even when
@@ -1058,14 +1057,14 @@ fn scan_document_bytes(
         return Ok(Some(ScanChunk::skipped(f)));
     }
 
-    // Entry labels end in the part name (`book.xlsx:xl/sharedStrings.xml`), so
-    // the workbook is recognized by its own path here.
-    let include_context = include_context && !is_tabular_path(scan_rel);
     let mut combined = ScanChunk::empty();
     for mut entry in entries {
         let scan_label = document_entry_label(scan_rel, &entry.entry_path);
         let display_label = document_entry_label(display_rel, &entry.entry_path);
-        let chunk_result = scan_text_prepared(&scan_label, &entry.text, prepared, include_context);
+        // No context lines: extraction puts every table cell on a line of its
+        // own (or, for PDF, loses the table), so the lines around a match can
+        // be other people's data that no rule recognizes.
+        let chunk_result = scan_text_prepared(&scan_label, &entry.text, prepared, false);
         entry.text.zeroize();
         let mut chunk = chunk_result?;
         if scan_label != display_label {
