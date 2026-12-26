@@ -692,14 +692,15 @@ fn scan_text_prepared(
 /// Whether `path` names a table (delimited text or an Excel workbook). The
 /// lines around a match there are other records, whose names or free text no
 /// rule may match, so redacting them line by line cannot make them safe to
-/// report. Any extension in the name counts, so that copies (`rows.csv.bak`,
-/// `rows.csv.1`) are covered too; the cost is only a missing context line.
+/// report. Any extension in the name counts, whatever follows it, so that
+/// copies (`rows.csv.bak`, `rows.csv-old`) are covered too; the cost is only
+/// a missing context line.
 fn is_tabular_path(path: &str) -> bool {
     const TABULAR: &[&str] = &["csv", "tsv", "tab", "psv", "xlsx", "xlsm", "xls"];
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.trim_end_matches('~')
-        .split('.')
+    name.split('.')
         .skip(1)
+        .filter_map(|part| part.split(|c: char| !c.is_ascii_alphanumeric()).next())
         .any(|ext| TABULAR.iter().any(|t| ext.eq_ignore_ascii_case(t)))
 }
 
@@ -3651,6 +3652,8 @@ mod tests {
             "a.csv.1",
             "a.csv.20261226.gz",
             "a.csv~",
+            "a.csv-old",
+            "a.csv (1)",
         ] {
             assert!(is_tabular_path(path), "{path}");
         }
@@ -3664,6 +3667,7 @@ mod tests {
             "data.csv/a.txt",
             "tab.ts",
             "a.csvx",
+            "a-csv.rs",
             "<clipboard>",
         ] {
             assert!(!is_tabular_path(path), "{path}");
