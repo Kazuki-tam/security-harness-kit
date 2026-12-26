@@ -345,7 +345,7 @@ Example report:
 }
 ```
 
-JSON scans include redacted surrounding context when context lines are available. CSV, TSV, and Excel findings never include it, because the neighboring lines are other records whose contents may not match any rule. Empty context fields are omitted from the serialized report, and a `policy_path` field is added when a `shk.toml` was resolved. Repeated findings with the same rule and value in a single scanned file are emitted once and counted in `deduplicated`.
+JSON scans include redacted surrounding context when context lines are available. CSV, TSV, and Excel findings never include it, because the neighboring lines are other records whose contents may not match any rule. These files are recognized by extension, so a table saved under another name (such as `.txt`), pasted from the clipboard, or embedded in a Word, PowerPoint, or PDF file still gets context lines. Empty context fields are omitted from the serialized report, and a `policy_path` field is added when a `shk.toml` was resolved. Repeated findings with the same rule and value in a single scanned file are emitted once and counted in `deduplicated`.
 
 When `--with-value-hash` is passed, each content finding also includes `value_hash`, which is `HMAC-SHA256(raw_value, rule_id)` formatted as `sha256-hmac:<hex>`. It supports value-specific `[[allowlist]]` entries and `shk allowlist suggest --value-hash` without printing raw matched values.
 

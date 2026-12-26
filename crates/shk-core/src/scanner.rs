@@ -689,18 +689,23 @@ fn scan_text_prepared(
     )
 }
 
-/// Whether `path` names a table (CSV, TSV or an Excel workbook). The lines
-/// around a match there are other records, whose names or free text no rule
-/// may match, so line-by-line redaction cannot make them safe to report.
+/// Whether `path` names a table (delimited text or an Excel workbook), also
+/// under a backup suffix (`rows.csv.bak`). The lines around a match there are
+/// other records, whose names or free text no rule may match, so redacting
+/// them line by line cannot make them safe to report.
 fn is_tabular_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ["csv", "tsv", "xlsx", "xlsm", "xls"]
-                .iter()
-                .any(|tabular| ext.eq_ignore_ascii_case(tabular))
-        })
+    const TABULAR: &[&str] = &["csv", "tsv", "tab", "psv", "xlsx", "xlsm", "xls"];
+    const BACKUP: &[&str] = &["bak", "old", "orig", "tmp"];
+    let listed = |list: &[&str], ext: &str| list.iter().any(|e| ext.eq_ignore_ascii_case(e));
+
+    let name = path.rsplit('/').next().unwrap_or(path);
+    // Split by hand: `Path::extension` reads a bare `.csv` as having none.
+    name.trim_end_matches('~')
+        .split('.')
+        .skip(1)
+        .filter(|ext| !listed(BACKUP, ext))
+        .last()
+        .is_some_and(|ext| listed(TABULAR, ext))
 }
 
 fn scan_text_with_inline(
@@ -713,7 +718,8 @@ fn scan_text_with_inline(
     // A leading byte order mark is not part of the first line: left in place
     // it hides that line from line-anchored rules and shifts its columns.
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    // Every scan route (paths, Git blobs, hook payloads) ends up here.
+    // Applied here because every scan route (paths, Git blobs, strings) ends
+    // up in this function.
     let include_context = include_context && !is_tabular_path(rel);
     let inline = match inline_ignores {
         InlineIgnores::Honored => suppression::parse_inline_suppressions(content),
@@ -3634,9 +3640,44 @@ mod tests {
     }
 
     #[test]
+    fn tabular_paths_are_recognized_by_extension() {
+        for path in [
+            "a.csv",
+            "dir.d/A.CSV",
+            ".csv",
+            "a.tsv",
+            "a.tab",
+            "a.psv",
+            "a.xlsx",
+            "a.xlsm",
+            "a.xls",
+            "2026.01.a.csv",
+            "a.csv.bak",
+            "a.csv.old.bak",
+            "a.csv~",
+        ] {
+            assert!(is_tabular_path(path), "{path}");
+        }
+        for path in [
+            "",
+            "csv",
+            "a.txt",
+            "a.md",
+            "a.txt.bak",
+            "a.csv.md",
+            "data.csv/readme",
+            "data.csv/a.txt",
+            "settings.tab.ts",
+            "<clipboard>",
+        ] {
+            assert!(!is_tabular_path(path), "{path}");
+        }
+    }
+
+    #[test]
     fn tabular_text_reports_no_neighboring_rows() {
         let table = synthetic_table();
-        for name in ["a.csv", "dir/A.CSV", "a.tsv", "renamed.xlsx"] {
+        for name in ["a.csv", "dir/A.CSV", "a.tsv", "a.csv.bak", "renamed.xlsx"] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3692,32 +3733,18 @@ mod tests {
     #[test]
     fn git_scans_report_no_neighboring_rows() {
         let root = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@localhost",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .current_dir(root.path())
-                .stdout(std::process::Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["init", "-q"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_ok(root.path(), &["init", "-q"]);
+        git_ok(
+            root.path(),
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        );
         fs::write(root.path().join("a.csv"), synthetic_table()).unwrap();
-        git(&["add", "a.csv"]);
+        git_ok(root.path(), &["add", "a.csv"]);
 
         let staged = scan_staged(root.path(), json_options()).unwrap();
         assert_no_neighbors(&staged.findings);
 
-        git(&["commit", "-q", "-m", "table"]);
+        git_ok(root.path(), &["commit", "-q", "-m", "table"]);
         let changed = scan_changed_since(root.path(), "HEAD~1", json_options()).unwrap();
         assert_no_neighbors(&changed.findings);
         let history = scan_git_history(root.path(), json_options()).unwrap();
