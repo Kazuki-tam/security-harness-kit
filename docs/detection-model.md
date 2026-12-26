@@ -291,6 +291,12 @@ Use `--include-binary` or `scan.include_binary = true` to opt into scanning bina
 
 `shk scan --artifacts` uses the larger of `scan.max_file_size_bytes` and `scan.artifact_max_file_size_bytes` (32 MiB by default), capped at 128 MiB, so JavaScript bundles and source maps in build output are scanned rather than skipped. `artifact_max_file_size_bytes` of `0` uses the 32 MiB default; a value above 128 MiB is clamped to that cap. Either case adds a low finding `policy.artifact_max_file_size_bytes` and does not fail policy load. A file is read only after its size is within that limit (reads stop one byte past the limit, so a file that grows while it is read is still bounded), and parallel workers read at most 256 MiB of files at once (by the size seen before each read; decoding non-UTF-8 text adds a copy), so large bundles are scanned a few at a time. There is no separate per-line cutoff. Context redaction looks at a bounded prefix of a long line, and displayed context is cut to 200 characters, so a minified line is not copied into the report.
 
+## Text Encodings
+
+`shk scan` reads UTF-8, and UTF-16 with a byte order mark. A `.csv` or `.tsv` file that is not valid UTF-8 is read as CP932 (Shift_JIS), the usual encoding of CSV files saved by Japanese spreadsheet software, when the whole file is valid in it. The scan then reports the info finding `scan.decoded_legacy_encoding`, because the encoding is a guess: a short EUC-JP file, for example, can also be valid CP932 and be read as the wrong characters. Secrets are also searched for in the undecoded bytes, so a stray byte in front of a key does not hide it. If the guess is wrong, convert the file to UTF-8 and scan again.
+
+Any other input is scanned with invalid bytes replaced and reported as `scan.non_utf8_lossy` (info), since values in it may be missed. AI hooks and `shk mask` do not use the CP932 fallback.
+
 ## Document Text Extraction
 
 Before binary skipping, `shk scan` attempts text extraction for supported document formats:
