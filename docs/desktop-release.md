@@ -156,7 +156,8 @@ mirror that combined `shk-vX.Y.Z` releases need are documented in
    `apps/shk-desktop/src-tauri/tauri.conf.json` stay aligned.
    When a release changes behavior for existing users, add
    `docs/release-notes/vX.Y.Z.md` or `docs/release-notes/desktop-vX.Y.Z.md`;
-   the publish job puts it above the generated release body.
+   the publish job puts it above the generated release body and rewrites its
+   `../` links to the docs at the released commit.
    Delete the file once the release ships; the GitHub Release keeps it.
 2. Confirm the `release` GitHub environment has updater signing secrets.
    For signed releases, also configure macOS Developer ID/notarization secrets
