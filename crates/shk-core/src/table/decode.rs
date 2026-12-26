@@ -1,0 +1,242 @@
+//! Turns file bytes into text without guessing silently: the caller learns
+//! which encoding was used, and gets the bytes back when none fits.
+
+use std::fmt;
+use std::path::Path;
+
+use encoding_rs::{Encoding, SHIFT_JIS, UTF_16BE, UTF_16LE};
+use zeroize::Zeroizing;
+
+const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+    /// Windows-31J, which is what `encoding_rs` decodes as Shift_JIS.
+    Cp932,
+}
+
+impl TextEncoding {
+    pub fn is_utf16(self) -> bool {
+        matches!(self, Self::Utf16Le | Self::Utf16Be)
+    }
+
+    fn codec(self) -> &'static Encoding {
+        match self {
+            Self::Utf8 => encoding_rs::UTF_8,
+            Self::Utf16Le => UTF_16LE,
+            Self::Utf16Be => UTF_16BE,
+            Self::Cp932 => SHIFT_JIS,
+        }
+    }
+}
+
+impl fmt::Display for TextEncoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.codec().name())
+    }
+}
+
+/// Text without its byte order mark, and the encoding it was read from.
+pub struct DecodedText {
+    pub text: String,
+    pub encoding: TextEncoding,
+    /// The input, when `text` was transcoded from it.
+    pub source: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// Bytes that are not valid in any encoding that was allowed.
+pub struct UndecodableText {
+    pub bytes: Zeroizing<Vec<u8>>,
+    /// The encoding that failed: the one the byte order mark names, otherwise
+    /// the last one tried.
+    pub encoding: TextEncoding,
+}
+
+impl UndecodableText {
+    /// Best-effort text with replacement characters. Only a byte order mark is
+    /// reason enough to read broken input as anything but UTF-8.
+    pub fn to_lossy(&self) -> String {
+        let encoding = if self.encoding.is_utf16() {
+            self.encoding
+        } else {
+            TextEncoding::Utf8
+        };
+        let (text, _) = encoding.codec().decode_with_bom_removal(&self.bytes);
+        text.into_owned()
+    }
+}
+
+/// UTF-16 encoding named by a leading byte order mark, if any.
+pub fn utf16_bom_encoding(bytes: &[u8]) -> Option<TextEncoding> {
+    // `FF FE 00 00` is the UTF-32LE mark, which starts like the UTF-16LE one.
+    if bytes.starts_with(&[0xff, 0xfe, 0x00, 0x00]) {
+        None
+    } else if bytes.starts_with(&[0xff, 0xfe]) {
+        Some(TextEncoding::Utf16Le)
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        Some(TextEncoding::Utf16Be)
+    } else {
+        None
+    }
+}
+
+/// Whether `path` has a CSV or TSV extension.
+pub fn is_delimited_text_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv"))
+}
+
+/// Decodes `bytes` strictly: a byte order mark decides, then UTF-8, then CP932
+/// if `allow_cp932` is set. CP932 is a guess, since other legacy encodings can
+/// be valid CP932 by accident (short EUC-JP text, for example), so callers
+/// should tell the user when it was used.
+///
+/// Valid UTF-8 is not copied. The other input bytes are zeroized once dropped.
+pub fn decode_text(mut bytes: Vec<u8>, allow_cp932: bool) -> Result<DecodedText, UndecodableText> {
+    let encoding = if let Some(encoding) = utf16_bom_encoding(&bytes) {
+        encoding
+    } else {
+        bytes = match String::from_utf8(bytes) {
+            Ok(mut text) => {
+                if text.starts_with('\u{feff}') {
+                    text.drain(..UTF8_BOM.len());
+                }
+                return Ok(DecodedText {
+                    text,
+                    encoding: TextEncoding::Utf8,
+                    source: None,
+                });
+            }
+            Err(err) => err.into_bytes(),
+        };
+        if !allow_cp932 || bytes.starts_with(UTF8_BOM) {
+            return Err(UndecodableText {
+                bytes: bytes.into(),
+                encoding: TextEncoding::Utf8,
+            });
+        }
+        TextEncoding::Cp932
+    };
+
+    let body = if encoding.is_utf16() {
+        &bytes[2..]
+    } else {
+        &bytes[..]
+    };
+    let decoded = encoding
+        .codec()
+        .decode_without_bom_handling_and_without_replacement(body)
+        .map(|text| text.into_owned());
+    match decoded {
+        Some(text) => Ok(DecodedText {
+            text,
+            encoding,
+            source: Some(bytes.into()),
+        }),
+        None => Err(UndecodableText {
+            bytes: bytes.into(),
+            encoding,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoded(bytes: &[u8], allow_cp932: bool) -> (String, TextEncoding) {
+        match decode_text(bytes.to_vec(), allow_cp932) {
+            Ok(d) => (d.text, d.encoding),
+            Err(e) => panic!("undecodable as {}", e.encoding),
+        }
+    }
+
+    fn failed(bytes: &[u8], allow_cp932: bool) -> UndecodableText {
+        match decode_text(bytes.to_vec(), allow_cp932) {
+            Ok(d) => panic!("decoded as {}", d.encoding),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn byte_order_marks_decide_and_are_removed() {
+        assert_eq!(
+            decoded(b"\xef\xbb\xbfa,b", true),
+            ("a,b".into(), TextEncoding::Utf8)
+        );
+        assert_eq!(
+            decoded(b"\xff\xfea\0,\0", true),
+            ("a,".into(), TextEncoding::Utf16Le)
+        );
+        assert_eq!(
+            decoded(b"\xfe\xff\0a\0,", true),
+            ("a,".into(), TextEncoding::Utf16Be)
+        );
+        // Not retried as CP932 once a mark named the encoding.
+        assert_eq!(
+            failed(b"\xef\xbb\xbf\x8e\x81", true).encoding,
+            TextEncoding::Utf8
+        );
+        let odd = failed(b"\xff\xfea\0,", true);
+        assert_eq!(odd.encoding, TextEncoding::Utf16Le);
+        assert_eq!(odd.to_lossy(), "a\u{fffd}");
+    }
+
+    #[test]
+    fn utf8_wins_over_cp932() {
+        assert_eq!(
+            decoded("氏名,電話".as_bytes(), true),
+            ("氏名,電話".into(), TextEncoding::Utf8)
+        );
+        assert_eq!(decoded(b"", true), (String::new(), TextEncoding::Utf8));
+    }
+
+    #[test]
+    fn cp932_is_used_only_when_allowed() {
+        // Includes vendor characters that plain Shift_JIS lacks (①, 髙) and
+        // trail bytes that equal ASCII `\` and `|` (表, ポ).
+        let text = "氏名,①髙橋,表ポ,ｶﾅ\r\n";
+        let (bytes, _, unmappable) = SHIFT_JIS.encode(text);
+        assert!(!unmappable);
+        assert_eq!(decoded(&bytes, true), (text.into(), TextEncoding::Cp932));
+
+        let err = failed(&bytes, false);
+        assert_eq!(err.encoding, TextEncoding::Utf8);
+        assert_eq!(err.bytes.as_slice(), bytes.as_ref());
+        assert_eq!(err.to_lossy(), String::from_utf8_lossy(&bytes));
+    }
+
+    #[test]
+    fn bytes_invalid_in_cp932_are_returned() {
+        // A cut-off character, and Latin-1 `é` followed by a separator.
+        for bytes in [&b"a,\x8e"[..], b"caf\xe9,x"] {
+            let err = failed(bytes, true);
+            assert_eq!(err.encoding, TextEncoding::Cp932);
+            assert_eq!(err.bytes.as_slice(), bytes);
+            assert_eq!(err.to_lossy(), String::from_utf8_lossy(bytes));
+        }
+    }
+
+    #[test]
+    fn short_euc_jp_is_misread_as_cp932() {
+        // Known limit, and the reason callers must report the guess.
+        let (bytes, _, _) = encoding_rs::EUC_JP.encode("氏名");
+        let (text, encoding) = decoded(&bytes, true);
+        assert_eq!(encoding, TextEncoding::Cp932);
+        assert_ne!(text, "氏名");
+    }
+
+    #[test]
+    fn delimited_paths_are_csv_and_tsv() {
+        for path in ["a.csv", "d/A.CSV", "a.tsv"] {
+            assert!(is_delimited_text_path(Path::new(path)), "{path}");
+        }
+        for path in ["a.txt", "csv", "a.csv.txt", "a.csv/b"] {
+            assert!(!is_delimited_text_path(Path::new(path)), "{path}");
+        }
+    }
+}

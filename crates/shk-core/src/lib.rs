@@ -8,6 +8,7 @@ pub mod policy;
 pub mod pseudonymize;
 pub mod scanner;
 pub mod suppression;
+pub mod table;
 
 pub use finding::{Finding, ScanJsonReport};
 pub use policy::{ColorMode, Policy, Severity};

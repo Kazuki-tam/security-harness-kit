@@ -4,6 +4,7 @@ use crate::finding::{ContextGuard, Finding, ScanJsonReport, ScanSummary};
 use crate::git;
 use crate::policy::{ColorMode, Policy, Severity, normalize_artifact_max_file_size};
 use crate::suppression;
+use crate::table::decode::{self, TextEncoding, utf16_bom_encoding};
 use anyhow::{Context, Result, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -158,22 +159,6 @@ struct GitHistorySelection {
 
 fn is_probably_binary(head: &[u8]) -> bool {
     head.contains(&0)
-}
-
-/// UTF-16 encoding named by a leading byte order mark, if any.
-fn utf16_bom_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
-    // `FF FE 00 00` is the UTF-32LE mark, which starts like the UTF-16LE one.
-    if bytes.starts_with(&[0xff, 0xfe, 0x00, 0x00]) {
-        return None;
-    }
-    match encoding_rs::Encoding::for_bom(bytes) {
-        Some((encoding, _))
-            if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE =>
-        {
-            Some(encoding)
-        }
-        _ => None,
-    }
 }
 
 fn build_exclude_set(patterns: &[String]) -> Result<GlobSet> {
@@ -950,10 +935,10 @@ fn scan_bytes_with_display(
     }
     // UTF-16 text is full of NUL bytes, so a byte order mark is checked
     // before the binary heuristic.
-    let utf16 = utf16_bom_encoding(&bytes);
+    let utf16 = utf16_bom_encoding(&bytes).is_some();
     let take = prepared.policy.scan.binary_detection_bytes.min(bytes.len());
-    if utf16.is_none() && !prepared.policy.scan.include_binary && is_probably_binary(&bytes[..take])
-    {
+    let binary = !utf16 && is_probably_binary(&bytes[..take]);
+    if binary && !prepared.policy.scan.include_binary {
         notes.push(skipped_finding(
             "scan.binary_skipped",
             display_rel.to_string(),
@@ -962,24 +947,50 @@ fn scan_bytes_with_display(
         bytes.zeroize();
         return Ok(ScanChunk::skipped(notes));
     }
-    let (mut text, lossy) = match utf16 {
-        Some(encoding) => {
-            // `decode` strips the byte order mark it sniffs.
-            let (decoded, _, malformed) = encoding.decode(&bytes);
-            (decoded.into_owned(), malformed)
-        }
-        // Valid UTF-8 (nearly every bundle) becomes the text without a copy,
-        // which halves the memory a large artifact holds while it is scanned.
-        None => match String::from_utf8(std::mem::take(&mut bytes)) {
-            Ok(text) => (text, false),
-            Err(err) => {
-                bytes = err.into_bytes();
-                (String::from_utf8_lossy(&bytes).into_owned(), true)
+    // Japanese spreadsheets commonly save CSV as CP932. For other files the
+    // guess is not made, so what they report does not change.
+    let allow_cp932 = !binary && decode::is_delimited_text_path(Path::new(scan_rel));
+    // Valid UTF-8 (nearly every bundle) becomes the text without a copy,
+    // which halves the memory a large artifact holds while it is scanned.
+    let mut cp932_source = None;
+    let mut text = match decode::decode_text(bytes, allow_cp932) {
+        Ok(decoded) => {
+            if decoded.encoding == TextEncoding::Cp932 {
+                // The encoding is inferred, and a wrong guess garbles the
+                // text, so the guess is always reported.
+                notes.push(skipped_finding(
+                    "scan.decoded_legacy_encoding",
+                    display_rel.to_string(),
+                    "File is not valid UTF-8; scanned as CP932 (Shift_JIS), which is a guess — if it uses another encoding, convert it to UTF-8 and scan again"
+                        .into(),
+                ));
+                cp932_source = decoded.source;
             }
-        },
+            decoded.text
+        }
+        Err(undecodable) => {
+            // Lossy decoding garbles legacy encodings, so pattern detection
+            // on this file may be incomplete. Surface that instead of
+            // silently reporting the file as clean.
+            let message = if undecodable.encoding.is_utf16() {
+                "File has a UTF-16 byte order mark but is not valid UTF-16; scanned with lossy decoding — detection may be incomplete"
+            } else {
+                "File is not valid UTF-8; scanned with lossy decoding — detection may be incomplete"
+            };
+            notes.push(skipped_finding(
+                "scan.non_utf8_lossy",
+                display_rel.to_string(),
+                message.into(),
+            ));
+            undecodable.to_lossy()
+        }
     };
-    let non_utf8 = lossy && utf16.is_none();
     let mut result = scan_text_prepared(scan_rel, &text, prepared, include_context);
+    if let Some(source) = cp932_source
+        && let Ok(chunk) = &mut result
+    {
+        add_secrets_hidden_by_cp932(chunk, scan_rel, &source, prepared, include_context)?;
+    }
     if scan_rel != display_rel
         && let Ok(chunk) = &mut result
     {
@@ -988,31 +999,35 @@ fn scan_bytes_with_display(
     if let Ok(chunk) = &mut result {
         chunk.findings.append(&mut notes);
     }
-    if lossy
-        && utf16.is_some()
-        && let Ok(chunk) = &mut result
-    {
-        chunk.findings.push(skipped_finding(
-            "scan.non_utf8_lossy",
-            display_rel.to_string(),
-            "File has a UTF-16 byte order mark but is not valid UTF-16; scanned with lossy decoding — detection may be incomplete"
-                .into(),
-        ));
-    }
-    if non_utf8 && let Ok(chunk) = &mut result {
-        // Lossy decoding garbles legacy encodings (e.g. Shift-JIS), so
-        // pattern detection on this file may be incomplete. Surface that
-        // instead of silently reporting the file as clean.
-        chunk.findings.push(skipped_finding(
-            "scan.non_utf8_lossy",
-            display_rel.to_string(),
-            "File is not valid UTF-8; scanned with lossy decoding — detection may be incomplete"
-                .into(),
-        ));
-    }
     text.zeroize();
-    bytes.zeroize();
     result
+}
+
+/// A CP932 lead byte takes the next byte with it, so one stray byte in front
+/// of a key would turn the key's first letter into part of another character
+/// and hide it. Secrets are ASCII: look for them in the undecoded bytes too,
+/// and add those the decoded text did not show. PII is left out because the
+/// ASCII halves of CP932 characters would extend its matches.
+fn add_secrets_hidden_by_cp932(
+    chunk: &mut ScanChunk,
+    scan_rel: &str,
+    source: &[u8],
+    prepared: &PreparedScan<'_>,
+    include_context: bool,
+) -> Result<()> {
+    let mut raw = String::from_utf8_lossy(source).into_owned();
+    let raw_scan = scan_text_prepared(scan_rel, &raw, prepared, include_context);
+    raw.zeroize();
+    for finding in raw_scan?.findings {
+        let known = chunk
+            .findings
+            .iter()
+            .any(|f| f.rule_id == finding.rule_id && f.value_hash == finding.value_hash);
+        if finding.kind == "secret" && !known {
+            chunk.findings.push(finding);
+        }
+    }
+    Ok(())
 }
 
 fn scan_document_bytes(
@@ -3366,6 +3381,139 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["link/stray.txt"]);
+    }
+
+    fn cp932(text: &str) -> Vec<u8> {
+        let (bytes, _, unmappable) = encoding_rs::SHIFT_JIS.encode(text);
+        assert!(!unmappable);
+        bytes.into_owned()
+    }
+
+    fn rule_positions(findings: &[Finding]) -> Vec<(&str, usize, usize)> {
+        findings
+            .iter()
+            .filter(|f| !f.rule_id.starts_with("scan."))
+            .map(|f| (f.rule_id.as_str(), f.line, f.column))
+            .collect()
+    }
+
+    fn has_rule(findings: &[Finding], rule_id: &str) -> bool {
+        findings.iter().any(|f| f.rule_id == rule_id)
+    }
+
+    // not real personal data: synthetic detector fixture values only
+    fn synthetic_japanese_table() -> String {
+        format!(
+            "氏名,住所,連絡先\r\n見本,東京都千代田区架空町1-2-3,user@{}\r\n", // shk-ignore pii.ja.address
+            "example.com"
+        )
+    }
+
+    #[test]
+    fn cp932_tables_report_the_same_findings_as_utf8() {
+        let table = synthetic_japanese_table();
+        for name in ["a.csv", "A.TSV"] {
+            let utf8 = tempfile::tempdir().unwrap();
+            fs::write(utf8.path().join(name), &table).unwrap();
+            let utf8 = scan_path(utf8.path(), ScanOptions::default()).unwrap();
+
+            let legacy = tempfile::tempdir().unwrap();
+            fs::write(legacy.path().join(name), cp932(&table)).unwrap();
+            let legacy = scan_path(legacy.path(), ScanOptions::default()).unwrap();
+
+            assert!(
+                has_rule(&utf8.findings, "pii.ja.address"),
+                "{:?}",
+                utf8.findings
+            );
+            assert_eq!(
+                rule_positions(&legacy.findings),
+                rule_positions(&utf8.findings)
+            );
+            let note = legacy
+                .findings
+                .iter()
+                .find(|f| f.rule_id == "scan.decoded_legacy_encoding")
+                .unwrap_or_else(|| panic!("{:?}", legacy.findings));
+            assert_eq!((note.severity.as_str(), note.file.as_str()), ("info", name));
+            assert!(!has_rule(&legacy.findings, "scan.non_utf8_lossy"));
+            assert!(!has_rule(&utf8.findings, "scan.decoded_legacy_encoding"));
+        }
+    }
+
+    #[test]
+    fn stray_lead_byte_does_not_hide_a_secret_in_a_table() {
+        let root = tempfile::tempdir().unwrap();
+        let mut bytes = b"a,\x81".to_vec();
+        bytes.extend_from_slice(synthetic_openai_key().as_bytes());
+        // A second key that the decoded text shows is reported only once.
+        bytes.extend_from_slice(format!("\nb,{}Z\n", synthetic_openai_key()).as_bytes());
+        fs::write(root.path().join("a.csv"), &bytes).unwrap();
+
+        let res = scan_path(root.path(), ScanOptions::default()).unwrap();
+        assert!(has_rule(&res.findings, "scan.decoded_legacy_encoding"));
+        let mut lines: Vec<usize> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "secret.openai_api_key")
+            .map(|f| f.line)
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [1, 2], "{:?}", res.findings);
+    }
+
+    #[test]
+    fn cp932_is_decoded_in_git_scans() {
+        let root = tempfile::tempdir().unwrap();
+        git_ok(root.path(), &["init", "-q"]);
+        fs::write(
+            root.path().join("a.csv"),
+            cp932(&synthetic_japanese_table()),
+        )
+        .unwrap();
+        git_ok(root.path(), &["add", "a.csv"]);
+
+        let staged = scan_staged(root.path(), ScanOptions::default()).unwrap();
+        assert!(has_rule(&staged.findings, "pii.ja.address"));
+        assert!(has_rule(&staged.findings, "scan.decoded_legacy_encoding"));
+
+        git_ok(root.path(), &["commit", "-q", "-m", "table"]);
+        let history = scan_git_history(root.path(), ScanOptions::default()).unwrap();
+        assert!(has_rule(&history.findings, "pii.ja.address"));
+        let note = history
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "scan.decoded_legacy_encoding")
+            .unwrap();
+        assert!(note.file.ends_with(":a.csv"), "{}", note.file);
+    }
+
+    #[test]
+    fn cp932_is_not_guessed_for_other_input() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = cp932(&synthetic_japanese_table());
+        fs::write(root.path().join("a.txt"), &bytes).unwrap();
+        // Cut inside a character: not valid CP932 either.
+        fs::write(root.path().join("cut.csv"), b"a,\x8e").unwrap();
+        // Looks binary, and only read because of `include_binary`.
+        let mut binary = bytes;
+        binary.push(0);
+        fs::write(root.path().join("nul.csv"), &binary).unwrap();
+
+        let opts = ScanOptions {
+            include_binary: true,
+            ..ScanOptions::default()
+        };
+        let res = scan_path(root.path(), opts).unwrap();
+        assert!(!has_rule(&res.findings, "scan.decoded_legacy_encoding"));
+        let mut lossy: Vec<&str> = res
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "scan.non_utf8_lossy")
+            .map(|f| f.file.as_str())
+            .collect();
+        lossy.sort_unstable();
+        assert_eq!(lossy, ["a.txt", "cut.csv", "nul.csv"]);
     }
 
     #[test]

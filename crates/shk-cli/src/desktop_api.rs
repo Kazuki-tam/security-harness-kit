@@ -35,6 +35,7 @@ use shk_core::pseudonymize::{
     ColumnOverrides, ColumnSource, Kind, ResolvedColumn, TableResult, delimiter_for_path,
     list_sheets,
 };
+use shk_core::table::decode::{TextEncoding, decode_text};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -287,10 +288,9 @@ pub fn mask_file_for_desktop(
         return mask_pdf_file_for_desktop(&policy, input_path, output_path, &source_label);
     }
 
-    let mut bytes = fs::read(input_path)?;
-    let decoded = decode_desktop_text_file(&bytes, input_path, policy.scan.binary_detection_bytes);
-    bytes.zeroize();
-    let mut content = decoded?;
+    let bytes = fs::read(input_path)?;
+    let mut content =
+        decode_desktop_text_file(bytes, input_path, policy.scan.binary_detection_bytes)?;
     let mask_result = shk_core::masker::mask_from_policy(&content, &policy, &source_label);
     content.zeroize();
     let (masked_content, findings) = mask_result?;
@@ -426,52 +426,30 @@ fn mask_pdf_file_for_desktop(
 }
 
 fn decode_desktop_text_file(
-    bytes: &[u8],
+    bytes: Vec<u8>,
     path: &Path,
     binary_detection_bytes: usize,
 ) -> Result<String> {
-    if let Some(without_bom) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
-        return String::from_utf8(without_bom.to_vec()).context("decode UTF-8 text file");
-    }
-
-    if let Some(without_bom) = bytes.strip_prefix(&[0xff, 0xfe]) {
-        return decode_legacy_text(without_bom, encoding_rs::UTF_16LE, "UTF-16LE");
-    }
-    if let Some(without_bom) = bytes.strip_prefix(&[0xfe, 0xff]) {
-        return decode_legacy_text(without_bom, encoding_rs::UTF_16BE, "UTF-16BE");
-    }
-
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return Ok(text.to_owned());
-    }
-
     let take = binary_detection_bytes.min(bytes.len());
-    if bytes[..take].contains(&0) || !is_legacy_text_path(path) {
-        anyhow::bail!(
-            "binary or unsupported text encoding; use UTF-8, UTF-16 with BOM, or Shift_JIS"
-        );
+    let allow_cp932 = is_legacy_text_path(path) && !bytes[..take].contains(&0);
+    match decode_text(bytes, allow_cp932) {
+        Ok(decoded) => Ok(decoded.text),
+        Err(undecodable) => {
+            if undecodable.encoding == TextEncoding::Utf8 {
+                anyhow::bail!(
+                    "binary or unsupported text encoding; use UTF-8, UTF-16 with BOM, or Shift_JIS"
+                );
+            }
+            anyhow::bail!("invalid {} text", undecodable.encoding);
+        }
     }
-
-    decode_legacy_text(bytes, encoding_rs::SHIFT_JIS, "Shift_JIS")
-}
-
-fn decode_legacy_text(
-    bytes: &[u8],
-    encoding: &'static encoding_rs::Encoding,
-    encoding_name: &str,
-) -> Result<String> {
-    let (decoded, had_errors) = encoding.decode_without_bom_handling(bytes);
-    if had_errors {
-        anyhow::bail!("invalid {encoding_name} text");
-    }
-    Ok(decoded.into_owned())
 }
 
 fn is_legacy_text_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            ["txt", "md", "json", "yaml", "yml", "csv", "log"]
+            ["txt", "md", "json", "yaml", "yml", "csv", "tsv", "log"]
                 .iter()
                 .any(|supported| ext.eq_ignore_ascii_case(supported))
         })
