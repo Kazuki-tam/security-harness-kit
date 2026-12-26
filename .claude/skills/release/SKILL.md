@@ -143,6 +143,11 @@ workflow is re-enabled: `gh workflow enable release.yml`. Background in
     The Claude Code `SessionStart` hook runs it in cloud sessions and
     reinstalls whenever `shk --version` differs, so a stale pin silently
     downgrades `shk` there. Edit in place.
+  - `src/content/docs/{en,ja}/cloud-agents.md` — the Codex Cloud setup script
+    pins the release URL and the SHA-256 of `shk-cli-installer.sh`. Update both
+    together. `sha256.sum` does not list the installer; take the digest from
+    `gh api repos/Kazuki-tam/security-harness-kit/releases/tags/vX.Y.Z`
+    (`assets[].digest`).
 - Refresh the managed AI hooks with the released binary, in this repository
   and in `shk-docs`, so they match the new release's matchers and commands.
   Install the released CLI first (`shk --version` must print the new
