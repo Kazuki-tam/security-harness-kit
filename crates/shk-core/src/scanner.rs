@@ -689,23 +689,18 @@ fn scan_text_prepared(
     )
 }
 
-/// Whether `path` names a table (delimited text or an Excel workbook), also
-/// under a backup suffix (`rows.csv.bak`). The lines around a match there are
-/// other records, whose names or free text no rule may match, so redacting
-/// them line by line cannot make them safe to report.
+/// Whether `path` names a table (delimited text or an Excel workbook). The
+/// lines around a match there are other records, whose names or free text no
+/// rule may match, so redacting them line by line cannot make them safe to
+/// report. Any extension in the name counts, so that copies (`rows.csv.bak`,
+/// `rows.csv.1`) are covered too; the cost is only a missing context line.
 fn is_tabular_path(path: &str) -> bool {
     const TABULAR: &[&str] = &["csv", "tsv", "tab", "psv", "xlsx", "xlsm", "xls"];
-    const BACKUP: &[&str] = &["bak", "old", "orig", "tmp"];
-    let listed = |list: &[&str], ext: &str| list.iter().any(|e| ext.eq_ignore_ascii_case(e));
-
     let name = path.rsplit('/').next().unwrap_or(path);
-    // Split by hand: `Path::extension` reads a bare `.csv` as having none.
     name.trim_end_matches('~')
         .split('.')
         .skip(1)
-        .filter(|ext| !listed(BACKUP, ext))
-        .last()
-        .is_some_and(|ext| listed(TABULAR, ext))
+        .any(|ext| TABULAR.iter().any(|t| ext.eq_ignore_ascii_case(t)))
 }
 
 fn scan_text_with_inline(
@@ -3653,7 +3648,8 @@ mod tests {
             "a.xls",
             "2026.01.a.csv",
             "a.csv.bak",
-            "a.csv.old.bak",
+            "a.csv.1",
+            "a.csv.20261226.gz",
             "a.csv~",
         ] {
             assert!(is_tabular_path(path), "{path}");
@@ -3664,10 +3660,10 @@ mod tests {
             "a.txt",
             "a.md",
             "a.txt.bak",
-            "a.csv.md",
             "data.csv/readme",
             "data.csv/a.txt",
-            "settings.tab.ts",
+            "tab.ts",
+            "a.csvx",
             "<clipboard>",
         ] {
             assert!(!is_tabular_path(path), "{path}");
