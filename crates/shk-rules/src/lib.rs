@@ -617,7 +617,9 @@ static RULES: Lazy<Vec<CompiledRule>> = Lazy::new(|| {
             id: "pii.en.phone",
             severity: Severity::Medium,
             kind: Kind::Pii,
-            re: Regex::new(r"(?:\+1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}(?:\b|(?-u:\b))")
+            // Separators stay on one line and in one TSV cell: `\s` would join
+            // the end of a cell (`12000`) to a phone number in the next one.
+            re: Regex::new(r"(?:\+1[-.\p{Zs}]?)?(?:\(\d{3}\)|\d{3})[-.\p{Zs}]\d{3}[-.\p{Zs}]\d{4}(?:\b|(?-u:\b))")
                 .unwrap_or_else(|_| Regex::new("^$").unwrap()),
             message: "US/international phone number pattern detected",
             confidence: 0.75,
@@ -1224,6 +1226,19 @@ fn japanese_phone_embedded_in_numeric_chain(content: &str, start: usize, end: us
         || followed_by_hyphenated_digit
 }
 
+/// Whether a `pii.en.phone` match is a number followed by the first two groups
+/// of a Japanese phone number (`300 090-1234` in `300 090-1234-5678`). A US
+/// exchange code never starts with 0, so no US number is lost.
+fn us_phone_overlaps_japanese_phone(content: &str, matched: regex::Match<'_>) -> bool {
+    // The match ends in `ddd-dddd`, so the exchange starts 8 characters back.
+    let exchange_starts_with_zero = matched.as_str().chars().nth_back(7) == Some('0');
+    let continues = content[matched.end()..]
+        .strip_prefix('-')
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_digit());
+    exchange_starts_with_zero && continues
+}
+
 fn japanese_postal_code_valid(candidate: &str) -> bool {
     candidate.chars().any(|c| c.is_ascii_digit() && c != '0')
 }
@@ -1811,6 +1826,9 @@ fn built_in_rule_match_is_valid(
     if rule.id == "pii.ja.phone"
         && japanese_phone_embedded_in_numeric_chain(content, matched.start(), matched.end())
     {
+        return false;
+    }
+    if rule.id == "pii.en.phone" && us_phone_overlaps_japanese_phone(content, matched) {
         return false;
     }
     true
@@ -3862,6 +3880,57 @@ jobs:
         );
         assert!(m.iter().any(|x| x.rule_id == "pii.en.phone"), "{m:?}");
         assert!(!m.iter().any(|x| x.rule_id == "pii.ja.passport"), "{m:?}");
+    }
+
+    #[test]
+    fn us_phone_does_not_join_neighboring_cells_or_lines() {
+        // not real personal data: synthetic detector fixture values only
+        for text in [
+            "tel,amount\n090-1234-5678,12000\n080-1234-5679,300\n",
+            "tel,amount\r\n090-1234-5678,12000\r\n080-1234-5679,300\r\n",
+            "amount\ttel\n12000\t090-1234-5678\n300\t080-1234-5679\n",
+            "12000 090-1234-5678\n300 080-1234-5679\n",
+        ] {
+            assert!(rule_hits(text, "pii.en.phone").is_empty(), "{text:?}");
+            assert_eq!(
+                rule_hits(text, "pii.ja.phone"),
+                ["090-1234-5678", "080-1234-5679"],
+                "{text:?}"
+            );
+        }
+        // Three columns or lines of digits are not one phone number either.
+        for text in ["415\n555\n0123", "415\t555\t0123"] {
+            assert!(rule_hits(text, "pii.en.phone").is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn us_phone_next_to_other_cells_is_still_detected() {
+        // not real personal data: synthetic detector fixture values only
+        for (text, expected) in [
+            ("a,12000\n415-555-0123,b", "415-555-0123"),
+            ("12000\t415-555-0123\t300", "415-555-0123"),
+            ("12000 415-555-0123", "415-555-0123"),
+            ("a,300\n(415) 555-0123,b", "(415) 555-0123"),
+            ("+1 415 555 0123", "+1 415 555 0123"),
+            ("+1.415.555.0123", "+1.415.555.0123"),
+            ("415\u{a0}555\u{a0}0123", "415\u{a0}555\u{a0}0123"),
+            ("415-555-0123-9", "415-555-0123"),
+        ] {
+            assert_eq!(rule_hits(text, "pii.en.phone"), [expected], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn redact_line_keeps_the_number_before_a_japanese_phone() {
+        // not real personal data: synthetic detector fixture values only
+        let cfg = RuleEngineConfig::default();
+        for (line, expected) in [
+            ("12000 090-1234-5678", "12000 [REDACTED]"),
+            ("12000\t090-1234-5678", "12000\t[REDACTED]"),
+        ] {
+            assert_eq!(redact_line_for_display(line, &cfg), expected);
+        }
     }
 
     #[test]
