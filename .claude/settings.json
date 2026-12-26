@@ -39,6 +39,13 @@
     ]
   },
   "permissions": {
+    "ask": [
+      "Edit(shk.toml)",
+      "Edit(**/.shk/**)",
+      "Edit(**/.claude/settings.json)",
+      "Edit(**/.claude/settings.local.json)",
+      "Edit(~/.claude/settings.json)"
+    ],
     "deny": [
       "Read(.env)",
       "Write(.env)",

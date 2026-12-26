@@ -45,6 +45,14 @@
         "failClosed": true,
         "timeout": 30
       }
+    ],
+    "preToolUse": [
+      {
+        "_shk_managed": true,
+        "command": "shk scan \"${CURSOR_PROJECT_DIR:-.}\" --hook-mode cursor --log-blocked",
+        "failClosed": true,
+        "timeout": 30
+      }
     ]
   },
   "version": 1
