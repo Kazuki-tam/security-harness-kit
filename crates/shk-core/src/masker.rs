@@ -1,8 +1,12 @@
 use crate::custom_rules;
 use crate::policy::{Policy, Severity};
+use crate::scanner::matches_hidden_by_cp932;
+use crate::table::decode::{self, DecodedText, TextEncoding};
 use anyhow::{Result, bail};
 use serde::Serialize;
 use shk_rules::{RuleEngineConfig, scan_content};
+use std::collections::HashMap;
+use std::ops::Range;
 use zeroize::Zeroize;
 
 #[derive(Debug, Serialize)]
@@ -35,6 +39,7 @@ pub fn mask_text(
         rel_path,
         redaction,
         Severity::Info,
+        &[],
         &keep_every_match,
     )
 }
@@ -48,6 +53,8 @@ fn keep_every_match(_: &str, _: usize, _: &str) -> bool {
     true
 }
 
+/// `hidden` holds places in `content` that are masked whatever the rules find.
+#[allow(clippy::too_many_arguments)]
 fn mask_text_with_custom(
     content: &str,
     cfg: &RuleEngineConfig,
@@ -55,6 +62,7 @@ fn mask_text_with_custom(
     rel_path: &str,
     redaction: MaskRedaction,
     min_severity: Severity,
+    hidden: &[Range<usize>],
     keep: &KeepMatch<'_>,
 ) -> (String, Vec<crate::finding::Finding>) {
     let mut findings = Vec::new();
@@ -86,7 +94,8 @@ fn mask_text_with_custom(
         } else {
             (raw_line, "")
         };
-        let block_spans = spans_within_line(&key_blocks, line_start, line.len());
+        let mut block_spans = spans_within_line(&key_blocks, line_start, line.len());
+        block_spans.extend(spans_within_line(hidden, line_start, line.len()));
         line_start += raw_line.len();
         let mut ms = scan_content(line, rel_path, cfg);
         for m in &mut ms {
@@ -435,15 +444,131 @@ pub fn mask_from_policy(
     rel_path: &str,
 ) -> Result<(String, Vec<crate::finding::Finding>)> {
     let settings = MaskSettings::from_policy(policy)?;
-    Ok(mask_text_with_custom(
-        content,
-        &settings.cfg,
-        &settings.custom,
-        rel_path,
-        settings.redaction,
-        settings.min_severity,
-        &keep_every_match,
-    ))
+    Ok(settings.mask(content, rel_path, &[]))
+}
+
+/// [`mask_from_policy`] for text decoded from a file. When the encoding was
+/// guessed as CP932, it also masks and reports what only the text read as
+/// broken UTF-8 shows, as `shk scan` does: a stray byte in front of a key
+/// takes the key's first letter with it, and the rest is no longer a match.
+pub fn mask_decoded_from_policy(
+    decoded: &DecodedText,
+    policy: &Policy,
+    rel_path: &str,
+) -> Result<(String, Vec<crate::finding::Finding>)> {
+    let settings = MaskSettings::from_policy(policy)?;
+    let (hidden, mut hidden_findings) = match &decoded.source {
+        Some(source) if decoded.encoding == TextEncoding::Cp932 => {
+            find_hidden_by_cp932(source, &decoded.text, &settings, rel_path)
+        }
+        _ => Default::default(),
+    };
+    let (masked, mut findings) = settings.mask(&decoded.text, rel_path, &hidden);
+    findings.append(&mut hidden_findings);
+    Ok((masked, findings))
+}
+
+/// Places in `text`, read from `source` as CP932, of the matches that reading
+/// hides, and a finding for each match.
+fn find_hidden_by_cp932(
+    source: &[u8],
+    text: &str,
+    settings: &MaskSettings,
+    rel_path: &str,
+) -> (Vec<Range<usize>>, Vec<crate::finding::Finding>) {
+    let MaskSettings { cfg, custom, .. } = settings;
+    let mut view = decode::utf8_view(source);
+    let hidden = matches_hidden_by_cp932(&view, text, rel_path, cfg, custom);
+    // Line and column in the view: where the match lies in `source`.
+    let hidden: HashMap<(&str, usize, usize), &Range<usize>> = hidden
+        .iter()
+        .map(|m| ((m.rule_id.as_str(), m.line, m.column), &m.bytes))
+        .collect();
+    let mut ranges = Vec::new();
+    let mut findings = Vec::new();
+    if !hidden.is_empty() {
+        let places = Cp932Places::new(text);
+        for mut m in scan_content(&view, rel_path, cfg) {
+            if Severity::from(m.severity).meets_threshold(settings.min_severity)
+                && let Some(bytes) = hidden.get(&(m.rule_id, m.line, m.column))
+            {
+                let (range, column) = places.locate(bytes);
+                m.column = column;
+                ranges.push(range);
+                findings.push(
+                    crate::finding::Finding::from_rule_match_with_custom_context(
+                        rel_path, &m, None, "", cfg, custom,
+                    ),
+                );
+            }
+            m.matched_text.zeroize();
+        }
+        for mut m in custom_rules::scan_content(&view, custom) {
+            if m.severity.meets_threshold(settings.min_severity)
+                && let Some(bytes) = hidden.get(&(m.rule_id.as_str(), m.line, m.column))
+            {
+                let (range, column) = places.locate(bytes);
+                m.column = column;
+                ranges.push(range);
+                findings.push(crate::finding::Finding::from_custom_match(
+                    rel_path, &m, None, "", cfg, custom,
+                ));
+            }
+            m.matched_text.zeroize();
+        }
+    }
+    view.zeroize();
+    (ranges, findings)
+}
+
+/// Maps places in the CP932 source of a text to places in the text. Built with
+/// one walk, so a file with many matches does not need one walk for each.
+struct Cp932Places<'a> {
+    text: &'a str,
+    /// For every character, the end of its bytes in the source and its start
+    /// in the text.
+    chars: Vec<(usize, usize)>,
+    /// Positions in `chars` where a line starts.
+    lines: Vec<usize>,
+}
+
+impl<'a> Cp932Places<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut chars = Vec::new();
+        let mut lines = vec![0];
+        let mut source_end = 0;
+        for (index, ch) in text.char_indices() {
+            source_end += decode::cp932_len(ch);
+            chars.push((source_end, index));
+            if ch == '\n' {
+                lines.push(chars.len());
+            }
+        }
+        Self { text, chars, lines }
+    }
+
+    /// The part of the text read from `bytes` of the source, and its column
+    /// (in characters, from 1). A character read only partly from there
+    /// belongs to it. Whitespace at the ends is left out, as in every mask.
+    fn locate(&self, bytes: &Range<usize>) -> (Range<usize>, usize) {
+        let index_of = |position: usize| {
+            self.chars
+                .get(position)
+                .map_or(self.text.len(), |&(_, index)| index)
+        };
+        let first = self.chars.partition_point(|&(end, _)| end <= bytes.start);
+        // The first character that ends at or after the end of `bytes` is the
+        // last one read from there.
+        let last = self.chars.partition_point(|&(end, _)| end < bytes.end);
+        let matched = &self.text[index_of(first)..index_of(last + 1)];
+        let core = matched.trim_start();
+        let start = index_of(first) + (matched.len() - core.len());
+        let line = self.lines.partition_point(|&position| position <= first) - 1;
+        (
+            start..start + core.trim_end().len(),
+            first - self.lines[line] + 1,
+        )
+    }
 }
 
 /// `[mask]` and `[rules]` settings of a policy, compiled once.
@@ -455,6 +580,24 @@ struct MaskSettings {
 }
 
 impl MaskSettings {
+    fn mask(
+        &self,
+        content: &str,
+        rel_path: &str,
+        hidden: &[Range<usize>],
+    ) -> (String, Vec<crate::finding::Finding>) {
+        mask_text_with_custom(
+            content,
+            &self.cfg,
+            &self.custom,
+            rel_path,
+            self.redaction,
+            self.min_severity,
+            hidden,
+            &keep_every_match,
+        )
+    }
+
     fn from_policy(policy: &Policy) -> Result<Self> {
         if !policy.mask.mode.eq_ignore_ascii_case("strict") {
             bail!(
@@ -553,6 +696,7 @@ impl HookMasker {
             rel_path,
             self.settings.redaction,
             self.settings.min_severity,
+            &[],
             &keep,
         )
     }
@@ -575,6 +719,117 @@ mod tests {
         assert!(out.contains("ok line"));
         assert!(out.contains("[REDACTED_LINE]"));
         assert!(!hits.is_empty());
+    }
+
+    /// Masks `bytes` as a file that is read as CP932.
+    fn mask_cp932(bytes: &[u8], policy: &Policy) -> (String, Vec<crate::finding::Finding>) {
+        let Ok(decoded) = decode::decode_text(bytes.to_vec(), true) else {
+            panic!("undecodable");
+        };
+        assert_eq!(decoded.encoding, TextEncoding::Cp932);
+        mask_decoded_from_policy(&decoded, policy, "x.csv").unwrap()
+    }
+
+    // not real credential: synthetic detector fixture value only
+    const KEY: &str = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+
+    /// Rows of CP932 text with a stray lead byte in front of [`KEY`].
+    fn stray_byte_rows() -> Vec<u8> {
+        let mut bytes = encoding_rs::SHIFT_JIS
+            .encode("名前,鍵\r\n山田,")
+            .0
+            .into_owned();
+        bytes.push(0x81);
+        bytes.extend_from_slice(KEY.as_bytes());
+        bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(",東京\r\n").0);
+        bytes
+    }
+
+    #[test]
+    fn mask_covers_a_key_whose_first_letter_a_stray_byte_took() {
+        let (out, hits) = mask_cp932(&stray_byte_rows(), &Policy::default());
+        assert_eq!(out, "名前,鍵\r\n山田,[REDACTED],東京\r\n");
+        let hit = hits
+            .iter()
+            .find(|f| f.rule_id.starts_with("secret."))
+            .unwrap_or_else(|| panic!("{hits:?}"));
+        assert_eq!((hit.line, hit.column), (2, 4));
+        // The hash is the one of the whole key, not of what is left of it.
+        assert_eq!(
+            hit.value_hash.as_deref(),
+            Some(crate::suppression::compute_value_hmac(&hit.rule_id, KEY).as_str())
+        );
+    }
+
+    #[test]
+    fn hidden_matches_are_located_in_the_text() {
+        // Bytes per character: 1, 2, 1, 2, 1, 1, 1.
+        let text = "a名\n鍵 bｱ";
+        let places = Cp932Places::new(text);
+        let at = |bytes: Range<usize>| {
+            let (range, column) = places.locate(&bytes);
+            (&text[range], column)
+        };
+        assert_eq!(at(0..1), ("a", 1));
+        // Half of a character is enough, on either side.
+        assert_eq!(at(2..3), ("名", 2));
+        assert_eq!(at(0..2), ("a名", 1));
+        assert_eq!(at(5..8), ("鍵 b", 1));
+        assert_eq!(at(3..7), ("鍵", 3));
+        assert_eq!(at(8..9), ("ｱ", 4));
+    }
+
+    #[test]
+    fn hidden_matches_follow_the_mask_settings() {
+        let mut policy = Policy::default();
+        policy.mask.redaction = "full".into();
+        let (out, _) = mask_cp932(&stray_byte_rows(), &policy);
+        assert_eq!(out, "名前,鍵\r\n[REDACTED_LINE]\r\n");
+
+        policy.mask.redaction = "partial".into();
+        policy.mask.preserve_prefix = 4;
+        policy.mask.preserve_suffix = 4;
+        let (out, _) = mask_cp932(&stray_byte_rows(), &policy);
+        assert_eq!(out, "名前,鍵\r\n山田,[REDACTED],東京\r\n");
+
+        let mut policy = Policy::default();
+        policy.rules.secrets = false;
+        let (out, hits) = mask_cp932(&stray_byte_rows(), &policy);
+        assert!(out.contains("proj-abc") && hits.is_empty(), "{hits:?}");
+    }
+
+    #[test]
+    fn hidden_custom_matches_are_masked_from_their_severity_up() {
+        let mut policy = Policy::default();
+        policy.custom_rules.push(crate::policy::CustomRule {
+            id: "custom.ticket".into(),
+            pattern: "TICKET-[0-9]{4}".into(),
+            severity: "medium".into(),
+            kind: "secret".into(),
+            enabled: true,
+            case_insensitive: false,
+            message: None,
+            confidence: None,
+        });
+        let bytes = b"\x96\xbc\x91O,\x81TICKET-1234,x\n";
+        let (out, hits) = mask_cp932(bytes, &policy);
+        assert_eq!(out, "名前,[REDACTED],x\n");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!((hits[0].line, hits[0].column), (1, 4));
+
+        policy.mask.min_severity = "high".into();
+        let (out, hits) = mask_cp932(bytes, &policy);
+        assert!(out.contains("ICKET-1234") && hits.is_empty(), "{out}");
+    }
+
+    #[test]
+    fn matches_cp932_shows_are_masked_as_before() {
+        let text = "名前,メール\n山田,test.user@example.com\n"; // shk-ignore pii.email
+        let policy = Policy::default();
+        let (out, hits) = mask_cp932(&encoding_rs::SHIFT_JIS.encode(text).0, &policy);
+        let (expected, expected_hits) = mask_from_policy(text, &policy, "x.csv").unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(hits.len(), expected_hits.len(), "{hits:?}");
     }
 
     #[test]

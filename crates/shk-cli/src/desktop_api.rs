@@ -35,7 +35,7 @@ use shk_core::pseudonymize::{
     ColumnOverrides, ColumnSource, Kind, ResolvedColumn, TableResult, delimiter_for_path,
     list_sheets,
 };
-use shk_core::table::decode::{TextEncoding, decode_text};
+use shk_core::table::decode::{DecodedText, TextEncoding, decode_text};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -289,10 +289,10 @@ pub fn mask_file_for_desktop(
     }
 
     let bytes = fs::read(input_path)?;
-    let mut content =
+    let mut decoded =
         decode_desktop_text_file(bytes, input_path, policy.scan.binary_detection_bytes)?;
-    let mask_result = shk_core::masker::mask_from_policy(&content, &policy, &source_label);
-    content.zeroize();
+    let mask_result = shk_core::masker::mask_decoded_from_policy(&decoded, &policy, &source_label);
+    decoded.text.zeroize();
     let (masked_content, findings) = mask_result?;
 
     let written_output = if let Some(outp) = output_path {
@@ -429,11 +429,11 @@ fn decode_desktop_text_file(
     bytes: Vec<u8>,
     path: &Path,
     binary_detection_bytes: usize,
-) -> Result<String> {
+) -> Result<DecodedText> {
     let take = binary_detection_bytes.min(bytes.len());
     let allow_cp932 = is_legacy_text_path(path) && !bytes[..take].contains(&0);
     match decode_text(bytes, allow_cp932) {
-        Ok(decoded) => Ok(decoded.text),
+        Ok(decoded) => Ok(decoded),
         Err(undecodable) => {
             if undecodable.encoding == TextEncoding::Utf8 {
                 anyhow::bail!(
@@ -3022,6 +3022,31 @@ mod tests {
         );
         assert!(out.masked_content.contains("[REDACTED]"));
         assert!(out.findings.iter().any(|f| f.rule_id == "pii.email"));
+    }
+
+    #[test]
+    fn desktop_mask_file_masks_key_after_stray_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        // not real credential: synthetic detector fixture value only
+        let key = b"sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+        for name in ["keys.csv", "keys.txt", "keys.log"] {
+            let input = dir.path().join(name);
+            let mut bytes = encoding_rs::SHIFT_JIS.encode("山田,").0.into_owned();
+            bytes.push(0x81);
+            bytes.extend_from_slice(key);
+            bytes.push(b'\n');
+            fs::write(&input, bytes).unwrap();
+            let output = dir.path().join(format!("masked-{name}"));
+
+            let out = mask_file_for_desktop(None, &input, Some(&output)).unwrap();
+            assert_eq!(out.masked_content, "山田,[REDACTED]\n");
+            assert_eq!(fs::read_to_string(&output).unwrap(), out.masked_content);
+            assert!(
+                out.findings
+                    .iter()
+                    .any(|f| f.rule_id.starts_with("secret."))
+            );
+        }
     }
 
     #[test]
