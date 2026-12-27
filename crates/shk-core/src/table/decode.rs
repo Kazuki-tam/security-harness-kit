@@ -1,7 +1,6 @@
 //! Turns file bytes into text without guessing silently: the caller learns
 //! which encoding was used, and gets the bytes back when none fits.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
@@ -44,8 +43,6 @@ impl fmt::Display for TextEncoding {
 pub struct DecodedText {
     pub text: String,
     pub encoding: TextEncoding,
-    /// The input, when `text` was transcoded from it.
-    pub source: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// Bytes that are not valid in any encoding that was allowed.
@@ -91,69 +88,20 @@ pub fn is_delimited_text_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv"))
 }
 
-/// Whether invalid UTF-8 is still more likely damaged UTF-8 than CP932.
-/// Japanese UTF-8 can be valid CP932 by accident, so one broken byte would
-/// otherwise turn the whole file into other characters. Only sequences of
-/// three or more bytes count: half-width kana in CP932 often look like
-/// two-byte ones.
+/// Whether invalid UTF-8 is more likely damaged UTF-8 (one broken or cut-off
+/// character) than CP932. Japanese UTF-8 can be valid CP932 by accident, which
+/// would turn the whole file into other characters. CP932 text contains the
+/// odd valid UTF-8 sequence too, so nearly all non-ASCII bytes must belong to
+/// one, and two-byte sequences do not count: half-width kana look like them.
 fn is_damaged_utf8(bytes: &[u8]) -> bool {
-    let (mut long_sequences, mut broken) = (0usize, 0usize);
-    for chunk in bytes.utf8_chunks() {
-        long_sequences += chunk.valid().chars().filter(|c| c.len_utf8() > 2).count();
-        broken += usize::from(!chunk.invalid().is_empty());
-    }
-    long_sequences > 0 && long_sequences >= broken
-}
-
-/// CP932 text in which ASCII that a lead byte took as its second half is
-/// visible again.
-pub struct RevealedText {
-    pub text: String,
-    /// Line to the columns in `text` (both 1-based, columns in characters) of
-    /// the characters made visible. Each has one inserted character before it.
-    pub revealed: HashMap<usize, Vec<usize>>,
-}
-
-/// One stray lead byte in front of a word merges with its first letter, which
-/// would hide a key or a term from the rules. Splits every such character that
-/// is directly followed by more of an ASCII word; ordinary Japanese text in
-/// front of a word can look the same, so callers must expect both. `source`
-/// must be the CP932 input that `decoded` was read from. `None` if there is
-/// nothing to split.
-pub fn reveal_swallowed_ascii(source: &[u8], decoded: &str) -> Option<RevealedText> {
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
-    let mut text = String::new();
-    let mut revealed: HashMap<usize, Vec<usize>> = HashMap::new();
-    let (mut at, mut copied) = (0, 0);
-    let (mut line, mut column) = (1, 1);
-    // Every CP932 character, one byte or two, decodes to one `char`.
-    for (offset, ch) in decoded.char_indices() {
-        let double = matches!(source.get(at), Some(0x81..=0x9f | 0xe0..=0xfc));
-        if double
-            && let Some(&[trail, next]) = source.get(at + 1..at + 3)
-            && is_word(trail)
-            && is_word(next)
-        {
-            text.push_str(&decoded[copied..offset]);
-            text.push(char::REPLACEMENT_CHARACTER);
-            text.push(char::from(trail));
-            copied = offset + ch.len_utf8();
-            column += 1;
-            revealed.entry(line).or_default().push(column);
-        }
-        at += if double { 2 } else { 1 };
-        if ch == '\n' {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
-        }
-    }
-    if revealed.is_empty() {
-        return None;
-    }
-    text.push_str(&decoded[copied..]);
-    Some(RevealedText { text, revealed })
+    let non_ascii = bytes.iter().filter(|b| !b.is_ascii()).count();
+    let in_sequences: usize = bytes
+        .utf8_chunks()
+        .flat_map(|chunk| chunk.valid().chars())
+        .map(char::len_utf8)
+        .filter(|len| *len > 2)
+        .sum();
+    in_sequences * 10 >= non_ascii * 9
 }
 
 /// Decodes `bytes` strictly: a byte order mark decides, then UTF-8, then CP932
@@ -162,51 +110,43 @@ pub fn reveal_swallowed_ascii(source: &[u8], decoded: &str) -> Option<RevealedTe
 /// should tell the user when it was used.
 ///
 /// Valid UTF-8 is not copied. The other input bytes are zeroized once dropped.
-pub fn decode_text(mut bytes: Vec<u8>, allow_cp932: bool) -> Result<DecodedText, UndecodableText> {
-    let encoding = if let Some(encoding) = utf16_bom_encoding(&bytes) {
-        encoding
-    } else {
-        bytes = match String::from_utf8(bytes) {
-            Ok(mut text) => {
-                if text.starts_with('\u{feff}') {
-                    text.drain(..UTF8_BOM.len());
-                }
-                return Ok(DecodedText {
-                    text,
-                    encoding: TextEncoding::Utf8,
-                    source: None,
-                });
+pub fn decode_text(bytes: Vec<u8>, allow_cp932: bool) -> Result<DecodedText, UndecodableText> {
+    if let Some(encoding) = utf16_bom_encoding(&bytes) {
+        return transcode(bytes.into(), 2, encoding);
+    }
+    let bytes = match String::from_utf8(bytes) {
+        Ok(mut text) => {
+            if text.starts_with('\u{feff}') {
+                text.drain(..UTF8_BOM.len());
             }
-            Err(err) => err.into_bytes(),
-        };
-        if !allow_cp932 || bytes.starts_with(UTF8_BOM) || is_damaged_utf8(&bytes) {
-            return Err(UndecodableText {
-                bytes: bytes.into(),
+            return Ok(DecodedText {
+                text,
                 encoding: TextEncoding::Utf8,
             });
         }
-        TextEncoding::Cp932
+        Err(err) => Zeroizing::new(err.into_bytes()),
     };
+    if allow_cp932 && !bytes.starts_with(UTF8_BOM) && !is_damaged_utf8(&bytes) {
+        return transcode(bytes, 0, TextEncoding::Cp932);
+    }
+    Err(UndecodableText {
+        bytes,
+        encoding: TextEncoding::Utf8,
+    })
+}
 
-    let body = if encoding.is_utf16() {
-        &bytes[2..]
-    } else {
-        &bytes[..]
-    };
+fn transcode(
+    bytes: Zeroizing<Vec<u8>>,
+    bom_len: usize,
+    encoding: TextEncoding,
+) -> Result<DecodedText, UndecodableText> {
     let decoded = encoding
         .codec()
-        .decode_without_bom_handling_and_without_replacement(body)
+        .decode_without_bom_handling_and_without_replacement(&bytes[bom_len..])
         .map(|text| text.into_owned());
     match decoded {
-        Some(text) => Ok(DecodedText {
-            text,
-            encoding,
-            source: Some(bytes.into()),
-        }),
-        None => Err(UndecodableText {
-            bytes: bytes.into(),
-            encoding,
-        }),
+        Some(text) => Ok(DecodedText { text, encoding }),
+        None => Err(UndecodableText { bytes, encoding }),
     }
 }
 
@@ -297,22 +237,12 @@ mod tests {
                 .is_some()
         );
         assert_eq!(failed(&bytes, true).encoding, TextEncoding::Utf8);
-        // Half-width kana look like short UTF-8 sequences, and stay CP932.
-        let (kana, _, _) = SHIFT_JIS.encode("ﾃｱﾄｲﾅｳ ﾔﾏﾀﾞ");
-        assert_eq!(decoded(&kana, true).1, TextEncoding::Cp932);
-    }
-
-    #[test]
-    fn swallowed_letters_are_revealed_with_positions() {
-        let source = b"x\n\x95\x5c,\x81key1,\x81key2\n";
-        let (text, _) = decoded(source, true);
-        let revealed = reveal_swallowed_ascii(source, &text).unwrap();
-        assert_eq!(revealed.text, "x\n表,\u{fffd}key1,\u{fffd}key2\n");
-        assert_eq!(revealed.revealed, HashMap::from([(2, vec![4, 10])]));
-
-        let (plain, _, _) = SHIFT_JIS.encode("接続,url,本番環境\n");
-        let (text, _) = decoded(&plain, true);
-        assert!(reveal_swallowed_ascii(&plain, &text).is_none());
+        // CP932 text with accidental UTF-8 sequences of two bytes (half-width
+        // kana) and of three bytes (the surname) stays CP932.
+        for text in ["ﾃｱﾄｲﾅｳ ﾔﾏﾀﾞ", "齊藤,x\n齊藤,y\n"] {
+            let (bytes, _, _) = SHIFT_JIS.encode(text);
+            assert_eq!(decoded(&bytes, true), (text.into(), TextEncoding::Cp932));
+        }
     }
 
     #[test]
