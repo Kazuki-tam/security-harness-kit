@@ -182,6 +182,7 @@ mod tests {
             confidence: 0.9,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         };
 
         let suggestions =
@@ -209,6 +210,7 @@ mod tests {
             confidence: 0.8,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         };
 
         let suggestions =
@@ -236,6 +238,7 @@ mod tests {
                 confidence: 0.9,
                 context_before: vec![],
                 context_after: vec![],
+                table: Default::default(),
             }],
             summary: shk_core::finding::ScanSummary {
                 total: 1,
@@ -246,6 +249,7 @@ mod tests {
             suppressed: 0,
             deduplicated: 0,
             color_mode: "never".into(),
+            table_diagnostics: vec![],
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");
@@ -285,6 +289,7 @@ mod tests {
                     confidence: 1.0,
                     context_before: vec![],
                     context_after: vec![],
+                    table: Default::default(),
                 },
                 Finding {
                     rule_id: "secret.generic_api_key".into(),
@@ -299,6 +304,7 @@ mod tests {
                     confidence: 0.9,
                     context_before: vec![],
                     context_after: vec![],
+                    table: Default::default(),
                 },
             ],
             summary: shk_core::finding::ScanSummary {
@@ -310,6 +316,7 @@ mod tests {
             suppressed: 0,
             deduplicated: 0,
             color_mode: "never".into(),
+            table_diagnostics: vec![],
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");
@@ -346,6 +353,7 @@ mod tests {
                 confidence: 1.0,
                 context_before: vec![],
                 context_after: vec![],
+                table: Default::default(),
             },
             Finding {
                 rule_id: "scan.binary_skipped".into(),
@@ -360,6 +368,7 @@ mod tests {
                 confidence: 1.0,
                 context_before: vec![],
                 context_after: vec![],
+                table: Default::default(),
             },
         ];
 
@@ -395,6 +404,7 @@ mod tests {
                 confidence: 0.8,
                 context_before: vec![],
                 context_after: vec![],
+                table: Default::default(),
             };
             let suggestions = suggestions_from_findings(&[finding], false, Some("fixture"), None);
             let dir = tempfile::tempdir().unwrap();

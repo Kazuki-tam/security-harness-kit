@@ -315,6 +315,7 @@ fn advisory_finding(
             confidence: 1.0,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         },
         alert_key: format!(
             "{}:{ECOSYSTEM_CRATES_IO}:{}:{}",
@@ -354,6 +355,7 @@ fn plain_finding(
             confidence: 1.0,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         },
         dependency: None,
         alert_key: format!("{file}:{rule_id}"),

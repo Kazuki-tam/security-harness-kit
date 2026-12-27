@@ -151,6 +151,10 @@ impl<'t> TableIndex<'t> {
         index
     }
 
+    pub(crate) fn text(&self) -> &'t str {
+        self.text
+    }
+
     /// The number of fields in the first row that is not blank.
     pub fn column_count(&self) -> usize {
         if self.records.is_empty() {

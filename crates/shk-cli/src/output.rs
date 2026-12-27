@@ -1,5 +1,6 @@
 use shk_core::finding::Finding;
 use shk_core::policy::Severity;
+use shk_core::table::location::{Location, TableDiagnostic};
 
 pub fn format_human_findings(
     findings: &[Finding],
@@ -22,8 +23,12 @@ pub fn format_human_findings(
         }
         let sev = format_severity_label(&f.severity, color);
         let line = format!(
-            "{sev}  {}  {}:{}    {}",
-            f.rule_id, f.file, f.line, f.message
+            "{sev}  {}  {}:{}{}    {}",
+            f.rule_id,
+            f.file,
+            f.line,
+            format_cell(f),
+            f.message
         );
         s.push_str(&line);
         s.push('\n');
@@ -37,6 +42,37 @@ pub fn format_human_findings(
         s.push_str(&format!(
             "\nDeduplicated {deduplicated} repeated finding(s).\n"
         ));
+    }
+    s
+}
+
+/// ` (E12)`, or ` (E12, +3 more)` for a value that occurs four times.
+fn format_cell(f: &Finding) -> String {
+    let Some(Location::Cell(location)) = &f.table.location else {
+        return String::new();
+    };
+    match f.table.location_count.unwrap_or(1) - 1 {
+        0 => format!(" ({})", location.cell),
+        more => format!(" ({}, +{more} more)", location.cell),
+    }
+}
+
+/// Notes on tables whose cells could not all be located.
+pub fn format_table_diagnostics(diagnostics: &[TableDiagnostic]) -> String {
+    let mut s = String::new();
+    for d in diagnostics {
+        let last = if d.line_end > d.line_start {
+            format!("-{}", d.line_end)
+        } else {
+            String::new()
+        };
+        s.push_str(&format!(
+            "NOTE  {}  {}:{}{last}    {}\n",
+            d.rule_id, d.file, d.line_start, d.message
+        ));
+    }
+    if !s.is_empty() {
+        s.push('\n');
     }
     s
 }
@@ -145,6 +181,7 @@ mod tests {
             confidence: 0.9,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         }
     }
 
@@ -162,6 +199,7 @@ mod tests {
             confidence: 1.0,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         }
     }
 
@@ -190,6 +228,20 @@ mod tests {
 
         assert!(out.contains("HIGH  demo.rule  demo.txt:7"));
         assert!(!out.contains("\x1b["));
+    }
+
+    #[test]
+    fn findings_in_tables_name_their_cells() {
+        let mut f = finding("high");
+        f.table = serde_json::from_str(
+            r#"{"location": {"type": "cell", "cell": "E12", "row": 12, "column": 5,
+                "physical_line_start": 7, "physical_line_end": 7}, "location_count": 1}"#,
+        )
+        .unwrap();
+        let line = |f: &Finding| format_human_findings(std::slice::from_ref(f), false, false, 0);
+        assert!(line(&f).contains("demo.txt:7 (E12)    demo"));
+        f.table.location_count = Some(4);
+        assert!(line(&f).contains("demo.txt:7 (E12, +3 more)    demo"));
     }
 
     #[test]

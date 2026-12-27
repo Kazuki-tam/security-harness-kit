@@ -141,6 +141,12 @@ pub fn run(inv: ScanInvocation) -> Result<()> {
                 res.deduplicated,
             )
         );
+        if inv.verbose {
+            print!(
+                "{}",
+                output::format_table_diagnostics(&res.table_diagnostics)
+            );
+        }
         println!(
             "{}",
             output::format_scan_summary(
@@ -2140,6 +2146,7 @@ mod tests {
             confidence: 0.9,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         };
 
         let reason = user_prompt_deny_reason(&[finding("pii.email", 3)]);

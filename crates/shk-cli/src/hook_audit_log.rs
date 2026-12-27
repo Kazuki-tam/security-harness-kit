@@ -294,6 +294,7 @@ mod tests {
             confidence: 0.9,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         }
     }
 
@@ -306,6 +307,7 @@ mod tests {
             exit_threshold: threshold,
             suppressed: 2,
             deduplicated: 1,
+            table_diagnostics: vec![],
         }
     }
 
@@ -369,6 +371,7 @@ mod tests {
                 confidence: 0.95,
                 context_before: vec!["neighbor-before".into()],
                 context_after: vec!["neighbor-after".into()],
+                table: Default::default(),
             }],
             Severity::High,
         );

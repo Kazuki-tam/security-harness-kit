@@ -5,11 +5,15 @@ use crate::git;
 use crate::policy::{ColorMode, Policy, Severity, normalize_artifact_max_file_size};
 use crate::suppression;
 use crate::table::decode::{self, TextEncoding, utf16_bom_encoding};
+use crate::table::index::{CellPosition, TableIndex};
+use crate::table::location::{OffsetWalker, TableDiagnostic, cells_of_matches, table_diagnostics};
+use crate::table::reader::delimiter_for_path;
 use anyhow::{Context, Result, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use shk_rules::RuleEngineConfig;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
@@ -66,6 +70,9 @@ pub struct ScanResult {
     pub exit_threshold: Severity,
     pub suppressed: u64,
     pub deduplicated: u64,
+    /// What limits the cell positions given in tables. Does not affect
+    /// [`ScanResult::should_fail`].
+    pub table_diagnostics: Vec<TableDiagnostic>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -136,6 +143,7 @@ impl ScanResult {
                 ColorMode::Always => "always".into(),
                 ColorMode::Never => "never".into(),
             },
+            table_diagnostics: self.table_diagnostics.clone(),
         }
     }
 }
@@ -263,6 +271,7 @@ fn skipped_finding(rule_id: &str, rel: String, message: String) -> Finding {
         confidence: 1.0,
         context_before: vec![],
         context_after: vec![],
+        table: Default::default(),
     }
 }
 
@@ -329,6 +338,7 @@ fn trusted_resolver_warning_findings(entries: &[String]) -> Vec<Finding> {
             confidence: 1.0,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         })
         .collect()
 }
@@ -610,20 +620,29 @@ impl<'a> PreparedScan<'a> {
 }
 
 struct FindingDeduper {
-    /// Rule-scoped digests, never raw matched values.
-    seen: HashSet<(String, String)>,
+    /// Rule-scoped digests, never raw matched values, and the index of the
+    /// finding that reports the value.
+    seen: HashMap<(String, String), usize>,
 }
 
 impl FindingDeduper {
     fn new() -> Self {
         Self {
-            seen: HashSet::new(),
+            seen: HashMap::new(),
         }
     }
 
-    fn insert(&mut self, rule_id: &str, matched_text: &str) -> bool {
+    /// The index of the finding that already reports the value. Otherwise the
+    /// value is taken to be reported by the one at `next`.
+    fn reported_by(&mut self, rule_id: &str, matched_text: &str, next: usize) -> Option<usize> {
         let digest = suppression::compute_value_hmac(rule_id, matched_text);
-        self.seen.insert((rule_id.to_string(), digest))
+        match self.seen.entry((rule_id.to_string(), digest)) {
+            Entry::Occupied(entry) => Some(*entry.get()),
+            Entry::Vacant(entry) => {
+                entry.insert(next);
+                None
+            }
+        }
     }
 }
 
@@ -632,6 +651,7 @@ struct ScanChunk {
     suppressed: u64,
     deduplicated: u64,
     scanned: bool,
+    table_diagnostics: Vec<TableDiagnostic>,
 }
 
 impl ScanChunk {
@@ -641,6 +661,7 @@ impl ScanChunk {
             suppressed: 0,
             deduplicated: 0,
             scanned: false,
+            table_diagnostics: Vec::new(),
         }
     }
 
@@ -650,6 +671,7 @@ impl ScanChunk {
             suppressed: 0,
             deduplicated: 0,
             scanned: true,
+            table_diagnostics: Vec::new(),
         }
     }
 
@@ -658,6 +680,7 @@ impl ScanChunk {
         self.suppressed += other.suppressed;
         self.deduplicated += other.deduplicated;
         self.scanned |= other.scanned;
+        self.table_diagnostics.append(&mut other.table_diagnostics);
     }
 }
 
@@ -685,6 +708,7 @@ fn scan_text_prepared(
         include_context,
         InlineIgnores::Honored,
         &MatchPlaces::new(),
+        None,
     )
 }
 
@@ -709,6 +733,7 @@ fn omits_context(path: &str) -> bool {
         .any(|ext| EXTENSIONS.iter().any(|t| ext.eq_ignore_ascii_case(t)))
 }
 
+/// With `table`, the index of `content`, findings say which cells they are in.
 fn scan_text_with_inline(
     rel: &str,
     content: &str,
@@ -716,6 +741,7 @@ fn scan_text_with_inline(
     include_context: bool,
     inline_ignores: InlineIgnores<'_>,
     allowlisted: &MatchPlaces,
+    table: Option<&TableIndex<'_>>,
 ) -> Result<ScanChunk> {
     // A leading byte order mark is not part of the first line: left in place
     // it hides that line from line-anchored rules and shifts its columns.
@@ -733,7 +759,7 @@ fn scan_text_with_inline(
     };
     let mut suppressed = 0u64;
     let mut deduplicated = 0u64;
-    let mut findings = Vec::new();
+    let mut findings: Vec<Finding> = Vec::new();
     let mut deduper = FindingDeduper::new();
 
     let rule_matches = shk_rules::scan_content(content, rel, &prepared.cfg);
@@ -751,8 +777,20 @@ fn scan_text_with_inline(
         guard
     });
     let context_guard = context_guard.as_ref();
+    let mut cells = table.map(|index| {
+        let rules = rule_matches
+            .iter()
+            .map(|m| (m.line, m.column, m.matched_text.as_str()));
+        let custom = custom_matches
+            .iter()
+            .map(|m| (m.line, m.column, m.matched_text.as_str()));
+        cells_of_matches(index, rules.chain(custom)).into_iter()
+    });
+    // Outer `None`: not a table.
+    let mut next_cell = || -> Option<Option<CellPosition>> { cells.as_mut()?.next() };
 
     for mut m in rule_matches {
+        let cell = next_cell();
         if prepared.apply_suppressions && inline.is_suppressed(m.line, m.rule_id) {
             m.matched_text.zeroize();
             suppressed += 1;
@@ -765,22 +803,30 @@ fn scan_text_with_inline(
             suppressed += 1;
             continue;
         }
-        if !deduper.insert(m.rule_id, &m.matched_text) {
+        if let Some(first) = deduper.reported_by(m.rule_id, &m.matched_text, findings.len()) {
             m.matched_text.zeroize();
+            if let Some(cell) = cell {
+                findings[first].table.add(cell);
+            }
             deduplicated += 1;
             continue;
         }
-        findings.push(Finding::from_rule_match_with_custom_context(
+        let mut finding = Finding::from_rule_match_with_custom_context(
             rel,
             &m,
             context_guard,
             content,
             &prepared.cfg,
             &prepared.custom,
-        ));
+        );
+        if let Some(cell) = cell {
+            finding.table.add(cell);
+        }
+        findings.push(finding);
         m.matched_text.zeroize();
     }
     for mut m in custom_matches {
+        let cell = next_cell();
         if prepared.apply_suppressions && inline.is_suppressed(m.line, &m.rule_id) {
             m.matched_text.zeroize();
             suppressed += 1;
@@ -793,19 +839,26 @@ fn scan_text_with_inline(
             suppressed += 1;
             continue;
         }
-        if !deduper.insert(&m.rule_id, &m.matched_text) {
+        if let Some(first) = deduper.reported_by(&m.rule_id, &m.matched_text, findings.len()) {
             m.matched_text.zeroize();
+            if let Some(cell) = cell {
+                findings[first].table.add(cell);
+            }
             deduplicated += 1;
             continue;
         }
-        findings.push(Finding::from_custom_match(
+        let mut finding = Finding::from_custom_match(
             rel,
             &m,
             context_guard,
             content,
             &prepared.cfg,
             &prepared.custom,
-        ));
+        );
+        if let Some(cell) = cell {
+            finding.table.add(cell);
+        }
+        findings.push(finding);
         m.matched_text.zeroize();
     }
     Ok(ScanChunk {
@@ -813,6 +866,7 @@ fn scan_text_with_inline(
         suppressed,
         deduplicated,
         scanned: true,
+        table_diagnostics: Vec::new(),
     })
 }
 
@@ -958,11 +1012,12 @@ fn scan_bytes_with_display(
     }
     // Japanese spreadsheets commonly save CSV as CP932. For other files the
     // guess is not made, so what they report does not change.
-    let allow_cp932 = !binary && decode::is_delimited_text_path(Path::new(scan_rel));
+    let is_table = !binary && decode::is_delimited_text_path(Path::new(scan_rel));
     // Valid UTF-8 (nearly every bundle) becomes the text without a copy,
     // which halves the memory a large artifact holds while it is scanned.
     let mut cp932_source = None;
-    let mut text = match decode::decode_text(bytes, allow_cp932) {
+    let mut decoded_exactly = true;
+    let mut text = match decode::decode_text(bytes, is_table) {
         Ok(decoded) => {
             if decoded.encoding == TextEncoding::Cp932 {
                 // The encoding is inferred, and a wrong guess garbles the
@@ -991,6 +1046,7 @@ fn scan_bytes_with_display(
                 display_rel.to_string(),
                 message.into(),
             ));
+            decoded_exactly = false;
             undecodable.to_lossy()
         }
     };
@@ -998,6 +1054,13 @@ fn scan_bytes_with_display(
         Some(source) => allowlisted_before_cp932(scan_rel, source, &text, prepared),
         None => MatchPlaces::new(),
     };
+    // The byte order mark the scan leaves out must not shift the cells.
+    let table = (is_table && decoded_exactly).then(|| {
+        TableIndex::build(
+            text.strip_prefix('\u{feff}').unwrap_or(&text),
+            delimiter_for_path(Some(Path::new(scan_rel))),
+        )
+    });
     let mut result = scan_text_with_inline(
         scan_rel,
         &text,
@@ -1005,7 +1068,12 @@ fn scan_bytes_with_display(
         include_context,
         InlineIgnores::Honored,
         &allowlisted,
+        table.as_ref(),
     );
+    if let (Some(index), Ok(chunk)) = (&table, &mut result) {
+        chunk.table_diagnostics = table_diagnostics(display_rel, index);
+    }
+    drop(table);
     if let Some(source) = cp932_source
         && let Ok(chunk) = &mut result
     {
@@ -1161,21 +1229,10 @@ fn match_ranges(
     }
     matches.sort_by_key(|m| (m.line, m.column));
 
-    // One walk over the text turns lines and columns into byte offsets.
-    let (mut line, mut column, mut offset) = (1, 1, 0);
-    let mut chars = text.chars();
+    let mut walker = OffsetWalker::new(text, source_len);
     for m in &mut matches {
-        while (line, column) < (m.line, m.column) {
-            let Some(ch) = chars.next() else { break };
-            offset += source_len(ch);
-            if ch == '\n' {
-                line += 1;
-                column = 1;
-            } else {
-                column += 1;
-            }
-        }
-        m.bytes = offset..offset + m.bytes.end;
+        let start = walker.offset_of(m.line, m.column);
+        m.bytes = start..start + m.bytes.end;
     }
     matches
 }
@@ -1329,6 +1386,7 @@ pub fn scan_parts(root: &Path, parts: &[ScanPart<'_>], opts: ScanOptions) -> Res
             include_context,
             part.inline_ignores,
             &MatchPlaces::new(),
+            None,
         )?;
         findings.extend(chunk.findings);
         suppressed += chunk.suppressed;
@@ -1345,6 +1403,7 @@ pub fn scan_parts(root: &Path, parts: &[ScanPart<'_>], opts: ScanOptions) -> Res
         exit_threshold,
         suppressed,
         deduplicated,
+        table_diagnostics: Vec::new(),
     })
 }
 
@@ -1431,12 +1490,14 @@ fn scan_git_rel_paths(
     let mut scanned = Vec::new();
     let mut suppressed_total = 0u64;
     let mut deduplicated_total = 0u64;
+    let mut table_diagnostics = Vec::new();
     for (rel, chunk) in filtered_paths.iter().zip(chunk_results) {
         let chunk = chunk?;
         if chunk.scanned {
             scanned.push(rel.to_string_lossy().replace('\\', "/"));
         }
         findings.extend(chunk.findings);
+        table_diagnostics.extend(chunk.table_diagnostics);
         suppressed_total += chunk.suppressed;
         deduplicated_total += chunk.deduplicated;
     }
@@ -1456,6 +1517,7 @@ fn scan_git_rel_paths(
         exit_threshold,
         suppressed: suppressed_total,
         deduplicated: deduplicated_total,
+        table_diagnostics,
     })
 }
 
@@ -1484,9 +1546,11 @@ pub fn scan_git_history(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
         .collect();
     let mut suppressed_total = 0u64;
     let mut deduplicated_total = 0u64;
+    let mut table_diagnostics = Vec::new();
     for chunk in chunk_results {
         let chunk = chunk?;
         findings.extend(chunk.findings);
+        table_diagnostics.extend(chunk.table_diagnostics);
         suppressed_total += chunk.suppressed;
         deduplicated_total += chunk.deduplicated;
     }
@@ -1499,6 +1563,7 @@ pub fn scan_git_history(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
         exit_threshold,
         suppressed: suppressed_total,
         deduplicated: deduplicated_total,
+        table_diagnostics,
     })
 }
 
@@ -1875,6 +1940,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
 
     let mut suppressed_total = 0u64;
     let mut deduplicated_total = 0u64;
+    let mut table_diagnostics = Vec::new();
     let mut expired = flag_warnings;
     expired.extend(policy_config_warnings(&policy));
     let prepared = PreparedScan::with_suppressions(&policy, !opts.sensitive_check)?.for_mode(&opts);
@@ -1920,6 +1986,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
                 exit_threshold,
                 suppressed: 0,
                 deduplicated: 0,
+                table_diagnostics: Vec::new(),
             });
         }
         // Artifact patterns are relative to the scanned directory, which for
@@ -1962,6 +2029,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
                 exit_threshold,
                 suppressed: 0,
                 deduplicated: 0,
+                table_diagnostics: Vec::new(),
             });
         }
         let chunk = scan_one_path(
@@ -1985,6 +2053,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             exit_threshold,
             suppressed: suppressed_total,
             deduplicated: deduplicated_total,
+            table_diagnostics: chunk.table_diagnostics,
         });
     }
 
@@ -2111,6 +2180,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
     for chunk in chunk_results {
         let chunk = chunk?;
         findings.extend(chunk.findings);
+        table_diagnostics.extend(chunk.table_diagnostics);
         suppressed_total += chunk.suppressed;
         deduplicated_total += chunk.deduplicated;
     }
@@ -2129,6 +2199,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         exit_threshold,
         suppressed: suppressed_total,
         deduplicated: deduplicated_total,
+        table_diagnostics,
     })
 }
 
@@ -2142,9 +2213,9 @@ mod tests {
         let raw = "synthetic-secret-value";
         let mut deduper = FindingDeduper::new();
 
-        assert!(deduper.insert("secret.test", raw));
-        assert!(!deduper.insert("secret.test", raw));
-        assert!(deduper.seen.iter().all(|(_, value)| value != raw));
+        assert_eq!(deduper.reported_by("secret.test", raw, 3), None);
+        assert_eq!(deduper.reported_by("secret.test", raw, 4), Some(3));
+        assert!(deduper.seen.keys().all(|(_, value)| value != raw));
     }
 
     #[test]
@@ -4206,5 +4277,127 @@ mod tests {
         assert_no_neighbors(&changed.findings);
         let history = scan_git_history(root.path(), json_options()).unwrap();
         assert_no_neighbors(&history.findings);
+    }
+
+    use crate::table::location::Location;
+
+    fn scan_table(name: &str, bytes: &[u8]) -> ScanChunk {
+        let policy = Policy::default();
+        let prepared = PreparedScan::new(&policy).unwrap();
+        scan_bytes(name, bytes.to_vec(), &prepared, false).unwrap()
+    }
+
+    fn cells(finding: &Finding) -> Vec<&str> {
+        let table = &finding.table;
+        table
+            .location
+            .iter()
+            .chain(&table.additional_locations)
+            .map(|Location::Cell(location)| location.cell.as_str())
+            .collect()
+    }
+
+    // not real personal data: synthetic detector fixture values only
+    const TABLE: &str = "氏名,連絡先,備考\n\n見本,first@example.com,\"改行\nsecond@example.com\"\n見本,FIRST,first@example.com\n";
+
+    #[test]
+    fn table_findings_name_every_cell_of_a_value() {
+        let (cp932, _, _) = encoding_rs::SHIFT_JIS.encode(TABLE);
+        let (mut with_bom, mut utf16) = (b"\xef\xbb\xbf".to_vec(), b"\xff\xfe".to_vec());
+        with_bom.extend(TABLE.bytes());
+        utf16.extend(TABLE.encode_utf16().flat_map(u16::to_le_bytes));
+        let crlf = TABLE.replace('\n', "\r\n");
+        for bytes in [TABLE.as_bytes(), &cp932, &with_bom, &utf16, crlf.as_bytes()] {
+            let chunk = scan_table("t.csv", bytes);
+            let emails: Vec<&Finding> = chunk
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == "pii.email")
+                .collect();
+            assert_eq!(emails.len(), 2);
+            assert_eq!(cells(emails[0]), ["B3", "C4"]);
+            assert_eq!(emails[0].table.location_count, Some(2));
+            assert_eq!(cells(emails[1]), ["C3"]);
+            let Some(Location::Cell(location)) = &emails[1].table.location else {
+                panic!("no cell");
+            };
+            assert_eq!(
+                (location.physical_line_start, location.physical_line_end),
+                (3, 4)
+            );
+            assert_eq!(emails[1].line, 4);
+            assert_eq!(chunk.deduplicated, 1);
+            assert!(chunk.table_diagnostics.is_empty());
+        }
+        let tsv = TABLE.replace(',', "\t");
+        assert_eq!(
+            cells(&scan_table("t.tsv", tsv.as_bytes()).findings[0]),
+            ["B3", "C4"]
+        );
+        let text = scan_table("t.txt", TABLE.as_bytes());
+        assert_eq!(text.findings[0].table, Default::default());
+    }
+
+    #[test]
+    fn uncertain_cells_are_counted_but_not_named() {
+        let text = "a,b\nx,first@example.com\ny,\"first@example.com\n";
+        let chunk = scan_table("t.csv", text.as_bytes());
+        assert_eq!(chunk.findings.len(), 1);
+        assert_eq!(cells(&chunk.findings[0]), ["B2"]);
+        assert_eq!(chunk.findings[0].table.location_count, Some(2));
+        assert_eq!(chunk.table_diagnostics.len(), 1);
+        assert_eq!(
+            chunk.table_diagnostics[0].rule_id,
+            "table.ambiguous_structure"
+        );
+        // Undecodable tables are scanned without cells.
+        let chunk = scan_table("t.csv", b"a,b\nx,first@example.com\n\xff\xff,\n");
+        let email = chunk.findings.iter().find(|f| f.rule_id == "pii.email");
+        assert_eq!(email.unwrap().table, Default::default());
+        assert!(chunk.table_diagnostics.is_empty());
+    }
+
+    #[test]
+    fn suppressed_occurrences_are_not_located() {
+        let text = "a,b\nx,first@example.com # shk-ignore\ny,first@example.com\n";
+        let policy = Policy::default();
+        let prepared = PreparedScan::new(&policy).unwrap();
+        let index = TableIndex::build(text, b',');
+        let chunk = scan_text_with_inline(
+            "t.yaml",
+            text,
+            &prepared,
+            false,
+            InlineIgnores::Honored,
+            &MatchPlaces::new(),
+            Some(&index),
+        )
+        .unwrap();
+        assert_eq!(chunk.suppressed, 1);
+        assert_eq!(cells(&chunk.findings[0]), ["B3"]);
+        assert_eq!(chunk.findings[0].table.location_count, Some(1));
+    }
+
+    #[test]
+    fn json_report_carries_cells_and_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.csv");
+        fs::write(&path, format!("{TABLE}short\n")).unwrap();
+        let result = scan_path(&path, ScanOptions::default()).unwrap();
+        let json = serde_json::to_value(result.to_json_report(ColorMode::Never)).unwrap();
+        let finding = &json["findings"][0];
+        assert_eq!(finding["location"]["type"], "cell");
+        assert_eq!(finding["location"]["cell"], "B3");
+        assert_eq!(finding["location_count"], 2);
+        assert_eq!(finding["additional_locations"][0]["row"], 4);
+        assert!(finding.get("locations_truncated").is_none());
+        assert_eq!(
+            json["table_diagnostics"][0]["rule_id"],
+            "table.irregular_row"
+        );
+        assert_eq!(json["table_diagnostics"][0]["file"], "t.csv");
+        assert_eq!(json["summary"]["total"], result.findings.len());
+        let back: ScanJsonReport = serde_json::from_value(json).unwrap();
+        assert_eq!(back.findings[0].table, result.findings[0].table);
     }
 }
