@@ -4,6 +4,10 @@
 
 This affects `.txt`, `.md`, `.json`, `.yaml`, `.yml`, `.csv` and `.log` files that are not valid UTF-8. If you masked such files with an earlier version and shared the result, mask them again and compare. `shk mask` in the CLI is not affected.
 
+## Added
+
+- Project scans in the app read CP932 `.csv` and `.tsv` files, as `shk scan` does since v0.8.4, so Japanese personal data that was missed before can now be reported. Such a file gets the info finding `scan.decoded_legacy_encoding`, because the encoding is a guess. ([#594](https://github.com/Kazuki-tam/security-harness-kit/pull/594), [#596](https://github.com/Kazuki-tam/security-harness-kit/pull/596))
+
 ## Changed
 
 - The character that a stray byte was joined to is masked together with the key. In rare cases, half of a Japanese character next to a value is read as part of the value, and that character is masked too.
