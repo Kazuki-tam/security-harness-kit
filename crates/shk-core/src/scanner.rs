@@ -9,8 +9,9 @@ use anyhow::{Context, Result, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1008,11 +1009,10 @@ fn scan_bytes_with_display(
 
 /// In CP932 a stray byte in front of a value takes the value's first letter
 /// with it, which can hide a key or a term that is plain in the bytes. So that
-/// guessing the encoding never clears a line, matches in the text read as
-/// broken UTF-8 are added when the same rule matches nothing on that line of
-/// the decoded text. Values are not compared, because one value can look
-/// different in the two readings. Built-in PII rules are left out: half-read
-/// Japanese characters look like parts of PII.
+/// guessing the encoding never hides a match, the bytes are also scanned as
+/// ASCII, and matches are added where the same rule matched nothing in the
+/// decoded text. Places are compared, not values, because half-read Japanese
+/// characters around a value can become part of it.
 fn add_matches_hidden_by_cp932(
     chunk: &mut ScanChunk,
     scan_rel: &str,
@@ -1021,27 +1021,93 @@ fn add_matches_hidden_by_cp932(
     prepared: &PreparedScan<'_>,
     include_context: bool,
 ) -> Result<()> {
-    let mut lossy = String::from_utf8_lossy(source).into_owned();
-    let scanned = scan_text_prepared(scan_rel, &lossy, prepared, include_context);
-    lossy.zeroize();
-    let mut candidates = scanned?.findings;
-    candidates.retain(|f| !f.rule_id.starts_with("pii."));
-    if candidates.is_empty() {
-        return Ok(());
+    let mut ascii = decode::ascii_view(source);
+    let scanned = scan_text_prepared(scan_rel, &ascii, prepared, include_context);
+    let mut candidates = match scanned {
+        Ok(scanned) => scanned.findings,
+        Err(err) => {
+            ascii.zeroize();
+            return Err(err);
+        }
+    };
+    if !candidates.is_empty() {
+        // Matches from before suppression and deduplication: an allowlisted
+        // value is not hidden.
+        let ascii_matches = match_ranges(&ascii, scan_rel, prepared, |_| 1);
+        let mut decoded_ranges: HashMap<String, Vec<Range<usize>>> = HashMap::new();
+        for m in match_ranges(decoded, scan_rel, prepared, decode::cp932_len) {
+            decoded_ranges.entry(m.rule_id).or_default().push(m.bytes);
+        }
+        let hidden: HashSet<(String, usize, usize)> = ascii_matches
+            .into_iter()
+            .filter(|m| {
+                // Matches of one rule do not overlap and are in order here.
+                !decoded_ranges.get(&m.rule_id).is_some_and(|ranges| {
+                    let next = ranges.partition_point(|r| r.end <= m.bytes.start);
+                    ranges.get(next).is_some_and(|r| r.start < m.bytes.end)
+                })
+            })
+            .map(|m| (m.rule_id, m.line, m.column))
+            .collect();
+        candidates.retain(|f| hidden.contains(&(f.rule_id.clone(), f.line, f.column)));
+        chunk.findings.append(&mut candidates);
     }
-    // `chunk` lacks suppressed and repeated matches, which count as seen.
-    let mut seen: HashSet<(String, usize)> = HashSet::new();
-    for mut m in shk_rules::scan_content(decoded, scan_rel, &prepared.cfg) {
-        seen.insert((m.rule_id.to_string(), m.line));
-        m.matched_text.zeroize();
-    }
-    for mut m in custom_rules::scan_content(decoded, &prepared.custom) {
-        seen.insert((m.rule_id.clone(), m.line));
-        m.matched_text.zeroize();
-    }
-    candidates.retain(|f| !seen.contains(&(f.rule_id.clone(), f.line)));
-    chunk.findings.append(&mut candidates);
+    ascii.zeroize();
     Ok(())
+}
+
+struct MatchRange {
+    rule_id: String,
+    line: usize,
+    column: usize,
+    /// Where the match lies in the bytes the text was read from.
+    bytes: Range<usize>,
+}
+
+/// Every rule match in `text`, in order of position. `source_len` is the
+/// number of bytes a character was read from.
+fn match_ranges(
+    text: &str,
+    scan_rel: &str,
+    prepared: &PreparedScan<'_>,
+    source_len: impl Fn(char) -> usize,
+) -> Vec<MatchRange> {
+    let mut matches = Vec::new();
+    let mut add = |rule_id: String, line, column, mut matched_text: String| {
+        let len = matched_text.chars().map(&source_len).sum();
+        matched_text.zeroize();
+        matches.push(MatchRange {
+            rule_id,
+            line,
+            column,
+            bytes: 0..len,
+        });
+    };
+    for m in shk_rules::scan_content(text, scan_rel, &prepared.cfg) {
+        add(m.rule_id.to_string(), m.line, m.column, m.matched_text);
+    }
+    for m in custom_rules::scan_content(text, &prepared.custom) {
+        add(m.rule_id, m.line, m.column, m.matched_text);
+    }
+    matches.sort_by_key(|m| (m.line, m.column));
+
+    // One walk over the text turns lines and columns into byte offsets.
+    let (mut line, mut column, mut offset) = (1, 1, 0);
+    let mut chars = text.chars();
+    for m in &mut matches {
+        while (line, column) < (m.line, m.column) {
+            let Some(ch) = chars.next() else { break };
+            offset += source_len(ch);
+            if ch == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+        m.bytes = offset..offset + m.bytes.end;
+    }
+    matches
 }
 
 fn scan_document_bytes(
@@ -3459,14 +3525,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(
             root.path().join("shk.toml"),
-            "[rules]\ninternal_terms = true\n\n[[custom_rules]]\nid = \"internal.project\"\npattern = \"ProjectNebula\"\nseverity = \"high\"\nmessage = \"Internal project name\"\n\n[[custom_rules]]\nid = \"employee.id\"\nkind = \"pii\"\npattern = \"EMP-[0-9]{6}\"\nseverity = \"high\"\nmessage = \"Employee ID\"\n",
+            "[rules]\ninternal_terms = true\n\n[[custom_rules]]\nid = \"internal.project\"\npattern = \"ProjectNebula\"\nseverity = \"high\"\nmessage = \"Internal project name\"\n\n[[custom_rules]]\nid = \"pii.employee_id\"\nkind = \"pii\"\npattern = \"EMP-[0-9]{6}\"\nseverity = \"high\"\nmessage = \"Employee ID\"\n",
         )
         .unwrap();
         let mut bytes = b"a,\x81".to_vec();
         bytes.extend_from_slice(synthetic_openai_key().as_bytes());
         bytes.extend_from_slice(b"\nb,\x81ProjectNebula\nc,\x81EMP-123456\n");
-        // The decoded text shows this second key, but not the first one.
-        bytes.extend_from_slice(format!("d,{}Z\n", synthetic_openai_key()).as_bytes());
+        // The decoded text shows the first key of this line, not the second.
+        bytes.extend_from_slice(format!("d,{}Y,", synthetic_openai_key()).as_bytes());
+        bytes.push(0x81);
+        bytes.extend_from_slice(format!("{}Z\n", synthetic_openai_key()).as_bytes());
+        bytes.extend_from_slice(b"e,\x81passport: AB1234567\n"); // shk-ignore pii.ja.passport
         fs::write(root.path().join("a.csv"), &bytes).unwrap();
         let opts = ScanOptions {
             policy_root: Some(root.path().to_path_buf()),
@@ -3475,9 +3544,10 @@ mod tests {
         let res = scan_path(&root.path().join("a.csv"), opts).unwrap();
         assert!(has_rule(&res.findings, "scan.decoded_legacy_encoding"));
         for (rule, expected) in [
-            ("secret.openai_api_key", vec![1, 4]),
+            ("secret.openai_api_key", vec![1, 4, 4]),
             ("internal.project", vec![2]),
-            ("employee.id", vec![3]),
+            ("pii.employee_id", vec![3]),
+            ("pii.en.passport", vec![5]),
         ] {
             let mut lines: Vec<usize> = res
                 .findings
@@ -3495,7 +3565,10 @@ mod tests {
         // not a real credential: synthetic detector fixture value only
         let url = ["postgres", "://app:S3cretPassw0rd@db.internal/app"].concat(); // shk-ignore pii.email
         // The second bytes of `ア` and `表` are the ASCII `A` and `\\`.
-        let table = format!("接続,{url},本番環境\nアpassword=q8Zr2Lk9Xw4Tn7Vb,表\n");
+        let table = format!(
+            "接続,{url},本番環境\nアpassword=q8Zr2Lk9Xw4Tn7Vb,表\nアuser@{},x\n",
+            "example.com"
+        );
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a.csv"), &table).unwrap();
         let utf8 = scan_path(root.path(), ScanOptions::default()).unwrap();

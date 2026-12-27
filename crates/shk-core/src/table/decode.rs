@@ -107,6 +107,29 @@ fn is_damaged_utf8(bytes: &[u8]) -> bool {
     japanese * 2 >= non_ascii
 }
 
+/// The number of CP932 bytes `ch` was decoded from.
+pub fn cp932_len(ch: char) -> usize {
+    match ch {
+        '\0'..='\u{80}' | '\u{ff61}'..='\u{ff9f}' => 1,
+        _ => 2,
+    }
+}
+
+/// The ASCII bytes of `source`, with a replacement character for every other
+/// byte, so characters and bytes have the same positions.
+pub fn ascii_view(source: &[u8]) -> String {
+    // Reserved in full: growing would leave copies of the text behind.
+    let mut view = String::with_capacity(source.len() * char::REPLACEMENT_CHARACTER.len_utf8());
+    view.extend(source.iter().map(|b| {
+        if b.is_ascii() {
+            char::from(*b)
+        } else {
+            char::REPLACEMENT_CHARACTER
+        }
+    }));
+    view
+}
+
 /// Decodes `bytes` strictly: a byte order mark decides, then UTF-8, then CP932
 /// if `allow_cp932` is set. CP932 is a guess, since other legacy encodings can
 /// be valid CP932 by accident (short EUC-JP text, for example), so callers
@@ -255,6 +278,29 @@ mod tests {
             let (bytes, _, _) = SHIFT_JIS.encode(text);
             assert_eq!(decoded(&bytes, true), (text.into(), TextEncoding::Cp932));
         }
+    }
+
+    #[test]
+    fn cp932_len_matches_every_decodable_character() {
+        for lead in 0x00..=0xffu8 {
+            let single = [lead];
+            if let (text, false) = SHIFT_JIS.decode_without_bom_handling(&single) {
+                assert_eq!(text.chars().map(cp932_len).sum::<usize>(), 1, "{lead:x}");
+            }
+            for trail in 0x40..=0xffu8 {
+                let pair = [lead, trail];
+                let (text, malformed) = SHIFT_JIS.decode_without_bom_handling(&pair);
+                if !malformed {
+                    let len: usize = text.chars().map(cp932_len).sum();
+                    assert_eq!(len, 2, "{lead:x} {trail:x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_view_keeps_byte_positions() {
+        assert_eq!(ascii_view(b"a\x83\x41\xb1\n"), "a\u{fffd}A\u{fffd}\n");
     }
 
     #[test]
