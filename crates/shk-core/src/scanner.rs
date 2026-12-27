@@ -955,6 +955,7 @@ fn scan_bytes_with_display(
     let allow_cp932 = !binary && decode::is_delimited_text_path(Path::new(scan_rel));
     // Valid UTF-8 (nearly every bundle) becomes the text without a copy,
     // which halves the memory a large artifact holds while it is scanned.
+    let mut cp932_source = None;
     let mut text = match decode::decode_text(bytes, allow_cp932) {
         Ok(decoded) => {
             if decoded.encoding == TextEncoding::Cp932 {
@@ -966,6 +967,7 @@ fn scan_bytes_with_display(
                     "File is not valid UTF-8; scanned as CP932 (Shift_JIS), which is a guess — if it uses another encoding, convert it to UTF-8 and scan again"
                         .into(),
                 ));
+                cp932_source = decoded.source;
             }
             decoded.text
         }
@@ -987,6 +989,11 @@ fn scan_bytes_with_display(
         }
     };
     let mut result = scan_text_prepared(scan_rel, &text, prepared, include_context);
+    if let Some(source) = cp932_source
+        && let Ok(chunk) = &mut result
+    {
+        keep_rules_hidden_by_cp932(chunk, scan_rel, &source, prepared, include_context)?;
+    }
     if scan_rel != display_rel
         && let Ok(chunk) = &mut result
     {
@@ -997,6 +1004,33 @@ fn scan_bytes_with_display(
     }
     text.zeroize();
     result
+}
+
+/// In CP932 a stray byte in front of a value takes the value's first letter
+/// with it, which can hide a key or a term that is plain in the bytes. So that
+/// guessing the encoding never clears a file, a rule that matches the text
+/// read as broken UTF-8 but nothing in the decoded text is reported from the
+/// former. Rules that match both are not compared further: the same value can
+/// look different in the two readings. PII is left out, because half-read
+/// Japanese characters look like parts of it.
+fn keep_rules_hidden_by_cp932(
+    chunk: &mut ScanChunk,
+    scan_rel: &str,
+    source: &[u8],
+    prepared: &PreparedScan<'_>,
+    include_context: bool,
+) -> Result<()> {
+    let mut lossy = String::from_utf8_lossy(source).into_owned();
+    let scanned = scan_text_prepared(scan_rel, &lossy, prepared, include_context);
+    lossy.zeroize();
+    let decoded_rules: HashSet<String> = chunk.findings.iter().map(|f| f.rule_id.clone()).collect();
+    chunk.findings.extend(
+        scanned?
+            .findings
+            .into_iter()
+            .filter(|f| f.kind != "pii" && !decoded_rules.contains(&f.rule_id)),
+    );
+    Ok(())
 }
 
 fn scan_document_bytes(
@@ -3406,6 +3440,35 @@ mod tests {
             assert_eq!((note.severity.as_str(), note.file.as_str()), ("info", name));
             assert!(!has_rule(&legacy.findings, "scan.non_utf8_lossy"));
             assert!(!has_rule(&utf8.findings, "scan.decoded_legacy_encoding"));
+        }
+    }
+
+    #[test]
+    fn stray_byte_does_not_clear_a_cp932_table() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("shk.toml"),
+            "[rules]\ninternal_terms = true\n\n[[custom_rules]]\nid = \"internal.project\"\npattern = \"ProjectNebula\"\nseverity = \"high\"\nmessage = \"Internal project name\"\n",
+        )
+        .unwrap();
+        let mut bytes = b"a,\x81".to_vec();
+        bytes.extend_from_slice(synthetic_openai_key().as_bytes());
+        bytes.extend_from_slice(b"\nb,\x81ProjectNebula\n");
+        fs::write(root.path().join("a.csv"), &bytes).unwrap();
+        let opts = ScanOptions {
+            policy_root: Some(root.path().to_path_buf()),
+            ..ScanOptions::default()
+        };
+        let res = scan_path(&root.path().join("a.csv"), opts).unwrap();
+        assert!(has_rule(&res.findings, "scan.decoded_legacy_encoding"));
+        for (rule, line) in [("secret.openai_api_key", 1), ("internal.project", 2)] {
+            let lines: Vec<usize> = res
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == rule)
+                .map(|f| f.line)
+                .collect();
+            assert_eq!(lines, [line], "{rule}: {:?}", res.findings);
         }
     }
 

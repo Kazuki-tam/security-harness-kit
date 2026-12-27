@@ -43,6 +43,8 @@ impl fmt::Display for TextEncoding {
 pub struct DecodedText {
     pub text: String,
     pub encoding: TextEncoding,
+    /// The input, when `text` was transcoded from it.
+    pub source: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// Bytes that are not valid in any encoding that was allowed.
@@ -122,6 +124,7 @@ pub fn decode_text(bytes: Vec<u8>, allow_cp932: bool) -> Result<DecodedText, Und
             return Ok(DecodedText {
                 text,
                 encoding: TextEncoding::Utf8,
+                source: None,
             });
         }
         Err(err) => Zeroizing::new(err.into_bytes()),
@@ -145,7 +148,11 @@ fn transcode(
         .decode_without_bom_handling_and_without_replacement(&bytes[bom_len..])
         .map(|text| text.into_owned());
     match decoded {
-        Some(text) => Ok(DecodedText { text, encoding }),
+        Some(text) => Ok(DecodedText {
+            text,
+            encoding,
+            source: Some(bytes),
+        }),
         None => Err(UndecodableText { bytes, encoding }),
     }
 }
