@@ -297,6 +297,8 @@ Use `--include-binary` or `scan.include_binary = true` to opt into scanning bina
 
 Any other input is scanned with invalid bytes replaced and reported as `scan.non_utf8_lossy` (info), since values in it may be missed. AI hooks and `shk mask` do not use the CP932 fallback.
 
+The desktop app's masking reads `.txt`, `.md`, `.json`, `.yaml`, `.yml`, `.csv` and `.log` files as CP932 under the same conditions. It also masks what only the file read without the guess shows, such as a key whose first letter was joined to a stray byte in front of it, and refuses a file that is valid in neither encoding.
+
 ## Document Text Extraction
 
 Before binary skipping, `shk scan` attempts text extraction for supported document formats:

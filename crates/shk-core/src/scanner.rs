@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
+use shk_rules::RuleEngineConfig;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
@@ -1038,17 +1039,23 @@ fn allowlisted_before_cp932(
         return MatchPlaces::new();
     }
     let mut view = decode::utf8_view(source);
+    let (cfg, custom) = (&prepared.cfg, &prepared.custom);
     let allowlisted: HashMap<(String, usize), usize> =
-        match_ranges(&view, scan_rel, prepared, decode::utf8_view_len)
+        match_ranges(&view, scan_rel, cfg, custom, decode::utf8_view_len)
             .into_iter()
-            .filter(|m| m.allowlisted)
+            .filter(|m| {
+                let mut value = decode::utf8_view(&source[m.bytes.clone()]);
+                let allowlisted = prepared.is_allowlisted(scan_rel, &m.rule_id, &value);
+                value.zeroize();
+                allowlisted
+            })
             .map(|m| ((m.rule_id, m.bytes.end), m.bytes.start))
             .collect();
     view.zeroize();
     if allowlisted.is_empty() {
         return MatchPlaces::new();
     }
-    match_ranges(decoded, scan_rel, prepared, decode::cp932_len)
+    match_ranges(decoded, scan_rel, cfg, custom, decode::cp932_len)
         .into_iter()
         .map(|m| ((m.rule_id, m.bytes.end), m.bytes.start, m.line, m.column))
         .filter(|(key, start, ..)| allowlisted.get(key).is_some_and(|s| s < start))
@@ -1080,24 +1087,11 @@ fn add_matches_hidden_by_cp932(
         }
     };
     if !candidates.is_empty() {
-        // Matches from before suppression and deduplication: an allowlisted
-        // value is not hidden.
-        let view_matches = match_ranges(&view, scan_rel, prepared, decode::utf8_view_len);
-        let mut decoded_ranges: HashMap<String, Vec<Range<usize>>> = HashMap::new();
-        for m in match_ranges(decoded, scan_rel, prepared, decode::cp932_len) {
-            decoded_ranges.entry(m.rule_id).or_default().push(m.bytes);
-        }
-        let hidden: MatchPlaces = view_matches
-            .into_iter()
-            .filter(|m| {
-                // Matches of one rule do not overlap and are in order here.
-                !decoded_ranges.get(&m.rule_id).is_some_and(|ranges| {
-                    let next = ranges.partition_point(|r| r.end <= m.bytes.start);
-                    ranges.get(next).is_some_and(|r| r.start < m.bytes.end)
-                })
-            })
-            .map(|m| (m.rule_id, m.line, m.column))
-            .collect();
+        let hidden: MatchPlaces =
+            matches_hidden_by_cp932(&view, decoded, scan_rel, &prepared.cfg, &prepared.custom)
+                .into_iter()
+                .map(|m| (m.rule_id, m.line, m.column))
+                .collect();
         candidates.retain(|f| hidden.contains(&(f.rule_id.clone(), f.line, f.column)));
         chunk.findings.append(&mut candidates);
     }
@@ -1105,13 +1099,38 @@ fn add_matches_hidden_by_cp932(
     Ok(())
 }
 
-struct MatchRange {
-    rule_id: String,
-    line: usize,
-    column: usize,
+/// The matches in `view`, the [`decode::utf8_view`] of a file, that do not
+/// overlap a match of the same rule in `decoded`, the same file read as CP932.
+/// They are taken from before suppression and deduplication: an allowlisted
+/// value is not hidden.
+pub(crate) fn matches_hidden_by_cp932(
+    view: &str,
+    decoded: &str,
+    scan_rel: &str,
+    cfg: &RuleEngineConfig,
+    custom: &[custom_rules::CompiledCustomRule],
+) -> Vec<MatchRange> {
+    let mut hidden = match_ranges(view, scan_rel, cfg, custom, decode::utf8_view_len);
+    let mut decoded_ranges: HashMap<String, Vec<Range<usize>>> = HashMap::new();
+    for m in match_ranges(decoded, scan_rel, cfg, custom, decode::cp932_len) {
+        decoded_ranges.entry(m.rule_id).or_default().push(m.bytes);
+    }
+    hidden.retain(|m| {
+        // Matches of one rule do not overlap and are in order here.
+        !decoded_ranges.get(&m.rule_id).is_some_and(|ranges| {
+            let next = ranges.partition_point(|r| r.end <= m.bytes.start);
+            ranges.get(next).is_some_and(|r| r.start < m.bytes.end)
+        })
+    });
+    hidden
+}
+
+pub(crate) struct MatchRange {
+    pub(crate) rule_id: String,
+    pub(crate) line: usize,
+    pub(crate) column: usize,
     /// Where the match lies in the bytes the text was read from.
-    bytes: Range<usize>,
-    allowlisted: bool,
+    pub(crate) bytes: Range<usize>,
 }
 
 /// Every rule match in `text`, in order of position. `source_len` is the
@@ -1119,26 +1138,25 @@ struct MatchRange {
 fn match_ranges(
     text: &str,
     scan_rel: &str,
-    prepared: &PreparedScan<'_>,
+    cfg: &RuleEngineConfig,
+    custom: &[custom_rules::CompiledCustomRule],
     source_len: impl Fn(char) -> usize,
 ) -> Vec<MatchRange> {
     let mut matches = Vec::new();
     let mut add = |rule_id: String, line, column, mut matched_text: String| {
         let len = matched_text.chars().map(&source_len).sum();
-        let allowlisted = prepared.is_allowlisted(scan_rel, &rule_id, &matched_text);
         matched_text.zeroize();
         matches.push(MatchRange {
             rule_id,
             line,
             column,
             bytes: 0..len,
-            allowlisted,
         });
     };
-    for m in shk_rules::scan_content(text, scan_rel, &prepared.cfg) {
+    for m in shk_rules::scan_content(text, scan_rel, cfg) {
         add(m.rule_id.to_string(), m.line, m.column, m.matched_text);
     }
-    for m in custom_rules::scan_content(text, &prepared.custom) {
+    for m in custom_rules::scan_content(text, custom) {
         add(m.rule_id, m.line, m.column, m.matched_text);
     }
     matches.sort_by_key(|m| (m.line, m.column));
