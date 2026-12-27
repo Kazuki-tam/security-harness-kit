@@ -3028,7 +3028,7 @@ mod tests {
     fn desktop_mask_file_masks_key_after_stray_byte() {
         let dir = tempfile::tempdir().unwrap();
         // not real credential: synthetic detector fixture value only
-        let key = b"sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+        let key = b"sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"; // shk-ignore secret.openai_api_key
         for name in ["keys.csv", "keys.txt", "keys.log"] {
             let input = dir.path().join(name);
             let mut bytes = encoding_rs::SHIFT_JIS.encode("山田,").0.into_owned();
