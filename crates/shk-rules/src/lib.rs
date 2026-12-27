@@ -1227,16 +1227,31 @@ fn japanese_phone_embedded_in_numeric_chain(content: &str, start: usize, end: us
 }
 
 /// Whether a `pii.en.phone` match is a number followed by the first two groups
-/// of a Japanese phone number (`300 090-1234` in `300 090-1234-5678`). A US
-/// exchange code never starts with 0, so no US number is lost.
-fn us_phone_overlaps_japanese_phone(content: &str, matched: regex::Match<'_>) -> bool {
-    // The match ends in `ddd-dddd`, so the exchange starts 8 characters back.
-    let exchange_starts_with_zero = matched.as_str().chars().nth_back(7) == Some('0');
-    let continues = content[matched.end()..]
-        .strip_prefix('-')
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|c| c.is_ascii_digit());
-    exchange_starts_with_zero && continues
+/// of a Japanese phone number (`300 090-1234` in `300 090-1234-5678`) that
+/// `pii.ja.phone` reports. If that rule is off or rejects the number, the match
+/// is kept, so the digits are never left without a finding.
+fn us_phone_overlaps_japanese_phone(
+    content: &str,
+    matched: regex::Match<'_>,
+    cfg: &RuleEngineConfig,
+) -> bool {
+    // The match ends in `ddd-dddd`: the exchange starts 8 characters back.
+    let Some((exchange, '0')) = matched.as_str().char_indices().nth_back(7) else {
+        return false;
+    };
+    let Some(rule) = RULES.iter().find(|r| r.id == "pii.ja.phone") else {
+        return false;
+    };
+    let start = matched.start() + exchange;
+    rule_applies(rule, cfg)
+        && rule.re.find(&content[start..]).is_some_and(|m| {
+            m.start() == 0 && {
+                let end = start + m.end();
+                end > matched.end()
+                    && rule.validator.is_none_or(|validate| validate(m.as_str()))
+                    && !japanese_phone_embedded_in_numeric_chain(content, start, end)
+            }
+        })
 }
 
 fn japanese_postal_code_valid(candidate: &str) -> bool {
@@ -1809,6 +1824,7 @@ fn built_in_rule_match_is_valid(
     rule: &CompiledRule,
     content: &str,
     matched: regex::Match<'_>,
+    cfg: &RuleEngineConfig,
 ) -> bool {
     if let Some(validate) = rule.validator
         && !validate(matched.as_str())
@@ -1828,7 +1844,7 @@ fn built_in_rule_match_is_valid(
     {
         return false;
     }
-    if rule.id == "pii.en.phone" && us_phone_overlaps_japanese_phone(content, matched) {
+    if rule.id == "pii.en.phone" && us_phone_overlaps_japanese_phone(content, matched, cfg) {
         return false;
     }
     true
@@ -1864,7 +1880,7 @@ pub fn redact_line_untruncated(line: &str, cfg: &RuleEngineConfig) -> String {
         }
         let redacted = r.re.replace_all(&s, |captures: &regex::Captures<'_>| {
             let matched = captures.get(0).expect("capture zero always exists");
-            if built_in_rule_match_is_valid(r, &s, matched) {
+            if built_in_rule_match_is_valid(r, &s, matched, cfg) {
                 "[REDACTED]".to_string()
             } else {
                 matched.as_str().to_string()
@@ -1933,7 +1949,7 @@ pub fn scan_content(content: &str, rel_path: &str, cfg: &RuleEngineConfig) -> Ve
             let mut offset = 0;
             for line in content.split_inclusive('\n') {
                 for m in r.re.find_iter(line.trim_end_matches(['\n', '\r'])) {
-                    if built_in_rule_match_is_valid(r, line, m) {
+                    if built_in_rule_match_is_valid(r, line, m, cfg) {
                         report(offset + m.start(), m.as_str());
                     }
                 }
@@ -1942,7 +1958,7 @@ pub fn scan_content(content: &str, rel_path: &str, cfg: &RuleEngineConfig) -> Ve
             continue;
         }
         for m in r.re.find_iter(content) {
-            if built_in_rule_match_is_valid(r, content, m) {
+            if built_in_rule_match_is_valid(r, content, m, cfg) {
                 report(m.start(), m.as_str());
             }
         }
@@ -2459,6 +2475,8 @@ fn one_literal(arg: &str) -> Option<&str> {
 /// True when a rule that goes by an item's name reports `literal` as the
 /// value of the item `key`, written with its quotes (`arg`) or without.
 fn name_keyed_rule_reports(key: &str, arg: &str, literal: &str) -> bool {
+    // Only secret rules go by a name, and none of them reads the config.
+    let cfg = RuleEngineConfig::default();
     [arg, literal].iter().any(|value| {
         let line = format!("{key}={value}");
         RULES
@@ -2467,7 +2485,7 @@ fn name_keyed_rule_reports(key: &str, arg: &str, literal: &str) -> bool {
             .any(|rule| {
                 rule.re
                     .find_iter(&line)
-                    .any(|found| built_in_rule_match_is_valid(rule, &line, found))
+                    .any(|found| built_in_rule_match_is_valid(rule, &line, found, &cfg))
             })
     })
 }
@@ -3902,6 +3920,25 @@ jobs:
         for text in ["415\n555\n0123", "415\t555\t0123"] {
             assert!(rule_hits(text, "pii.en.phone").is_empty(), "{text:?}");
         }
+    }
+
+    #[test]
+    fn us_phone_is_kept_when_no_japanese_phone_is_reported() {
+        // not real personal data: synthetic detector fixture values only
+        for text in [
+            "300-090-1234-5678",
+            "0081-090-1234-5678",
+            "300 090-1234-5678-9",
+        ] {
+            assert_eq!(rule_hits(text, "pii.en.phone").len(), 1, "{text:?}");
+            assert!(rule_hits(text, "pii.ja.phone").is_empty(), "{text:?}");
+        }
+        let english_only = RuleEngineConfig {
+            pii_languages: vec!["en".into()],
+            ..RuleEngineConfig::default()
+        };
+        let hits = scan_content("300 090-1234-5678", "a.csv", &english_only);
+        assert!(hits.iter().any(|m| m.rule_id == "pii.en.phone"), "{hits:?}");
     }
 
     #[test]
