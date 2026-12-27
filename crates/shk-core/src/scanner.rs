@@ -581,6 +581,17 @@ impl<'a> PreparedScan<'a> {
         self
     }
 
+    fn is_allowlisted(&self, rel: &str, rule_id: &str, matched_text: &str) -> bool {
+        self.apply_suppressions
+            && suppression::suppressed_by_allowlist(
+                rel,
+                rule_id,
+                matched_text,
+                &self.policy.allowlist,
+                &self.allowlist,
+            )
+    }
+
     fn exceeds_size_limit(&self, size: u64) -> bool {
         size > self.file_size_limit
     }
@@ -672,8 +683,12 @@ fn scan_text_prepared(
         prepared,
         include_context,
         InlineIgnores::Honored,
+        &MatchPlaces::new(),
     )
 }
+
+/// Rule ID, line and column of matches.
+type MatchPlaces = HashSet<(String, usize, usize)>;
 
 /// Whether findings in `path` must not carry context lines: it names a table
 /// (delimited text or an Excel workbook) or a document that can hold one. The
@@ -699,6 +714,7 @@ fn scan_text_with_inline(
     prepared: &PreparedScan<'_>,
     include_context: bool,
     inline_ignores: InlineIgnores<'_>,
+    allowlisted: &MatchPlaces,
 ) -> Result<ScanChunk> {
     // A leading byte order mark is not part of the first line: left in place
     // it hides that line from line-anchored rules and shifts its columns.
@@ -741,14 +757,8 @@ fn scan_text_with_inline(
             suppressed += 1;
             continue;
         }
-        if prepared.apply_suppressions
-            && suppression::suppressed_by_allowlist(
-                rel,
-                m.rule_id,
-                &m.matched_text,
-                &prepared.policy.allowlist,
-                &prepared.allowlist,
-            )
+        if prepared.is_allowlisted(rel, m.rule_id, &m.matched_text)
+            || allowlisted.contains(&(m.rule_id.to_string(), m.line, m.column))
         {
             m.matched_text.zeroize();
             suppressed += 1;
@@ -775,14 +785,8 @@ fn scan_text_with_inline(
             suppressed += 1;
             continue;
         }
-        if prepared.apply_suppressions
-            && suppression::suppressed_by_allowlist(
-                rel,
-                &m.rule_id,
-                &m.matched_text,
-                &prepared.policy.allowlist,
-                &prepared.allowlist,
-            )
+        if prepared.is_allowlisted(rel, &m.rule_id, &m.matched_text)
+            || allowlisted.contains(&(m.rule_id.clone(), m.line, m.column))
         {
             m.matched_text.zeroize();
             suppressed += 1;
@@ -989,7 +993,18 @@ fn scan_bytes_with_display(
             undecodable.to_lossy()
         }
     };
-    let mut result = scan_text_prepared(scan_rel, &text, prepared, include_context);
+    let allowlisted = match &cp932_source {
+        Some(source) => allowlisted_before_cp932(scan_rel, source, &text, prepared),
+        None => MatchPlaces::new(),
+    };
+    let mut result = scan_text_with_inline(
+        scan_rel,
+        &text,
+        prepared,
+        include_context,
+        InlineIgnores::Honored,
+        &allowlisted,
+    );
     if let Some(source) = cp932_source
         && let Ok(chunk) = &mut result
     {
@@ -1005,6 +1020,40 @@ fn scan_bytes_with_display(
     }
     text.zeroize();
     result
+}
+
+/// Matches in `decoded` that are the rest of an allowlisted value. If the CP932
+/// guess is wrong, the character in front of a value can take its first letter
+/// (GBK `电user@…` becomes `…ser@…`), and the rest no longer has the allowlisted
+/// hash. Only a match that ends where the allowlisted one ends and lies within
+/// it counts, so no other value is silenced.
+fn allowlisted_before_cp932(
+    scan_rel: &str,
+    source: &[u8],
+    decoded: &str,
+    prepared: &PreparedScan<'_>,
+) -> MatchPlaces {
+    // An entry without a hash covers both readings alike.
+    if !prepared.apply_suppressions || prepared.allowlist.iter().all(|e| e.value_hash.is_none()) {
+        return MatchPlaces::new();
+    }
+    let mut view = decode::utf8_view(source);
+    let allowlisted: HashMap<(String, usize), usize> =
+        match_ranges(&view, scan_rel, prepared, decode::utf8_view_len)
+            .into_iter()
+            .filter(|m| m.allowlisted)
+            .map(|m| ((m.rule_id, m.bytes.end), m.bytes.start))
+            .collect();
+    view.zeroize();
+    if allowlisted.is_empty() {
+        return MatchPlaces::new();
+    }
+    match_ranges(decoded, scan_rel, prepared, decode::cp932_len)
+        .into_iter()
+        .map(|m| ((m.rule_id, m.bytes.end), m.bytes.start, m.line, m.column))
+        .filter(|(key, start, ..)| allowlisted.get(key).is_some_and(|s| s < start))
+        .map(|((rule_id, _), _, line, column)| (rule_id, line, column))
+        .collect()
 }
 
 /// Adds the matches that only the text read as broken UTF-8 shows, so that
@@ -1038,7 +1087,7 @@ fn add_matches_hidden_by_cp932(
         for m in match_ranges(decoded, scan_rel, prepared, decode::cp932_len) {
             decoded_ranges.entry(m.rule_id).or_default().push(m.bytes);
         }
-        let hidden: HashSet<(String, usize, usize)> = view_matches
+        let hidden: MatchPlaces = view_matches
             .into_iter()
             .filter(|m| {
                 // Matches of one rule do not overlap and are in order here.
@@ -1062,6 +1111,7 @@ struct MatchRange {
     column: usize,
     /// Where the match lies in the bytes the text was read from.
     bytes: Range<usize>,
+    allowlisted: bool,
 }
 
 /// Every rule match in `text`, in order of position. `source_len` is the
@@ -1075,12 +1125,14 @@ fn match_ranges(
     let mut matches = Vec::new();
     let mut add = |rule_id: String, line, column, mut matched_text: String| {
         let len = matched_text.chars().map(&source_len).sum();
+        let allowlisted = prepared.is_allowlisted(scan_rel, &rule_id, &matched_text);
         matched_text.zeroize();
         matches.push(MatchRange {
             rule_id,
             line,
             column,
             bytes: 0..len,
+            allowlisted,
         });
     };
     for m in shk_rules::scan_content(text, scan_rel, &prepared.cfg) {
@@ -1258,6 +1310,7 @@ pub fn scan_parts(root: &Path, parts: &[ScanPart<'_>], opts: ScanOptions) -> Res
             &prepared,
             include_context,
             part.inline_ignores,
+            &MatchPlaces::new(),
         )?;
         findings.extend(chunk.findings);
         suppressed += chunk.suppressed;
@@ -3630,6 +3683,48 @@ mod tests {
             assert!(has_rule(&res.findings, "scan.decoded_legacy_encoding"));
             assert!(has_rule(&res.findings, rule), "{:?}", res.findings);
         }
+    }
+
+    #[test]
+    fn wrong_cp932_guess_keeps_allowlisted_values_silent() {
+        // not real personal data: synthetic detector fixture values only
+        let email = |name: &str| format!("{name}@{}", "example.com");
+        let root = tempfile::tempdir().unwrap();
+        let hash = suppression::compute_value_hmac("pii.email", &email("user"));
+        fs::write(
+            root.path().join("shk.toml"),
+            format!("[[allowlist]]\nrule_id = \"pii.email\"\nvalue_hash = \"{hash}\"\nreason = \"test\"\n"),
+        )
+        .unwrap();
+        // GBK `电`: its second byte is a CP932 lead byte and takes the next letter.
+        let row = |name: &str| [b"\xb5\xe7", email(name).as_bytes(), b",1\n"].concat();
+        let scan = |bytes: &[u8], sensitive_check| {
+            fs::write(root.path().join("a.csv"), bytes).unwrap();
+            let opts = ScanOptions {
+                policy_root: Some(root.path().to_path_buf()),
+                sensitive_check,
+                ..ScanOptions::default()
+            };
+            let res = scan_path(&root.path().join("a.csv"), opts).unwrap();
+            assert!(has_rule(&res.findings, "scan.decoded_legacy_encoding"));
+            let lines: Vec<usize> = res
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == "pii.email")
+                .map(|f| f.line)
+                .collect();
+            (lines, res.suppressed)
+        };
+
+        assert_eq!(scan(&row("user"), false), (vec![], 1));
+        // Allowlists do not count here.
+        assert_eq!(scan(&row("user"), true).0, [1]);
+        // Another value behind the same character, and one that equals the
+        // silenced rest (`ser@…`) but stands on its own, are still reported.
+        let mut bytes = row("user");
+        bytes.extend_from_slice(&row("other"));
+        bytes.extend_from_slice(format!("x,{}\n", email("ser")).as_bytes());
+        assert_eq!(scan(&bytes, false).0, [2, 3]);
     }
 
     #[test]
