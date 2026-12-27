@@ -1,5 +1,6 @@
 use super::kind::{Kind, ParseKindError};
 use super::{INFER_MATCH_THRESHOLD, INFER_SAMPLE_ROWS};
+use crate::table::classify::{EMAIL_NAMES, PHONE_NAMES};
 use shk_rules::{RuleEngineConfig, scan_content};
 use std::collections::BTreeMap;
 
@@ -86,13 +87,13 @@ pub fn parse_columns_spec(spec: &str) -> Result<ColumnOverrides, ParseKindError>
 /// A first row that holds any PII is data; anything else is the header.
 /// Misreading data as a header would print the raw value in the column plan
 /// and record it in the metadata sidecar.
-pub fn infer_header(first_row: &[String]) -> bool {
+pub fn infer_header<S: AsRef<str>>(first_row: &[S]) -> bool {
     if first_row.is_empty() {
         return true;
     }
     let pii_hits = first_row
         .iter()
-        .filter(|cell| classify_cell(cell).is_some())
+        .filter(|cell| classify_cell(cell.as_ref()).is_some())
         .count();
     pii_hits == 0
 }
@@ -121,24 +122,34 @@ pub(crate) fn first_row_matches_data(
     columns: &[ResolvedColumn],
 ) -> bool {
     columns.iter().any(|column| {
-        let Some(first) = first_row.get(column.index).map(|cell| cell.trim()) else {
-            return false;
-        };
-        if cell_is_missing(first) {
-            return false;
-        }
         let below: Vec<&str> = sample_rows
             .iter()
             .take(INFER_SAMPLE_ROWS)
             .filter_map(|row| row.get(column.index))
-            .map(|cell| cell.trim())
-            .filter(|cell| !cell_is_missing(cell))
+            .map(String::as_str)
             .collect();
-        below.contains(&first)
-            || (!below.is_empty()
-                && is_number_shaped(first)
-                && below.iter().all(|cell| is_number_shaped(cell)))
+        first_row
+            .get(column.index)
+            .is_some_and(|first| first_cell_matches_data(first, &below))
     })
+}
+
+/// [`first_row_matches_data`] for one column: its first cell and the values
+/// below it.
+pub(crate) fn first_cell_matches_data<S: AsRef<str>>(first: &str, below: &[S]) -> bool {
+    let first = first.trim();
+    if cell_is_missing(first) {
+        return false;
+    }
+    let below: Vec<&str> = below
+        .iter()
+        .map(|cell| cell.as_ref().trim())
+        .filter(|cell| !cell_is_missing(cell))
+        .collect();
+    below.contains(&first)
+        || (!below.is_empty()
+            && is_number_shaped(first)
+            && below.iter().all(|cell| is_number_shaped(cell)))
 }
 
 /// Digits with the punctuation of numbers, dates, and identifiers.
@@ -337,38 +348,10 @@ fn pii_config() -> RuleEngineConfig {
 
 fn header_kind(header: &str) -> Option<Kind> {
     let folded = normalize_header_key(header);
-    const EMAIL: &[&str] = &[
-        "email",
-        "e-mail",
-        "e_mail",
-        "mail",
-        "mailaddress",
-        "emailaddress",
-        "email_address",
-        "メール",
-        "メールアドレス",
-        "メアド",
-    ];
-    const PHONE: &[&str] = &[
-        "phone",
-        "tel",
-        "telephone",
-        "mobile",
-        "cellphone",
-        "cell",
-        "phonenumber",
-        "phone_number",
-        "tel_no",
-        "電話",
-        "電話番号",
-        "携帯",
-        "携帯電話",
-        "携帯番号",
-    ];
-    if EMAIL.contains(&folded.as_str()) {
+    if EMAIL_NAMES.contains(&folded.as_str()) {
         return Some(Kind::Email);
     }
-    if PHONE.contains(&folded.as_str()) {
+    if PHONE_NAMES.contains(&folded.as_str()) {
         return Some(Kind::Phone);
     }
     None
@@ -400,7 +383,7 @@ mod tests {
         assert!(parse_columns_spec("Email:bogus").is_err());
         assert!(parse_columns_spec("Email:email,email:phone").is_err());
         assert_eq!(parse_columns_spec("Email:email,").unwrap().entries.len(), 1);
-        assert!(infer_header(&[]));
+        assert!(infer_header::<String>(&[]));
         assert!(!infer_header(&[["ada", "@", "example.com"].concat()]));
         assert!(!infer_header(&[
             "row-1".into(),

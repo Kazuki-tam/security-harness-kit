@@ -373,9 +373,10 @@ In a `.csv` or `.tsv` file, a finding also says which cell of the table it is in
 - `row` and `column` count from 1. Blank lines count as rows; a line break inside quotes does not start one, so `row` can differ from the lines in the file. The finding's own `line` and `column` keep their meaning (line in the file, character in the line).
 - `location_count` is how often the value occurs, and `additional_locations` lists the other cells (up to 1,000; `locations_truncated` is `true` beyond that).
 - `location` is missing when no occurrence lies in a single certain cell: a match can span cells, and stray or unclosed quotes can make it uncertain where cells end. Occurrences without a certain cell still count in `location_count`.
+- With `shk scan --table`, `record` is the number of the row without the header and blank lines, and a finding about a whole column has the location `{ "type": "column", "column": 4, "letters": "D" }`.
 - Findings outside `.csv` and `.tsv` files, in files that had to be read with invalid bytes replaced, and in AI hook scans have none of these fields.
 
-`table_diagnostics` lists what limits the positions: `table.ambiguous_structure` (low) for lines whose cells are uncertain, and `table.irregular_row` (info) for rows with another number of fields than the first. They are not findings, are not counted in `summary`, and never change the exit code. Human-readable output shows them with `--verbose`.
+`table_diagnostics` lists what limits the positions: `table.ambiguous_structure` (low) for lines whose cells are uncertain, and `table.irregular_row` (info) for rows with another number of fields than the first. They are not findings, are not counted in `summary`, and never change the exit code. Human-readable output shows them with `--verbose`. With `--table` they are findings instead.
 
 When `--with-value-hash` is passed, each content finding also includes `value_hash`, which is `HMAC-SHA256(raw_value, rule_id)` formatted as `sha256-hmac:<hex>`. It supports value-specific `[[allowlist]]` entries and `shk allowlist suggest --value-hash` without printing raw matched values.
 

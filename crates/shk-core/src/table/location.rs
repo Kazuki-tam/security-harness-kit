@@ -14,6 +14,35 @@ const MAX_AMBIGUOUS_RANGES: usize = 100;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Location {
     Cell(CellLocation),
+    /// A whole column.
+    Column {
+        /// 1-based.
+        column: usize,
+        /// The letters a spreadsheet gives the column.
+        letters: String,
+    },
+}
+
+/// What produced a finding. Given with `--table` only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    /// The detection rules.
+    Static,
+    /// The classification of columns and checks of the table's structure.
+    Table,
+}
+
+/// Why a column is taken to hold what it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassifiedBy {
+    /// `[table.columns]` in `shk.toml`.
+    Config,
+    /// Its name.
+    Dictionary,
+    /// Its values.
+    Shape,
 }
 
 /// A cell as reports show it. All numbers are 1-based.
@@ -24,6 +53,10 @@ pub struct CellLocation {
     pub row: usize,
     /// The column of the table, not the character position in the line.
     pub column: usize,
+    /// Counts neither the header nor blank lines. Given with `--table` only,
+    /// and not in the header.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub record: Option<usize>,
     pub physical_line_start: usize,
     pub physical_line_end: usize,
 }
@@ -34,6 +67,7 @@ impl From<CellPosition> for Location {
             cell: position.cell_name(),
             row: position.row,
             column: position.column,
+            record: position.record,
             physical_line_start: position.line_start,
             physical_line_end: position.line_end,
         })
@@ -58,6 +92,10 @@ pub struct TableDetails {
     /// limit.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub locations_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub engine: Option<Engine>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub classified_by: Option<ClassifiedBy>,
 }
 
 impl TableDetails {
@@ -210,6 +248,7 @@ mod tests {
         let cell = |row| CellPosition {
             row,
             column: 5,
+            record: None,
             line_start: row,
             line_end: row,
         };

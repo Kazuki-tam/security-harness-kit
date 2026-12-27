@@ -14,6 +14,7 @@ pub use crate::table::reader::delimiter_for_path;
 pub use apply::{
     CellAction, MapCollector, RestoreMapDocument, apply_cell, replacement_text, resolve_rule_kind,
 };
+pub(crate) use columns::first_cell_matches_data;
 pub use columns::{
     ColumnOverrides, ColumnSource, ResolvedColumn, infer_header, parse_columns_spec,
     resolve_columns,

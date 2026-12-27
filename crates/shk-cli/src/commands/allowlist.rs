@@ -250,6 +250,7 @@ mod tests {
             deduplicated: 0,
             color_mode: "never".into(),
             table_diagnostics: vec![],
+            tables: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");
@@ -317,6 +318,7 @@ mod tests {
             deduplicated: 0,
             color_mode: "never".into(),
             table_diagnostics: vec![],
+            tables: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");

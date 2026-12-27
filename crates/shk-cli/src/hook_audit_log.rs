@@ -308,6 +308,7 @@ mod tests {
             suppressed: 2,
             deduplicated: 1,
             table_diagnostics: vec![],
+            tables: None,
         }
     }
 

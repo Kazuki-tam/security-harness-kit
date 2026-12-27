@@ -324,6 +324,7 @@ shk scan . --fail-on medium
 shk scan . --include-binary
 shk scan . --follow-symlinks
 shk scan --artifacts dist
+shk scan customers.csv --table
 shk scan --staged
 shk scan . --changed-since origin/main
 shk scan --git-history
@@ -347,6 +348,9 @@ Options:
 | `--include-binary` | Scan binary-looking files instead of reporting `scan.binary_skipped` info findings. |
 | `--follow-symlinks` | Follow symlinks during traversal. |
 | `--artifacts` | Scan build output (bundles, source maps) for secrets embedded at build time. See [Scanning build output](#scanning-build-output). Cannot be combined with `--staged`, `--changed-since`, `--git-history` (or its `--preview`, `--ref`, `--since`, `--max-commits` options), or `--hook-mode`. |
+| `--table` | Also report which columns of `.csv` and `.tsv` files look sensitive. See [Finding sensitive columns](#finding-sensitive-columns). Works with `--staged` and `--changed-since`. Cannot be combined with `--artifacts`, `--git-history` (or its options), `--sarif`, or `--hook-mode`. |
+| `--no-header` | With `--table`, treat the first row as data. |
+| `--delimiter <char>` | With `--table`, the delimiter of all `.csv` and `.tsv` files: one ASCII punctuation character, or `tab`. By default a comma, or a tab in `.tsv` files. |
 | `--staged` | Scan Git-staged files. Intended for pre-commit usage. |
 | `--changed-since <rev>` | Scan files changed on the current branch since the merge base with `<rev>`, using `git diff <rev>...HEAD`. Intended for PR/CI scans. |
 | `--git-history` | Scan committed Git history reachable from refs. Reports paths as `<commit>:<path>`. |
@@ -404,6 +408,56 @@ With `--artifacts`:
 `shk scan --artifacts .` scans the whole tree, build output included, without honoring `.gitignore`, so other ignored directories (for example a Rust `target/`) are read too. Point `--artifacts` at the build directory where you can.
 
 Context lines in JSON output are redacted and cut to 200 characters, so a minified bundle does not copy whole multi-megabyte lines into the report. A line up to 32 KiB is redacted in full. For a longer line only the start is redacted, cut at a separator, and it is shown only when a 16 KiB and a 32 KiB start give the same display; otherwise it is shown as `[REDACTED: long line]`. A reported match of 16 KiB or more on such a line is redacted by its position, so a value that only matches past the start is not shown.
+
+### Finding sensitive columns
+
+The detection rules look at values, so a column of contract amounts or diagnoses says nothing to them. `--table` answers a different question before you hand a table to an AI tool or anyone else: which columns should I look at?
+
+```bash
+shk scan customers.csv --table
+```
+
+```text
+MED   pii.email  customers.csv:2 (F2, +11 more)    Email address detected
+MED   confidential.customer_name  customers.csv:1 (column B)    Column of customer names (顧客名)
+HIGH  pii.health_information  customers.csv:1 (column D)    Column of health information (健康情報)
+
+Table customers.csv: 120 records, 7 columns, with a header
+  Free text, check by eye: E
+  Unknown, check by eye or name them in [table.columns]: G
+```
+
+Everything is local and deterministic; no model is involved. A column is classified by the first of these that applies:
+
+1. `[table.columns]` in `shk.toml` (see [Table settings](configuration.md#table-settings)).
+2. Its name, if it is in the built-in dictionary of Japanese and English column names. Letter case, full or half width, spaces, `_`, and `-` do not matter; otherwise the whole name has to match.
+3. Its values, if at least 80% of the first 100 (and at least 3) are email addresses or phone numbers.
+
+| Category | Severity | Example names |
+|----------|----------|---------------|
+| `pii.person_name` | medium | `氏名`, `担当者`, `first_name` |
+| `pii.address` | medium | `住所`, `所在地`, `billing address` |
+| `pii.email` | medium | `メール`, `email` |
+| `pii.phone` | medium | `電話番号`, `tel` |
+| `pii.employee_id` | medium | `社員番号`, `emp_no` |
+| `pii.customer_id` | medium | `顧客ID`, `会員番号` |
+| `pii.health_information` | high | `病歴`, `診断名`, `diagnosis` |
+| `pii.financial_information` | high | `年収`, `給与`, `annual_income` |
+| `secret.credential_column` | high | `暗証番号`, `パスワード`, `password` |
+| `confidential.customer_name` | medium | `顧客名`, `取引先` |
+| `confidential.contract_amount` | medium | `契約金額`, `受注金額` |
+| `free_text` | not a finding | `備考`, `メモ`, `notes` |
+
+- **A clean result is not proof.** It means that no column was recognized. Look at the free text and unknown columns yourself.
+- **Column findings count.** They are judged by `--fail-on` like any other finding, so a high column makes the scan exit `1` by default. Path and rule `[[allowlist]]` entries apply to them; entries with a `value_hash` do not.
+- **Column names are never printed**, because a name such as "review of <person>" can itself be personal data. Reports give the column's letter.
+- Only the first row that is not blank can be the header. It is taken as data when it holds an email address or phone number or looks like the rows below it. A title above the header hides the names.
+- Columns without any value are not reported.
+- Rows whose cells are uncertain (see [Cells in CSV and TSV files](detection-model.md#cells-in-csv-and-tsv-files)) are left out, and `table.ambiguous_structure` (low) and `table.irregular_row` (info) become findings.
+- `.csv` and `.tsv` files up to 16 MiB are scanned, instead of the regular 1 MiB; `[table].max_file_size_bytes` changes that. Tables that could not be checked are listed at the end of the output.
+- Excel files are scanned as usual, but their columns are not classified.
+
+With `--json`, `version` stays `1`. Findings get `engine` (`static` for the detection rules, `table` for columns and table structure), column findings get `classified_by` (`config`, `dictionary`, or `shape`), and `tables` describes every table with all its columns.
 
 ## `shk allowlist suggest`
 

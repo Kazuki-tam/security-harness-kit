@@ -1,5 +1,6 @@
 use crate::custom_rules::{CompiledCustomRule, CustomMatch};
 use crate::policy::Severity;
+use crate::table::analyze::TableReport;
 use crate::table::location::{TableDetails, TableDiagnostic};
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
@@ -360,6 +361,9 @@ pub struct ScanJsonReport {
     pub color_mode: String,
     #[serde(default)]
     pub table_diagnostics: Vec<TableDiagnostic>,
+    /// The tables of a `--table` scan.
+    #[serde(default)]
+    pub tables: Option<Vec<TableReport>>,
 }
 
 impl Serialize for ScanJsonReport {
@@ -372,6 +376,9 @@ impl Serialize for ScanJsonReport {
             len += 1;
         }
         if !self.table_diagnostics.is_empty() {
+            len += 1;
+        }
+        if self.tables.is_some() {
             len += 1;
         }
         let mut state = serializer.serialize_struct("ScanJsonReport", len)?;
@@ -388,6 +395,9 @@ impl Serialize for ScanJsonReport {
         state.serialize_field("color_mode", &self.color_mode)?;
         if !self.table_diagnostics.is_empty() {
             state.serialize_field("table_diagnostics", &self.table_diagnostics)?;
+        }
+        if let Some(tables) = &self.tables {
+            state.serialize_field("tables", tables)?;
         }
         state.end()
     }
@@ -430,7 +440,9 @@ impl Serialize for ReportFinding<'_> {
         len += usize::from(table.location.is_some())
             + usize::from(table.location_count.is_some())
             + usize::from(!table.additional_locations.is_empty())
-            + usize::from(table.locations_truncated);
+            + usize::from(table.locations_truncated)
+            + usize::from(table.engine.is_some())
+            + usize::from(table.classified_by.is_some());
         let mut state = serializer.serialize_struct("Finding", len)?;
         state.serialize_field("rule_id", &finding.rule_id)?;
         state.serialize_field("severity", &finding.severity)?;
@@ -461,6 +473,12 @@ impl Serialize for ReportFinding<'_> {
         }
         if table.locations_truncated {
             state.serialize_field("locations_truncated", &true)?;
+        }
+        if let Some(engine) = &table.engine {
+            state.serialize_field("engine", engine)?;
+        }
+        if let Some(classified_by) = &table.classified_by {
+            state.serialize_field("classified_by", classified_by)?;
         }
         state.end()
     }

@@ -28,6 +28,8 @@ pub struct TableIndex<'t> {
     field_starts: Vec<u32>,
     newlines: Vec<u32>,
     ambiguous_lines: Vec<LineRange>,
+    /// Whether the first record is a header, once that is known.
+    has_header: Option<bool>,
 }
 
 /// Offsets are `u32` because a table can have as many fields as bytes.
@@ -61,6 +63,9 @@ impl LineRange {
 pub struct CellPosition {
     pub row: usize,
     pub column: usize,
+    /// Counts neither the header nor blank lines. `None` in the header, and
+    /// before [`TableIndex::number_records`].
+    pub record: Option<usize>,
     pub line_start: usize,
     pub line_end: usize,
 }
@@ -101,6 +106,23 @@ impl<'i, 't> TableRow<'i, 't> {
             .map(move |field| unquoted(&index.text[index.field_range(record, field)]))
     }
 
+    /// Whether no other row, certain or not, comes before this one.
+    pub(crate) fn is_first(&self) -> bool {
+        self.record == 0
+    }
+
+    /// The line of the 0-based `field` and the character in it, as findings
+    /// count them.
+    pub(crate) fn text_position(&self, field: usize) -> (usize, usize) {
+        let start = self.index.field_range(self.record, field).start;
+        let before = &self.index.text[..start];
+        let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+        (
+            self.index.line_at(start),
+            before[line_start..].chars().count() + 1,
+        )
+    }
+
     /// The position of the 0-based `field`, if the row has that many.
     pub fn position(&self, field: usize) -> Option<CellPosition> {
         (field < self.index.fields(self.record).len())
@@ -136,6 +158,7 @@ impl<'t> TableIndex<'t> {
             field_starts: Vec::new(),
             newlines: Vec::new(),
             ambiguous_lines: Vec::new(),
+            has_header: None,
         };
         if u32::try_from(text.len()).is_err() {
             index.ambiguous_lines = vec![LineRange::whole(text)];
@@ -149,6 +172,11 @@ impl<'t> TableIndex<'t> {
             index.ambiguous_lines = vec![LineRange::whole(text)];
         }
         index
+    }
+
+    /// Lets positions tell the number of their record.
+    pub(crate) fn number_records(&mut self, has_header: bool) {
+        self.has_header = Some(has_header);
     }
 
     pub(crate) fn text(&self) -> &'t str {
@@ -235,6 +263,10 @@ impl<'t> TableIndex<'t> {
         CellPosition {
             row: self.records[record].row as usize,
             column: field + 1,
+            record: self
+                .has_header
+                .map(|has_header| record + 1 - usize::from(has_header))
+                .filter(|&number| number > 0),
             line_start: self.line_at(range.start),
             line_end: self.line_at(range.end),
         }
@@ -605,6 +637,7 @@ mod tests {
                     field_starts: Vec::new(),
                     newlines: Vec::new(),
                     ambiguous_lines: Vec::new(),
+                    has_header: None,
                 };
                 table.parse();
                 assert!(table.agrees_with_csv_crate(), "{text:?}");

@@ -9,6 +9,8 @@ use shk_core::scanner::{
     GitHistoryPreview, InlineIgnores, ScanOptions, ScanPart, ScanResult, preview_git_history,
     scan_parts, scan_path,
 };
+use shk_core::table::analyze::TableOptions;
+use shk_core::table::config::TableConfigError;
 use shk_integrations::{ActionGuardMatch, ProtectedConfigMode, ProtectedConfigWrite};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -42,6 +44,7 @@ pub struct ScanInvocation {
     pub include_binary: bool,
     pub follow_symlinks: bool,
     pub artifacts: bool,
+    pub table: Option<TableOptions>,
     pub hook_mode: Option<AiTool>,
     pub post: bool,
     pub audit: bool,
@@ -87,6 +90,7 @@ pub fn run(inv: ScanInvocation) -> Result<()> {
         include_binary: inv.include_binary,
         follow_symlinks: inv.follow_symlinks,
         artifacts: inv.artifacts,
+        table: inv.table,
         ..ScanOptions::default()
     };
     if inv.staged && shk_core::git::discover_repo_root(&inv.path).is_none() {
@@ -118,7 +122,11 @@ pub fn run(inv: ScanInvocation) -> Result<()> {
         return Ok(());
     }
 
-    let res = scan_path(&inv.path, opts).context("scan failed")?;
+    let res =
+        scan_path(&inv.path, opts).map_err(|err| match err.downcast_ref::<TableConfigError>() {
+            Some(config) => CliExit::message(2, config.to_string()).into(),
+            None => err.context("scan failed"),
+        })?;
     if inv.sarif {
         println!(
             "{}",
@@ -141,6 +149,9 @@ pub fn run(inv: ScanInvocation) -> Result<()> {
                 res.deduplicated,
             )
         );
+        if let Some(tables) = &res.tables {
+            print!("{}", output::format_tables(tables, &res.scanned_paths));
+        }
         if inv.verbose {
             print!(
                 "{}",

@@ -33,6 +33,7 @@ use args::{
 };
 use clap::Parser;
 use shk_core::policy::ColorMode;
+use shk_core::table::analyze::TableOptions;
 use std::io::Write;
 
 pub fn run_main() {
@@ -115,6 +116,9 @@ pub fn run() -> Result<()> {
             include_binary,
             follow_symlinks,
             artifacts,
+            table,
+            no_header,
+            delimiter,
             hook_mode,
             post,
             audit,
@@ -136,6 +140,10 @@ pub fn run() -> Result<()> {
             include_binary,
             follow_symlinks,
             artifacts,
+            table: table.then_some(TableOptions {
+                no_header,
+                delimiter,
+            }),
             hook_mode,
             post,
             audit,

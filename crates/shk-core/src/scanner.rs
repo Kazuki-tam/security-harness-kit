@@ -4,9 +4,13 @@ use crate::finding::{ContextGuard, Finding, ScanJsonReport, ScanSummary};
 use crate::git;
 use crate::policy::{ColorMode, Policy, Severity, normalize_artifact_max_file_size};
 use crate::suppression;
+use crate::table::analyze::{TableOptions, TableReport, analyze, diagnostic_finding};
+use crate::table::config::TableConfig;
 use crate::table::decode::{self, TextEncoding, utf16_bom_encoding};
 use crate::table::index::{CellPosition, TableIndex};
-use crate::table::location::{OffsetWalker, TableDiagnostic, cells_of_matches, table_diagnostics};
+use crate::table::location::{
+    Engine, OffsetWalker, TableDiagnostic, cells_of_matches, table_diagnostics,
+};
 use crate::table::reader::delimiter_for_path;
 use anyhow::{Context, Result, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -60,6 +64,11 @@ pub struct ScanOptions {
     /// a low `policy.artifact_max_file_size_bytes` finding.
     /// Filesystem scans only.
     pub artifacts: bool,
+    /// Classify the columns of CSV and TSV files (`shk scan --table`).
+    /// Filesystem, staged and changed-since scans only. A mistake in
+    /// `[table]` fails the scan with a
+    /// [`TableConfigError`](crate::table::config::TableConfigError).
+    pub table: Option<TableOptions>,
 }
 
 pub struct ScanResult {
@@ -71,8 +80,11 @@ pub struct ScanResult {
     pub suppressed: u64,
     pub deduplicated: u64,
     /// What limits the cell positions given in tables. Does not affect
-    /// [`ScanResult::should_fail`].
+    /// [`ScanResult::should_fail`]. Empty with [`ScanOptions::table`], which
+    /// makes them findings.
     pub table_diagnostics: Vec<TableDiagnostic>,
+    /// One entry per CSV or TSV file, if [`ScanOptions::table`] was set.
+    pub tables: Option<Vec<TableReport>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -144,6 +156,7 @@ impl ScanResult {
                 ColorMode::Never => "never".into(),
             },
             table_diagnostics: self.table_diagnostics.clone(),
+            tables: self.tables.clone(),
         }
     }
 }
@@ -471,6 +484,11 @@ fn prunable_dir_names(patterns: &[String]) -> Vec<String> {
         .collect()
 }
 
+struct TableSettings {
+    config: TableConfig,
+    options: TableOptions,
+}
+
 struct PreparedScan<'a> {
     policy: &'a Policy,
     allowlist: Vec<suppression::CompiledAllowlist>,
@@ -482,6 +500,7 @@ struct PreparedScan<'a> {
     /// The `[scan]` key that set `file_size_limit`, named in
     /// `scan.file_too_large` so users raise the setting that applies.
     size_limit_key: &'static str,
+    table: Option<TableSettings>,
     /// Bounds the bytes of files being read and scanned at once.
     read_budget: ReadBudget,
 }
@@ -564,8 +583,32 @@ impl<'a> PreparedScan<'a> {
             apply_suppressions,
             file_size_limit: policy.scan.max_file_size_bytes,
             size_limit_key: "max_file_size_bytes",
+            table: None,
             read_budget: ReadBudget::new(READ_BUDGET_BYTES),
         })
+    }
+
+    /// Reads `[table]` for `--table`, and returns its warnings too.
+    fn with_tables(mut self, opts: &ScanOptions) -> Result<(Self, Vec<Finding>)> {
+        let Some(options) = opts.table else {
+            return Ok((self, Vec::new()));
+        };
+        let config = TableConfig::from_raw(self.policy.table.as_ref())?;
+        let warnings = config
+            .unknown_keys
+            .iter()
+            .map(|key| {
+                let mut finding = skipped_finding(
+                    "policy.table_unknown_key",
+                    "shk.toml".into(),
+                    format!("Unknown key `{key}` in [table] is ignored"),
+                );
+                finding.severity = "low".into();
+                finding
+            })
+            .collect();
+        self.table = Some(TableSettings { config, options });
+        Ok((self, warnings))
     }
 
     /// In artifacts mode, uses the larger of `max_file_size_bytes` and
@@ -603,19 +646,49 @@ impl<'a> PreparedScan<'a> {
             )
     }
 
-    fn exceeds_size_limit(&self, size: u64) -> bool {
-        size > self.file_size_limit
+    /// The size limit of the file at `rel`, and the setting it comes from.
+    fn size_limit(&self, rel: &str) -> (u64, &'static str) {
+        match &self.table {
+            Some(table)
+                if table.config.max_file_size_bytes > self.file_size_limit
+                    && decode::is_delimited_text_path(Path::new(rel)) =>
+            {
+                (
+                    table.config.max_file_size_bytes,
+                    "[table] max_file_size_bytes",
+                )
+            }
+            _ => (self.file_size_limit, self.size_limit_key),
+        }
     }
 
-    fn file_too_large(&self, label: String) -> Finding {
-        skipped_finding(
-            "scan.file_too_large",
-            label,
-            format!(
-                "Skipped: file exceeds {} ({})",
-                self.size_limit_key, self.file_size_limit
-            ),
+    fn exceeds_size_limit(&self, rel: &str, size: u64) -> bool {
+        size > self.size_limit(rel).0
+    }
+
+    /// The result for the file at `rel`, shown as `label`, which is too large.
+    fn file_too_large(&self, rel: &str, label: String) -> ScanChunk {
+        let (limit, key) = self.size_limit(rel);
+        let message = format!("Skipped: file exceeds {key} ({limit})");
+        self.unread(
+            rel,
+            vec![skipped_finding("scan.file_too_large", label, message)],
         )
+    }
+
+    /// The result for a file whose content was not scanned. The last of
+    /// `findings` says why.
+    fn unread(&self, rel: &str, findings: Vec<Finding>) -> ScanChunk {
+        let mut chunk = ScanChunk::skipped(findings);
+        if self.table.is_some()
+            && decode::is_delimited_text_path(Path::new(rel))
+            && let Some(reason) = chunk.findings.last()
+        {
+            chunk
+                .tables
+                .push(TableReport::not_classified(&reason.file, &reason.rule_id));
+        }
+        chunk
     }
 }
 
@@ -652,6 +725,7 @@ struct ScanChunk {
     deduplicated: u64,
     scanned: bool,
     table_diagnostics: Vec<TableDiagnostic>,
+    tables: Vec<TableReport>,
 }
 
 impl ScanChunk {
@@ -662,6 +736,7 @@ impl ScanChunk {
             deduplicated: 0,
             scanned: false,
             table_diagnostics: Vec::new(),
+            tables: Vec::new(),
         }
     }
 
@@ -672,6 +747,7 @@ impl ScanChunk {
             deduplicated: 0,
             scanned: true,
             table_diagnostics: Vec::new(),
+            tables: Vec::new(),
         }
     }
 
@@ -681,6 +757,7 @@ impl ScanChunk {
         self.deduplicated += other.deduplicated;
         self.scanned |= other.scanned;
         self.table_diagnostics.append(&mut other.table_diagnostics);
+        self.tables.append(&mut other.tables);
     }
 }
 
@@ -867,6 +944,7 @@ fn scan_text_with_inline(
         deduplicated,
         scanned: true,
         table_diagnostics: Vec::new(),
+        tables: Vec::new(),
     })
 }
 
@@ -886,9 +964,8 @@ fn scan_one_path(
         return Ok(ScanChunk::empty());
     }
     let rel = rel_normalized(&full, label_root);
-    if prepared.exceeds_size_limit(meta.len()) {
-        let f = vec![prepared.file_too_large(rel)];
-        return Ok(ScanChunk::skipped(f));
+    if prepared.exceeds_size_limit(&rel, meta.len()) {
+        return Ok(prepared.file_too_large(&rel, rel.clone()));
     }
     let _permit = prepared.read_budget.acquire(meta.len());
     // Never read more than one byte past the size limit: a file still being
@@ -898,7 +975,7 @@ fn scan_one_path(
     let read = fs::File::open(&full).and_then(|file| {
         use std::io::Read;
         let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(prepared.file_size_limit.saturating_add(1))
+        file.take(prepared.size_limit(&rel).0.saturating_add(1))
             .read_to_end(&mut bytes)?;
         Ok(bytes)
     });
@@ -907,10 +984,10 @@ fn scan_one_path(
         Err(err) => {
             let f = vec![skipped_finding(
                 "scan.file_read_error",
-                rel,
+                rel.clone(),
                 format!("Skipped: could not read file ({err})"),
             )];
-            return Ok(ScanChunk::skipped(f));
+            return Ok(prepared.unread(&rel, f));
         }
     };
     scan_bytes(&rel, bytes, prepared, include_context)
@@ -925,8 +1002,8 @@ fn scan_staged_blob(
     include_context: bool,
 ) -> Result<ScanChunk> {
     let rel = rel_path.to_string_lossy().replace('\\', "/");
-    if prepared.exceeds_size_limit(size) {
-        return Ok(ScanChunk::skipped(vec![prepared.file_too_large(rel)]));
+    if prepared.exceeds_size_limit(&rel, size) {
+        return Ok(prepared.file_too_large(&rel, rel.clone()));
     }
     let bytes = git::staged_blob_bytes(repo, oid)?;
     scan_bytes(&rel, bytes, prepared, include_context)
@@ -940,8 +1017,8 @@ fn scan_history_blob(
 ) -> Result<ScanChunk> {
     let rel = blob.path.to_string_lossy().replace('\\', "/");
     let label = history_display_label(blob);
-    if prepared.exceeds_size_limit(blob.size) {
-        return Ok(ScanChunk::skipped(vec![prepared.file_too_large(label)]));
+    if prepared.exceeds_size_limit(&rel, blob.size) {
+        return Ok(prepared.file_too_large(&rel, label));
     }
     let bytes = git::history_blob_bytes(repo, &blob.oid)?;
     scan_bytes_with_display(&rel, &label, bytes, prepared, include_context)
@@ -971,10 +1048,9 @@ fn scan_bytes_with_display(
     prepared: &PreparedScan<'_>,
     include_context: bool,
 ) -> Result<ScanChunk> {
-    if prepared.exceeds_size_limit(bytes.len() as u64) {
-        let f = vec![prepared.file_too_large(display_rel.to_string())];
+    if prepared.exceeds_size_limit(scan_rel, bytes.len() as u64) {
         bytes.zeroize();
-        return Ok(ScanChunk::skipped(f));
+        return Ok(prepared.file_too_large(scan_rel, display_rel.to_string()));
     }
     let mut notes = Vec::new();
     match scan_document_bytes(scan_rel, display_rel, &bytes, prepared) {
@@ -1008,7 +1084,7 @@ fn scan_bytes_with_display(
             "Skipped: binary file (null byte in head)".into(),
         ));
         bytes.zeroize();
-        return Ok(ScanChunk::skipped(notes));
+        return Ok(prepared.unread(scan_rel, notes));
     }
     // Japanese spreadsheets commonly save CSV as CP932. For other files the
     // guess is not made, so what they report does not change.
@@ -1055,12 +1131,27 @@ fn scan_bytes_with_display(
         None => MatchPlaces::new(),
     };
     // The byte order mark the scan leaves out must not shift the cells.
-    let table = (is_table && decoded_exactly).then(|| {
+    let delimiter = prepared.table.as_ref().and_then(|t| t.options.delimiter);
+    let mut table = (is_table && decoded_exactly).then(|| {
         TableIndex::build(
             text.strip_prefix('\u{feff}').unwrap_or(&text),
-            delimiter_for_path(Some(Path::new(scan_rel))),
+            delimiter.unwrap_or_else(|| delimiter_for_path(Some(Path::new(scan_rel)))),
         )
     });
+    let mut columns = None;
+    if let Some(settings) = &prepared.table {
+        if let Some(index) = &mut table {
+            columns = Some(analyze(
+                display_rel,
+                index,
+                &settings.config,
+                settings.options,
+            ));
+        } else if is_table {
+            let report = TableReport::not_classified(display_rel, "scan.non_utf8_lossy");
+            columns = Some((report, Vec::new()));
+        }
+    }
     let mut result = scan_text_with_inline(
         scan_rel,
         &text,
@@ -1074,6 +1165,21 @@ fn scan_bytes_with_display(
         chunk.table_diagnostics = table_diagnostics(display_rel, index);
     }
     drop(table);
+    if let (Some((report, findings)), Ok(chunk)) = (columns, &mut result) {
+        let structure = std::mem::take(&mut chunk.table_diagnostics);
+        for finding in findings
+            .into_iter()
+            .chain(structure.into_iter().map(diagnostic_finding))
+        {
+            // There is no value, so entries with a hash do not apply.
+            if prepared.is_allowlisted(scan_rel, &finding.rule_id, "") {
+                chunk.suppressed += 1;
+            } else {
+                chunk.findings.push(finding);
+            }
+        }
+        chunk.tables.push(report);
+    }
     if let Some(source) = cp932_source
         && let Ok(chunk) = &mut result
     {
@@ -1404,6 +1510,7 @@ pub fn scan_parts(root: &Path, parts: &[ScanPart<'_>], opts: ScanOptions) -> Res
         suppressed,
         deduplicated,
         table_diagnostics: Vec::new(),
+        tables: None,
     })
 }
 
@@ -1475,7 +1582,8 @@ fn scan_git_rel_paths(
     let filters = PathFilters::from_policy(&policy)?;
     let include_context = opts.include_context || opts.json;
     let mut findings = policy_config_warnings(&policy);
-    let prepared = PreparedScan::new(&policy)?;
+    let (prepared, table_warnings) = PreparedScan::new(&policy)?.with_tables(opts)?;
+    findings.extend(table_warnings);
     let filtered_paths: Vec<PathBuf> = paths
         .into_iter()
         .filter(|p| {
@@ -1491,6 +1599,7 @@ fn scan_git_rel_paths(
     let mut suppressed_total = 0u64;
     let mut deduplicated_total = 0u64;
     let mut table_diagnostics = Vec::new();
+    let mut tables = Vec::new();
     for (rel, chunk) in filtered_paths.iter().zip(chunk_results) {
         let chunk = chunk?;
         if chunk.scanned {
@@ -1498,6 +1607,7 @@ fn scan_git_rel_paths(
         }
         findings.extend(chunk.findings);
         table_diagnostics.extend(chunk.table_diagnostics);
+        tables.extend(chunk.tables);
         suppressed_total += chunk.suppressed;
         deduplicated_total += chunk.deduplicated;
     }
@@ -1518,6 +1628,7 @@ fn scan_git_rel_paths(
         suppressed: suppressed_total,
         deduplicated: deduplicated_total,
         table_diagnostics,
+        tables: opts.table.map(|_| tables),
     })
 }
 
@@ -1547,10 +1658,12 @@ pub fn scan_git_history(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
     let mut suppressed_total = 0u64;
     let mut deduplicated_total = 0u64;
     let mut table_diagnostics = Vec::new();
+    let mut tables = Vec::new();
     for chunk in chunk_results {
         let chunk = chunk?;
         findings.extend(chunk.findings);
         table_diagnostics.extend(chunk.table_diagnostics);
+        tables.extend(chunk.tables);
         suppressed_total += chunk.suppressed;
         deduplicated_total += chunk.deduplicated;
     }
@@ -1564,6 +1677,7 @@ pub fn scan_git_history(cwd: &Path, opts: ScanOptions) -> Result<ScanResult> {
         suppressed: suppressed_total,
         deduplicated: deduplicated_total,
         table_diagnostics,
+        tables: opts.table.map(|_| tables),
     })
 }
 
@@ -1879,6 +1993,17 @@ fn probe_ignored_files(
 }
 
 pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
+    let with_tables = opts.table.is_some();
+    let mut result = scan_path_with(target, opts)?;
+    if with_tables {
+        for finding in &mut result.findings {
+            finding.table.engine.get_or_insert(Engine::Static);
+        }
+    }
+    Ok(result)
+}
+
+fn scan_path_with(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
     if opts.staged {
         return scan_staged(target, opts);
     }
@@ -1941,9 +2066,14 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
     let mut suppressed_total = 0u64;
     let mut deduplicated_total = 0u64;
     let mut table_diagnostics = Vec::new();
+    let mut tables = Vec::new();
     let mut expired = flag_warnings;
     expired.extend(policy_config_warnings(&policy));
-    let prepared = PreparedScan::with_suppressions(&policy, !opts.sensitive_check)?.for_mode(&opts);
+    let (prepared, table_warnings) =
+        PreparedScan::with_suppressions(&policy, !opts.sensitive_check)?
+            .for_mode(&opts)
+            .with_tables(&opts)?;
+    expired.extend(table_warnings);
 
     if target.is_file() {
         let abs_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
@@ -1987,6 +2117,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
                 suppressed: 0,
                 deduplicated: 0,
                 table_diagnostics: Vec::new(),
+                tables: opts.table.map(|_| Vec::new()),
             });
         }
         // Artifact patterns are relative to the scanned directory, which for
@@ -2030,6 +2161,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
                 suppressed: 0,
                 deduplicated: 0,
                 table_diagnostics: Vec::new(),
+                tables: opts.table.map(|_| Vec::new()),
             });
         }
         let chunk = scan_one_path(
@@ -2054,6 +2186,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
             suppressed: suppressed_total,
             deduplicated: deduplicated_total,
             table_diagnostics: chunk.table_diagnostics,
+            tables: opts.table.map(|_| chunk.tables),
         });
     }
 
@@ -2181,6 +2314,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         let chunk = chunk?;
         findings.extend(chunk.findings);
         table_diagnostics.extend(chunk.table_diagnostics);
+        tables.extend(chunk.tables);
         suppressed_total += chunk.suppressed;
         deduplicated_total += chunk.deduplicated;
     }
@@ -2200,6 +2334,7 @@ pub fn scan_path(target: &Path, opts: ScanOptions) -> Result<ScanResult> {
         suppressed: suppressed_total,
         deduplicated: deduplicated_total,
         table_diagnostics,
+        tables: opts.table.map(|_| tables),
     })
 }
 
@@ -4293,7 +4428,10 @@ mod tests {
             .location
             .iter()
             .chain(&table.additional_locations)
-            .map(|Location::Cell(location)| location.cell.as_str())
+            .map(|location| match location {
+                Location::Cell(location) => location.cell.as_str(),
+                Location::Column { letters, .. } => letters,
+            })
             .collect()
     }
 
@@ -4399,5 +4537,145 @@ mod tests {
         assert_eq!(json["summary"]["total"], result.findings.len());
         let back: ScanJsonReport = serde_json::from_value(json).unwrap();
         assert_eq!(back.findings[0].table, result.findings[0].table);
+    }
+
+    fn table_opts() -> ScanOptions {
+        ScanOptions {
+            table: Some(TableOptions::default()),
+            ..ScanOptions::default()
+        }
+    }
+
+    #[test]
+    fn table_scan_raises_the_size_limit_of_tables_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let row = "見本,first@example.com\n";
+        let large = format!("氏名,x\n{}", row.repeat(1_100_000 / row.len()));
+        assert!(large.len() > 1024 * 1024);
+        for name in ["t.csv", "t.txt"] {
+            fs::write(dir.path().join(name), &large).unwrap();
+        }
+        let too_large = |result: &ScanResult| -> Vec<String> {
+            let mut files: Vec<String> = result
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == "scan.file_too_large")
+                .map(|f| f.file.clone())
+                .collect();
+            files.sort();
+            files
+        };
+        let plain = scan_path(dir.path(), ScanOptions::default()).unwrap();
+        assert_eq!(too_large(&plain), ["t.csv", "t.txt"]);
+        assert!(plain.tables.is_none());
+
+        let result = scan_path(dir.path(), table_opts()).unwrap();
+        assert_eq!(too_large(&result), ["t.txt"]);
+        let email = result.findings.iter().find(|f| f.rule_id == "pii.email");
+        assert_eq!(email.unwrap().table.engine, Some(Engine::Static));
+
+        // A smaller `[table]` value never lowers the regular limit.
+        fs::write(
+            dir.path().join("shk.toml"),
+            "[table]\nmax_file_size_bytes = 1048577\nfuture = 1\n",
+        )
+        .unwrap();
+        let result = scan_path(dir.path(), table_opts()).unwrap();
+        assert_eq!(too_large(&result), ["t.csv", "t.txt"]);
+        let tables = result.tables.as_ref().unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(
+            tables[0].not_classified.as_deref(),
+            Some("scan.file_too_large")
+        );
+        let messages: String = result.findings.iter().map(|f| f.message.as_str()).collect();
+        assert!(messages.contains("[table] max_file_size_bytes (1048577)"));
+        assert!(messages.contains("Unknown key `future` in [table]"));
+        fs::write(
+            dir.path().join("shk.toml"),
+            "[table]\nmax_file_size_bytes = 1\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("t.csv"), "氏名\n見本\n").unwrap();
+        let result = scan_path(dir.path(), table_opts()).unwrap();
+        assert_eq!(too_large(&result), ["t.txt"]);
+    }
+
+    #[test]
+    fn table_findings_follow_path_and_rule_allowlist_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("t.csv"), "氏名,住所\n\"見\"本,x\ny,z,1\n").unwrap();
+        let ids = |policy: &str| {
+            fs::write(dir.path().join("shk.toml"), policy).unwrap();
+            let result = scan_path(&dir.path().join("t.csv"), table_opts()).unwrap();
+            assert!(result.table_diagnostics.is_empty());
+            let ids: Vec<String> = result.findings.iter().map(|f| f.rule_id.clone()).collect();
+            (ids, result.suppressed)
+        };
+        let all = [
+            "pii.person_name",
+            "pii.address",
+            "table.ambiguous_structure",
+            "table.irregular_row",
+        ];
+        let (found, suppressed) = ids("");
+        assert_eq!(
+            (found.as_slice(), suppressed),
+            (&all.map(String::from)[..], 0)
+        );
+        let entry =
+            "[[allowlist]]\nrule_id = \"pii.person_name\"\npath = \"*.csv\"\nreason = \"r\"\n";
+        let (found, suppressed) = ids(entry);
+        assert_eq!(
+            (found.as_slice(), suppressed),
+            (&all.map(String::from)[1..], 1)
+        );
+        // A hash names a value, and a column has none.
+        let hash = suppression::compute_value_hmac("pii.person_name", "見本");
+        let (found, _) = ids(&format!("{entry}value_hash = \"{hash}\"\n"));
+        assert_eq!(found.len(), 4);
+    }
+
+    #[test]
+    fn table_scan_says_which_tables_it_could_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("broken.csv"), b"a,b\n\xff\xff,\n").unwrap();
+        fs::write(dir.path().join("binary.tsv"), b"a\0b").unwrap();
+        fs::write(dir.path().join("notes.txt"), "a,b").unwrap();
+        let mut tables = scan_path(dir.path(), table_opts()).unwrap().tables.unwrap();
+        tables.sort_by(|a, b| a.file.cmp(&b.file));
+        let reasons: Vec<_> = tables
+            .iter()
+            .map(|t| (t.file.as_str(), t.not_classified.as_deref()))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("binary.tsv", Some("scan.binary_skipped")),
+                ("broken.csv", Some("scan.non_utf8_lossy"))
+            ]
+        );
+    }
+
+    #[test]
+    fn table_scan_covers_staged_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_ok(root, &["init"]);
+        fs::write(root.join("t.csv"), "氏名\n見本\n").unwrap();
+        git_ok(root, &["add", "t.csv"]);
+        fs::write(root.join("t.csv"), "x\n1\n").unwrap();
+        let staged = ScanOptions {
+            staged: true,
+            ..table_opts()
+        };
+        let result = scan_path(root, staged).unwrap();
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "pii.person_name")
+        );
+        assert_eq!(result.tables.unwrap()[0].file, "t.csv");
     }
 }
