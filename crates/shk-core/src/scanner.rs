@@ -992,7 +992,7 @@ fn scan_bytes_with_display(
     if let Some(source) = cp932_source
         && let Ok(chunk) = &mut result
     {
-        add_secrets_hidden_by_cp932(chunk, scan_rel, &source, prepared, include_context)?;
+        add_findings_hidden_by_cp932(chunk, scan_rel, &source, &text, prepared, include_context)?;
     }
     if scan_rel != display_rel
         && let Ok(chunk) = &mut result
@@ -1006,29 +1006,53 @@ fn scan_bytes_with_display(
     result
 }
 
-/// A CP932 lead byte takes the next byte with it, so one stray byte in front
-/// of a key would turn the key's first letter into part of another character
-/// and hide it. Secrets are ASCII: look for them in the undecoded bytes too,
-/// and add those the decoded text did not show. PII is left out because the
-/// ASCII halves of CP932 characters would extend its matches.
-fn add_secrets_hidden_by_cp932(
+/// Adds findings that a stray byte in front of a match hid from the decoded
+/// text (see [`decode::reveal_swallowed_ascii`]). Only lines where a letter
+/// was swallowed count, so the rest of a table is never reported twice. PII is
+/// left out: ordinary Japanese text in front of it would extend its matches.
+fn add_findings_hidden_by_cp932(
     chunk: &mut ScanChunk,
     scan_rel: &str,
     source: &[u8],
+    decoded: &str,
     prepared: &PreparedScan<'_>,
     include_context: bool,
 ) -> Result<()> {
-    let mut raw = String::from_utf8_lossy(source).into_owned();
-    let raw_scan = scan_text_prepared(scan_rel, &raw, prepared, include_context);
-    raw.zeroize();
-    for finding in raw_scan?.findings {
-        let known = chunk
-            .findings
-            .iter()
-            .any(|f| f.rule_id == finding.rule_id && f.value_hash == finding.value_hash);
-        if finding.kind == "secret" && !known {
-            chunk.findings.push(finding);
+    let Some(mut view) = decode::reveal_swallowed_ascii(source, decoded) else {
+        return Ok(());
+    };
+    let scanned = scan_text_prepared(scan_rel, &view.text, prepared, include_context);
+    view.text.zeroize();
+    let known_values: HashSet<(String, Option<String>)> = chunk
+        .findings
+        .iter()
+        .map(|f| (f.rule_id.clone(), f.value_hash.clone()))
+        .collect();
+    let known_positions: HashSet<(String, usize, usize)> = chunk
+        .findings
+        .iter()
+        .map(|f| (f.rule_id.clone(), f.line, f.column))
+        .collect();
+    for mut finding in scanned?.findings {
+        let Some(columns) = view.revealed.get(&finding.line) else {
+            continue;
+        };
+        if finding.kind == "pii"
+            || known_values.contains(&(finding.rule_id.clone(), finding.value_hash.clone()))
+        {
+            continue;
         }
+        // Back to a column of the decoded text.
+        let on_revealed = columns.contains(&finding.column);
+        finding.column -= columns.iter().filter(|c| **c <= finding.column).count();
+        let known_at =
+            |column| known_positions.contains(&(finding.rule_id.clone(), finding.line, column));
+        // A match that starts on the revealed letter may be a known one,
+        // extended by the second half of the character in front of it.
+        if known_at(finding.column) || (on_revealed && known_at(finding.column + 1)) {
+            continue;
+        }
+        chunk.findings.push(finding);
     }
     Ok(())
 }
@@ -3462,6 +3486,64 @@ mod tests {
             .collect();
         lines.sort_unstable();
         assert_eq!(lines, [1, 2], "{:?}", res.findings);
+    }
+
+    #[test]
+    fn stray_lead_byte_does_not_hide_a_custom_term() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("shk.toml"),
+            "[rules]\ninternal_terms = true\n\n[[custom_rules]]\nid = \"internal.project\"\npattern = \"ProjectNebula\"\nseverity = \"high\"\nmessage = \"Internal project name\"\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("a.csv"), b"a,\x81ProjectNebula\n").unwrap();
+        let opts = ScanOptions {
+            policy_root: Some(root.path().to_path_buf()),
+            ..ScanOptions::default()
+        };
+        let res = scan_path(&root.path().join("a.csv"), opts).unwrap();
+        assert!(
+            has_rule(&res.findings, "internal.project"),
+            "{:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn cp932_secrets_next_to_japanese_text_are_reported_once() {
+        // not a real credential: synthetic detector fixture value only
+        let url = ["postgres", "://app:S3cretPassw0rd@db.internal/app"].concat();
+        // `ア` ends in the byte `A`, like a swallowed letter would.
+        let table = format!("接続,{url},本番環境\nアpassword=q8Zr2Lk9Xw4Tn7Vb,ア1\n");
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.csv"), &table).unwrap();
+        let utf8 = scan_path(root.path(), ScanOptions::default()).unwrap();
+        assert!(
+            has_rule(&utf8.findings, "secret.database_url"),
+            "{:?}",
+            utf8.findings
+        );
+        fs::write(root.path().join("a.csv"), cp932(&table)).unwrap();
+        let legacy = scan_path(root.path(), ScanOptions::default()).unwrap();
+        assert_eq!(
+            rule_positions(&legacy.findings),
+            rule_positions(&utf8.findings)
+        );
+    }
+
+    #[test]
+    fn damaged_utf8_table_keeps_its_japanese_findings() {
+        let root = tempfile::tempdir().unwrap();
+        let mut bytes = synthetic_japanese_table().into_bytes();
+        bytes.extend_from_slice(b"caf\xb0\n");
+        fs::write(root.path().join("a.csv"), bytes).unwrap();
+        let res = scan_path(root.path(), ScanOptions::default()).unwrap();
+        assert!(
+            has_rule(&res.findings, "pii.ja.address"),
+            "{:?}",
+            res.findings
+        );
+        assert!(has_rule(&res.findings, "scan.non_utf8_lossy"));
     }
 
     #[test]

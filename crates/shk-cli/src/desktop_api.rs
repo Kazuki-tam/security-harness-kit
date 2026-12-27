@@ -449,7 +449,7 @@ fn is_legacy_text_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            ["txt", "md", "json", "yaml", "yml", "csv", "tsv", "log"]
+            ["txt", "md", "json", "yaml", "yml", "csv", "log"]
                 .iter()
                 .any(|supported| ext.eq_ignore_ascii_case(supported))
         })

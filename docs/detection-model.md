@@ -293,7 +293,7 @@ Use `--include-binary` or `scan.include_binary = true` to opt into scanning bina
 
 ## Text Encodings
 
-`shk scan` reads UTF-8, and UTF-16 with a byte order mark. A `.csv` or `.tsv` file that is not valid UTF-8 is read as CP932 (Shift_JIS), the usual encoding of CSV files saved by Japanese spreadsheet software, when the whole file is valid in it. The scan then reports the info finding `scan.decoded_legacy_encoding`, because the encoding is a guess: a short EUC-JP file, for example, can also be valid CP932 and be read as the wrong characters. Secrets are also searched for in the undecoded bytes, so a stray byte in front of a key does not hide it. If the guess is wrong, convert the file to UTF-8 and scan again.
+`shk scan` reads UTF-8, and UTF-16 with a byte order mark. A `.csv` or `.tsv` file that is not valid UTF-8 is read as CP932 (Shift_JIS), the usual encoding of CSV files saved by Japanese spreadsheet software, when the whole file is valid in it and does not look like damaged UTF-8. The scan then reports the info finding `scan.decoded_legacy_encoding`, because the encoding is a guess: a short EUC-JP file, for example, can also be valid CP932 and be read as the wrong characters. A stray byte in front of a secret or a custom-rule term does not hide it. If the guess is wrong, convert the file to UTF-8 and scan again.
 
 Any other input is scanned with invalid bytes replaced and reported as `scan.non_utf8_lossy` (info), since values in it may be missed. AI hooks and `shk mask` do not use the CP932 fallback.
 
