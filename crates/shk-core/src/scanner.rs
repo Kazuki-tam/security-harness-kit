@@ -992,7 +992,7 @@ fn scan_bytes_with_display(
     if let Some(source) = cp932_source
         && let Ok(chunk) = &mut result
     {
-        keep_rules_hidden_by_cp932(chunk, scan_rel, &source, prepared, include_context)?;
+        add_matches_hidden_by_cp932(chunk, scan_rel, &source, &text, prepared, include_context)?;
     }
     if scan_rel != display_rel
         && let Ok(chunk) = &mut result
@@ -1008,28 +1008,39 @@ fn scan_bytes_with_display(
 
 /// In CP932 a stray byte in front of a value takes the value's first letter
 /// with it, which can hide a key or a term that is plain in the bytes. So that
-/// guessing the encoding never clears a file, a rule that matches the text
-/// read as broken UTF-8 but nothing in the decoded text is reported from the
-/// former. Rules that match both are not compared further: the same value can
-/// look different in the two readings. PII is left out, because half-read
-/// Japanese characters look like parts of it.
-fn keep_rules_hidden_by_cp932(
+/// guessing the encoding never clears a line, matches in the text read as
+/// broken UTF-8 are added when the same rule matches nothing on that line of
+/// the decoded text. Values are not compared, because one value can look
+/// different in the two readings. Built-in PII rules are left out: half-read
+/// Japanese characters look like parts of PII.
+fn add_matches_hidden_by_cp932(
     chunk: &mut ScanChunk,
     scan_rel: &str,
     source: &[u8],
+    decoded: &str,
     prepared: &PreparedScan<'_>,
     include_context: bool,
 ) -> Result<()> {
     let mut lossy = String::from_utf8_lossy(source).into_owned();
     let scanned = scan_text_prepared(scan_rel, &lossy, prepared, include_context);
     lossy.zeroize();
-    let decoded_rules: HashSet<String> = chunk.findings.iter().map(|f| f.rule_id.clone()).collect();
-    chunk.findings.extend(
-        scanned?
-            .findings
-            .into_iter()
-            .filter(|f| f.kind != "pii" && !decoded_rules.contains(&f.rule_id)),
-    );
+    let mut candidates = scanned?.findings;
+    candidates.retain(|f| !f.rule_id.starts_with("pii."));
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    // `chunk` lacks suppressed and repeated matches, which count as seen.
+    let mut seen: HashSet<(String, usize)> = HashSet::new();
+    for mut m in shk_rules::scan_content(decoded, scan_rel, &prepared.cfg) {
+        seen.insert((m.rule_id.to_string(), m.line));
+        m.matched_text.zeroize();
+    }
+    for mut m in custom_rules::scan_content(decoded, &prepared.custom) {
+        seen.insert((m.rule_id.clone(), m.line));
+        m.matched_text.zeroize();
+    }
+    candidates.retain(|f| !seen.contains(&(f.rule_id.clone(), f.line)));
+    chunk.findings.append(&mut candidates);
     Ok(())
 }
 
@@ -3448,12 +3459,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(
             root.path().join("shk.toml"),
-            "[rules]\ninternal_terms = true\n\n[[custom_rules]]\nid = \"internal.project\"\npattern = \"ProjectNebula\"\nseverity = \"high\"\nmessage = \"Internal project name\"\n",
+            "[rules]\ninternal_terms = true\n\n[[custom_rules]]\nid = \"internal.project\"\npattern = \"ProjectNebula\"\nseverity = \"high\"\nmessage = \"Internal project name\"\n\n[[custom_rules]]\nid = \"employee.id\"\nkind = \"pii\"\npattern = \"EMP-[0-9]{6}\"\nseverity = \"high\"\nmessage = \"Employee ID\"\n",
         )
         .unwrap();
         let mut bytes = b"a,\x81".to_vec();
         bytes.extend_from_slice(synthetic_openai_key().as_bytes());
-        bytes.extend_from_slice(b"\nb,\x81ProjectNebula\n");
+        bytes.extend_from_slice(b"\nb,\x81ProjectNebula\nc,\x81EMP-123456\n");
+        // The decoded text shows this second key, but not the first one.
+        bytes.extend_from_slice(format!("d,{}Z\n", synthetic_openai_key()).as_bytes());
         fs::write(root.path().join("a.csv"), &bytes).unwrap();
         let opts = ScanOptions {
             policy_root: Some(root.path().to_path_buf()),
@@ -3461,14 +3474,19 @@ mod tests {
         };
         let res = scan_path(&root.path().join("a.csv"), opts).unwrap();
         assert!(has_rule(&res.findings, "scan.decoded_legacy_encoding"));
-        for (rule, line) in [("secret.openai_api_key", 1), ("internal.project", 2)] {
-            let lines: Vec<usize> = res
+        for (rule, expected) in [
+            ("secret.openai_api_key", vec![1, 4]),
+            ("internal.project", vec![2]),
+            ("employee.id", vec![3]),
+        ] {
+            let mut lines: Vec<usize> = res
                 .findings
                 .iter()
                 .filter(|f| f.rule_id == rule)
                 .map(|f| f.line)
                 .collect();
-            assert_eq!(lines, [line], "{rule}: {:?}", res.findings);
+            lines.sort_unstable();
+            assert_eq!(lines, expected, "{rule}: {:?}", res.findings);
         }
     }
 
@@ -3491,6 +3509,29 @@ mod tests {
         assert_eq!(
             rule_positions(&legacy.findings),
             rule_positions(&utf8.findings)
+        );
+
+        // Allowlisting the reported value silences it.
+        let hash = legacy
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "secret.database_url")
+            .and_then(|f| f.value_hash.clone())
+            .unwrap();
+        fs::write(
+            root.path().join("shk.toml"),
+            format!("[[allowlist]]\nrule_id = \"secret.database_url\"\nvalue_hash = \"{hash}\"\nreason = \"test\"\n"),
+        )
+        .unwrap();
+        let opts = ScanOptions {
+            policy_root: Some(root.path().to_path_buf()),
+            ..ScanOptions::default()
+        };
+        let res = scan_path(&root.path().join("a.csv"), opts).unwrap();
+        assert!(
+            !has_rule(&res.findings, "secret.database_url"),
+            "{:?}",
+            res.findings
         );
     }
 

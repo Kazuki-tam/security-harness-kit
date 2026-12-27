@@ -90,20 +90,21 @@ pub fn is_delimited_text_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv"))
 }
 
-/// Whether invalid UTF-8 is more likely damaged UTF-8 (one broken or cut-off
-/// character) than CP932. Japanese UTF-8 can be valid CP932 by accident, which
-/// would turn the whole file into other characters. CP932 text contains the
-/// odd valid UTF-8 sequence too, so nearly all non-ASCII bytes must belong to
-/// one, and two-byte sequences do not count: half-width kana look like them.
+/// Whether invalid UTF-8 is more likely damaged UTF-8 (a broken or cut-off
+/// character, or a few rows in another encoding) than CP932. Japanese UTF-8
+/// can be valid CP932 by accident, which would turn the whole file into other
+/// characters. The reverse happens too, but seldom gives Japanese characters,
+/// so those have to make up at least half of the non-ASCII bytes.
 fn is_damaged_utf8(bytes: &[u8]) -> bool {
     let non_ascii = bytes.iter().filter(|b| !b.is_ascii()).count();
-    let in_sequences: usize = bytes
+    let japanese: usize = bytes
         .utf8_chunks()
         .flat_map(|chunk| chunk.valid().chars())
+        // Punctuation and kana, common kanji, full-width and half-width forms.
+        .filter(|c| matches!(c, '\u{3000}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}'))
         .map(char::len_utf8)
-        .filter(|len| *len > 2)
         .sum();
-    in_sequences * 10 >= non_ascii * 9
+    japanese * 2 >= non_ascii
 }
 
 /// Decodes `bytes` strictly: a byte order mark decides, then UTF-8, then CP932
@@ -244,9 +245,13 @@ mod tests {
                 .is_some()
         );
         assert_eq!(failed(&bytes, true).encoding, TextEncoding::Utf8);
+        // UTF-8 rows followed by a CP932 one.
+        let mut bytes = "氏名,住所\n見本,横浜市西区\n".as_bytes().to_vec();
+        bytes.extend_from_slice(&SHIFT_JIS.encode("田中,見本\n").0);
+        assert_eq!(failed(&bytes, true).encoding, TextEncoding::Utf8);
         // CP932 text with accidental UTF-8 sequences of two bytes (half-width
         // kana) and of three bytes (the surname) stays CP932.
-        for text in ["ﾃｱﾄｲﾅｳ ﾔﾏﾀﾞ", "齊藤,x\n齊藤,y\n"] {
+        for text in ["ﾃｱﾄｲﾅｳ ﾔﾏﾀﾞ", "齊藤,x\n齊藤,y\n", "渡邉美樹"] {
             let (bytes, _, _) = SHIFT_JIS.encode(text);
             assert_eq!(decoded(&bytes, true), (text.into(), TextEncoding::Cp932));
         }
