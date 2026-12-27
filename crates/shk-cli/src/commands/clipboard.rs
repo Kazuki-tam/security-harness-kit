@@ -82,7 +82,7 @@ fn scan_clipboard_output(
     text: &str,
     inv: &ClipboardScanInvocation,
 ) -> Result<ClipboardScanOutput> {
-    let res = scan_clipboard_text(root, text, inv.json, inv.fail_on)?;
+    let res = scan_clipboard_text(root, text, inv.fail_on)?;
     let stdout = if inv.json {
         format!(
             "{}\n",
@@ -131,14 +131,14 @@ fn mask_clipboard_output(
     Ok(ClipboardMaskOutput { stdout, masked })
 }
 
+/// Never asks for context lines, not even for a JSON report: cells copied from
+/// a spreadsheet arrive as plain lines, and nothing marks them as a table.
 fn scan_clipboard_text(
     root: &Path,
     text: &str,
-    json: bool,
     fail_on: Option<SeverityArg>,
 ) -> Result<ScanResult> {
     let opts = ScanOptions {
-        json,
         fail_on_override: fail_on.map(Severity::from),
         ..ScanOptions::default()
     };
@@ -270,7 +270,7 @@ mod tests {
     fn scan_clipboard_text_detects_secret_above_threshold() {
         let root = tempdir().expect("temp dir");
 
-        let res = scan_clipboard_text(root.path(), &synthetic_key_text(), false, None)
+        let res = scan_clipboard_text(root.path(), &synthetic_key_text(), None)
             .expect("clipboard text scan");
 
         assert!(
@@ -288,7 +288,7 @@ mod tests {
     fn scan_clipboard_text_passes_on_clean_text() {
         let root = tempdir().expect("temp dir");
 
-        let res = scan_clipboard_text(root.path(), "just a harmless note\n", false, None)
+        let res = scan_clipboard_text(root.path(), "just a harmless note\n", None)
             .expect("clipboard text scan");
 
         assert!(res.findings.is_empty(), "{:?}", res.findings);
@@ -331,6 +331,29 @@ mod tests {
         assert_eq!(json["scanned_paths"][0], CLIPBOARD_LABEL);
         assert_eq!(json["findings"][0]["redacted_value"], "[REDACTED]");
         assert!(!out.stdout.contains("abcdefghijklmnopqrstuvwxyz0123456789"));
+    }
+
+    #[test]
+    fn scan_clipboard_output_json_reports_no_neighboring_rows() {
+        let root = tempdir().expect("temp dir");
+        let inv = ClipboardScanInvocation {
+            json: true,
+            verbose: false,
+            fail_on: None,
+            color_enabled: false,
+        };
+        // not real personal data: synthetic detector fixture values only
+        let text = format!(
+            "NEIGHBOR-A\tnone\ton leave\nrow\tuser@{}\tx\nNEIGHBOR-B\tnone\ton leave\n",
+            "example.com"
+        );
+
+        let out = scan_clipboard_output(root.path(), &text, &inv).expect("clipboard scan output");
+
+        let json: serde_json::Value = serde_json::from_str(&out.stdout).expect("json output");
+        assert_eq!(json["findings"][0]["rule_id"], "pii.email");
+        assert_eq!(json["findings"][0]["line"], 2);
+        assert!(!out.stdout.contains("NEIGHBOR"), "{}", out.stdout);
     }
 
     #[test]
