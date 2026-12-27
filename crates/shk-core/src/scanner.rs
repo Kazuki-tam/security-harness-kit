@@ -1013,6 +1013,10 @@ fn scan_bytes_with_display(
 /// ASCII, and matches are added where the same rule matched nothing in the
 /// decoded text. Places are compared, not values, because half-read Japanese
 /// characters around a value can become part of it.
+///
+/// The second byte of an ordinary character can look like a letter too: `ト@`
+/// ends in `g@`. A match that starts on such a letter within Japanese text is
+/// therefore only added for secrets, which have distinctive beginnings.
 fn add_matches_hidden_by_cp932(
     chunk: &mut ScanChunk,
     scan_rel: &str,
@@ -1038,7 +1042,7 @@ fn add_matches_hidden_by_cp932(
         for m in match_ranges(decoded, scan_rel, prepared, decode::cp932_len) {
             decoded_ranges.entry(m.rule_id).or_default().push(m.bytes);
         }
-        let hidden: HashSet<(String, usize, usize)> = ascii_matches
+        let hidden: HashMap<(String, usize, usize), usize> = ascii_matches
             .into_iter()
             .filter(|m| {
                 // Matches of one rule do not overlap and are in order here.
@@ -1047,13 +1051,35 @@ fn add_matches_hidden_by_cp932(
                     ranges.get(next).is_some_and(|r| r.start < m.bytes.end)
                 })
             })
-            .map(|m| (m.rule_id, m.line, m.column))
+            .map(|m| ((m.rule_id, m.line, m.column), m.bytes.start))
             .collect();
-        candidates.retain(|f| hidden.contains(&(f.rule_id.clone(), f.line, f.column)));
+        let within_japanese =
+            second_bytes_within_japanese(decoded, &hidden.values().copied().collect());
+        candidates.retain(|f| {
+            hidden
+                .get(&(f.rule_id.clone(), f.line, f.column))
+                .is_some_and(|start| f.kind == "secret" || !within_japanese.contains(start))
+        });
         chunk.findings.append(&mut candidates);
     }
     ascii.zeroize();
     Ok(())
+}
+
+/// Those of `offsets`, in the CP932 bytes `decoded` was read from, that are the
+/// second byte of a character following another Japanese character.
+fn second_bytes_within_japanese(decoded: &str, offsets: &HashSet<usize>) -> HashSet<usize> {
+    let mut found = HashSet::new();
+    let (mut offset, mut previous) = (0, '\n');
+    for ch in decoded.chars() {
+        let len = decode::cp932_len(ch);
+        if len == 2 && !previous.is_ascii() && offsets.contains(&(offset + 1)) {
+            found.insert(offset + 1);
+        }
+        offset += len;
+        previous = ch;
+    }
+    found
 }
 
 struct MatchRange {
@@ -3603,6 +3629,28 @@ mod tests {
         let res = scan_path(&root.path().join("a.csv"), opts).unwrap();
         assert!(
             !has_rule(&res.findings, "secret.database_url"),
+            "{:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn ascii_next_to_kana_is_not_extended_in_cp932_tables() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("shk.toml"),
+            "[rules]\ninternal_terms = true\n\n[[custom_rules]]\nid = \"internal.code\"\npattern = \"[a-z][0-9]{6}\"\nseverity = \"high\"\nmessage = \"Internal code\"\n",
+        )
+        .unwrap();
+        let table = format!("サポート@{},コード123456\n", "example.co.jp");
+        fs::write(root.path().join("a.csv"), cp932(&table)).unwrap();
+        let opts = ScanOptions {
+            policy_root: Some(root.path().to_path_buf()),
+            ..ScanOptions::default()
+        };
+        let res = scan_path(&root.path().join("a.csv"), opts).unwrap();
+        assert!(
+            rule_positions(&res.findings).is_empty(),
             "{:?}",
             res.findings
         );

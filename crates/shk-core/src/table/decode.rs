@@ -93,8 +93,8 @@ pub fn is_delimited_text_path(path: &Path) -> bool {
 /// Whether invalid UTF-8 is more likely damaged UTF-8 (a broken or cut-off
 /// character, or a few rows in another encoding) than CP932. Japanese UTF-8
 /// can be valid CP932 by accident, which would turn the whole file into other
-/// characters. The reverse happens too, but seldom gives Japanese characters,
-/// so those have to make up at least half of the non-ASCII bytes.
+/// characters. The reverse happens too, for a character here and there (`邉`),
+/// so Japanese characters have to make up 80% of the non-ASCII bytes.
 fn is_damaged_utf8(bytes: &[u8]) -> bool {
     let non_ascii = bytes.iter().filter(|b| !b.is_ascii()).count();
     let japanese: usize = bytes
@@ -104,7 +104,7 @@ fn is_damaged_utf8(bytes: &[u8]) -> bool {
         .filter(|c| matches!(c, '\u{3000}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}'))
         .map(char::len_utf8)
         .sum();
-    japanese * 2 >= non_ascii
+    japanese * 5 >= non_ascii * 4
 }
 
 /// The number of CP932 bytes `ch` was decoded from.
@@ -274,7 +274,13 @@ mod tests {
         assert_eq!(failed(&bytes, true).encoding, TextEncoding::Utf8);
         // CP932 text with accidental UTF-8 sequences of two bytes (half-width
         // kana) and of three bytes (the surname) stays CP932.
-        for text in ["ﾃｱﾄｲﾅｳ ﾔﾏﾀﾞ", "齊藤,x\n齊藤,y\n", "渡邉美樹"] {
+        for text in [
+            "ﾃｱﾄｲﾅｳ ﾔﾏﾀﾞ",
+            "齊藤,x\n齊藤,y\n",
+            "渡邉太郎,1\n",
+            "渡邉誠",
+            "邉誠",
+        ] {
             let (bytes, _, _) = SHIFT_JIS.encode(text);
             assert_eq!(decoded(&bytes, true), (text.into(), TextEncoding::Cp932));
         }
