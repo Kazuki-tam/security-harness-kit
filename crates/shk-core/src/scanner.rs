@@ -1007,16 +1007,12 @@ fn scan_bytes_with_display(
     result
 }
 
-/// In CP932 a stray byte in front of a value takes the value's first letter
-/// with it, which can hide a key or a term that is plain in the bytes. So that
-/// guessing the encoding never hides a match, the bytes are also scanned as
-/// ASCII, and matches are added where the same rule matched nothing in the
-/// decoded text. Places are compared, not values, because half-read Japanese
-/// characters around a value can become part of it.
-///
-/// The second byte of an ordinary character can look like a letter too: `ト@`
-/// ends in `g@`. A match that starts on such a letter within Japanese text is
-/// therefore only added for secrets, which have distinctive beginnings.
+/// Adds the matches that only the text read as broken UTF-8 shows, so that
+/// guessing CP932 never loses one. A stray byte in front of a key takes the
+/// key's first letter with it, and the file may use another encoding after
+/// all. Places are compared, not values, because half-read Japanese characters
+/// around a value can become part of it. The price is a rare match made of
+/// such a half (`ト@` ends in the bytes `g@`), as in any file read this way.
 fn add_matches_hidden_by_cp932(
     chunk: &mut ScanChunk,
     scan_rel: &str,
@@ -1025,24 +1021,24 @@ fn add_matches_hidden_by_cp932(
     prepared: &PreparedScan<'_>,
     include_context: bool,
 ) -> Result<()> {
-    let mut ascii = decode::ascii_view(source);
-    let scanned = scan_text_prepared(scan_rel, &ascii, prepared, include_context);
+    let mut view = decode::utf8_view(source);
+    let scanned = scan_text_prepared(scan_rel, &view, prepared, include_context);
     let mut candidates = match scanned {
         Ok(scanned) => scanned.findings,
         Err(err) => {
-            ascii.zeroize();
+            view.zeroize();
             return Err(err);
         }
     };
     if !candidates.is_empty() {
         // Matches from before suppression and deduplication: an allowlisted
         // value is not hidden.
-        let ascii_matches = match_ranges(&ascii, scan_rel, prepared, |_| 1);
+        let view_matches = match_ranges(&view, scan_rel, prepared, decode::utf8_view_len);
         let mut decoded_ranges: HashMap<String, Vec<Range<usize>>> = HashMap::new();
         for m in match_ranges(decoded, scan_rel, prepared, decode::cp932_len) {
             decoded_ranges.entry(m.rule_id).or_default().push(m.bytes);
         }
-        let hidden: HashMap<(String, usize, usize), usize> = ascii_matches
+        let hidden: HashSet<(String, usize, usize)> = view_matches
             .into_iter()
             .filter(|m| {
                 // Matches of one rule do not overlap and are in order here.
@@ -1051,35 +1047,13 @@ fn add_matches_hidden_by_cp932(
                     ranges.get(next).is_some_and(|r| r.start < m.bytes.end)
                 })
             })
-            .map(|m| ((m.rule_id, m.line, m.column), m.bytes.start))
+            .map(|m| (m.rule_id, m.line, m.column))
             .collect();
-        let within_japanese =
-            second_bytes_within_japanese(decoded, &hidden.values().copied().collect());
-        candidates.retain(|f| {
-            hidden
-                .get(&(f.rule_id.clone(), f.line, f.column))
-                .is_some_and(|start| f.kind == "secret" || !within_japanese.contains(start))
-        });
+        candidates.retain(|f| hidden.contains(&(f.rule_id.clone(), f.line, f.column)));
         chunk.findings.append(&mut candidates);
     }
-    ascii.zeroize();
+    view.zeroize();
     Ok(())
-}
-
-/// Those of `offsets`, in the CP932 bytes `decoded` was read from, that are the
-/// second byte of a character following another Japanese character.
-fn second_bytes_within_japanese(decoded: &str, offsets: &HashSet<usize>) -> HashSet<usize> {
-    let mut found = HashSet::new();
-    let (mut offset, mut previous) = (0, '\n');
-    for ch in decoded.chars() {
-        let len = decode::cp932_len(ch);
-        if len == 2 && !previous.is_ascii() && offsets.contains(&(offset + 1)) {
-            found.insert(offset + 1);
-        }
-        offset += len;
-        previous = ch;
-    }
-    found
 }
 
 struct MatchRange {
@@ -3635,25 +3609,27 @@ mod tests {
     }
 
     #[test]
-    fn ascii_next_to_kana_is_not_extended_in_cp932_tables() {
+    fn wrong_cp932_guess_keeps_the_matches_of_the_old_reading() {
         let root = tempfile::tempdir().unwrap();
         fs::write(
             root.path().join("shk.toml"),
-            "[rules]\ninternal_terms = true\n\n[[custom_rules]]\nid = \"internal.code\"\npattern = \"[a-z][0-9]{6}\"\nseverity = \"high\"\nmessage = \"Internal code\"\n",
+            "[rules]\ninternal_terms = true\n\n[[custom_rules]]\nid = \"internal.project\"\npattern = \"Projet Nébuleuse\"\nseverity = \"high\"\nmessage = \"Project\"\n\n[[custom_rules]]\nid = \"internal.employee\"\npattern = \"EMP-[0-9]{6}\"\nseverity = \"high\"\nmessage = \"Employee\"\n",
         )
         .unwrap();
-        let table = format!("サポート@{},コード123456\n", "example.co.jp");
-        fs::write(root.path().join("a.csv"), cp932(&table)).unwrap();
-        let opts = ScanOptions {
+        let opts = || ScanOptions {
             policy_root: Some(root.path().to_path_buf()),
             ..ScanOptions::default()
         };
-        let res = scan_path(&root.path().join("a.csv"), opts).unwrap();
-        assert!(
-            rule_positions(&res.findings).is_empty(),
-            "{:?}",
-            res.findings
-        );
+        // UTF-8 with one Latin-1 byte, and GBK (`电` ends in a lead byte).
+        let mut french = "nom,note\nProjet Nébuleuse,ok\n".as_bytes().to_vec();
+        french.extend_from_slice(b"temp,20\xb0\n");
+        let chinese = b"\xb5\xe7EMP-123456\n".to_vec();
+        for (bytes, rule) in [(french, "internal.project"), (chinese, "internal.employee")] {
+            fs::write(root.path().join("a.csv"), bytes).unwrap();
+            let res = scan_path(&root.path().join("a.csv"), opts()).unwrap();
+            assert!(has_rule(&res.findings, "scan.decoded_legacy_encoding"));
+            assert!(has_rule(&res.findings, rule), "{:?}", res.findings);
+        }
     }
 
     #[test]

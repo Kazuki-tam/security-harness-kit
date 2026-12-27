@@ -1243,15 +1243,25 @@ fn us_phone_overlaps_japanese_phone(
         return false;
     };
     let start = matched.start() + exchange;
+    // Only the number itself is searched, so the time does not depend on what
+    // follows. The longest one has 14 digits and 2 hyphens.
+    let number_len = content[start..]
+        .bytes()
+        .take(17)
+        .take_while(|b| b.is_ascii_digit() || *b == b'-')
+        .count();
     rule_applies(rule, cfg)
-        && rule.re.find(&content[start..]).is_some_and(|m| {
-            m.start() == 0 && {
-                let end = start + m.end();
-                end > matched.end()
-                    && rule.validator.is_none_or(|validate| validate(m.as_str()))
-                    && !japanese_phone_embedded_in_numeric_chain(content, start, end)
-            }
-        })
+        && rule
+            .re
+            .find(&content[start..start + number_len])
+            .is_some_and(|m| {
+                m.start() == 0 && {
+                    let end = start + m.end();
+                    end > matched.end()
+                        && rule.validator.is_none_or(|validate| validate(m.as_str()))
+                        && !japanese_phone_embedded_in_numeric_chain(content, start, end)
+                }
+            })
 }
 
 fn japanese_postal_code_valid(candidate: &str) -> bool {

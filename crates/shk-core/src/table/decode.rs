@@ -115,19 +115,32 @@ pub fn cp932_len(ch: char) -> usize {
     }
 }
 
-/// The ASCII bytes of `source`, with a replacement character for every other
-/// byte, so characters and bytes have the same positions.
-pub fn ascii_view(source: &[u8]) -> String {
+/// `source` read as UTF-8, with one replacement character for every byte that
+/// is not part of a valid character, so places can be mapped back to bytes.
+pub fn utf8_view(source: &[u8]) -> String {
     // Reserved in full: growing would leave copies of the text behind.
     let mut view = String::with_capacity(source.len() * char::REPLACEMENT_CHARACTER.len_utf8());
-    view.extend(source.iter().map(|b| {
-        if b.is_ascii() {
-            char::from(*b)
-        } else {
-            char::REPLACEMENT_CHARACTER
+    for chunk in source.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            // A replacement character of the file itself has several bytes.
+            let count = if ch == char::REPLACEMENT_CHARACTER {
+                ch.len_utf8()
+            } else {
+                1
+            };
+            view.extend(std::iter::repeat_n(ch, count));
         }
-    }));
+        view.extend(chunk.invalid().iter().map(|_| char::REPLACEMENT_CHARACTER));
+    }
     view
+}
+
+/// The number of bytes `ch` stands for in a [`utf8_view`].
+pub fn utf8_view_len(ch: char) -> usize {
+    match ch {
+        char::REPLACEMENT_CHARACTER => 1,
+        _ => ch.len_utf8(),
+    }
 }
 
 /// Decodes `bytes` strictly: a byte order mark decides, then UTF-8, then CP932
@@ -305,8 +318,14 @@ mod tests {
     }
 
     #[test]
-    fn ascii_view_keeps_byte_positions() {
-        assert_eq!(ascii_view(b"a\x83\x41\xb1\n"), "a\u{fffd}A\u{fffd}\n");
+    fn utf8_view_maps_back_to_bytes() {
+        let source = b"a\x83\x41\xc3\xa9\xe3\x81\n\xef\xbf\xbd";
+        let view = utf8_view(source);
+        assert_eq!(
+            view,
+            "a\u{fffd}Aé\u{fffd}\u{fffd}\n\u{fffd}\u{fffd}\u{fffd}"
+        );
+        assert_eq!(view.chars().map(utf8_view_len).sum::<usize>(), source.len());
     }
 
     #[test]
