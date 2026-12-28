@@ -23,7 +23,7 @@ pub struct Finding {
     pub context_before: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub context_after: Vec<String>,
-    /// Cells, for findings in delimited text.
+    /// Cells, for findings in delimited text and workbooks.
     #[serde(flatten)]
     pub table: TableDetails,
 }
@@ -441,6 +441,7 @@ impl Serialize for ReportFinding<'_> {
             + usize::from(table.location_count.is_some())
             + usize::from(!table.additional_locations.is_empty())
             + usize::from(table.locations_truncated)
+            + usize::from(table.unreferenced)
             + usize::from(table.engine.is_some())
             + usize::from(table.classified_by.is_some());
         let mut state = serializer.serialize_struct("Finding", len)?;
@@ -473,6 +474,9 @@ impl Serialize for ReportFinding<'_> {
         }
         if table.locations_truncated {
             state.serialize_field("locations_truncated", &true)?;
+        }
+        if table.unreferenced {
+            state.serialize_field("unreferenced", &true)?;
         }
         if let Some(engine) = &table.engine {
             state.serialize_field("engine", engine)?;

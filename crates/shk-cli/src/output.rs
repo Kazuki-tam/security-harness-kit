@@ -2,7 +2,7 @@ use shk_core::finding::Finding;
 use shk_core::policy::Severity;
 use shk_core::table::analyze::{ColumnReport, HeaderKind, TableReport};
 use shk_core::table::classify::ColumnCategory;
-use shk_core::table::location::{Location, TableDiagnostic};
+use shk_core::table::location::{CellPart, Location, TableDiagnostic};
 
 pub fn format_human_findings(
     findings: &[Finding],
@@ -48,17 +48,53 @@ pub fn format_human_findings(
     s
 }
 
-/// ` (E12)`, or ` (E12, +3 more)` for a value that occurs four times.
+/// ` (E12)`, or ` (E12, +3 more)` for a value that occurs four times. In a
+/// workbook, ` (sheet 2, E12)`.
 fn format_cell(f: &Finding) -> String {
-    let location = match &f.table.location {
-        Some(Location::Cell(location)) => location,
-        Some(Location::Column { letters, .. }) => return format!(" (column {letters})"),
+    let mut words = Vec::new();
+    let (sheet_index, hidden) = match &f.table.location {
+        Some(Location::Cell(cell)) => (cell.sheet_index, cell.hidden),
+        Some(Location::Column {
+            sheet_index,
+            hidden,
+            ..
+        }) => (*sheet_index, *hidden),
+        None if f.table.unreferenced => return " (in no cell)".into(),
         None => return String::new(),
     };
-    match f.table.location_count.unwrap_or(1) - 1 {
-        0 => format!(" ({})", location.cell),
-        more => format!(" ({}, +{more} more)", location.cell),
+    words.extend(sheet_index.map(|number| format!("sheet {number}")));
+    match &f.table.location {
+        Some(Location::Cell(cell)) => {
+            words.push(cell.cell.clone());
+            match cell.part {
+                Some(CellPart::Formula) => words.push("formula".into()),
+                Some(CellPart::Phonetic) => words.push("phonetic guide".into()),
+                Some(CellPart::Value) | None => {}
+            }
+        }
+        Some(Location::Column { letters, .. }) => words.push(format!("column {letters}")),
+        None => {}
     }
+    if hidden {
+        words.push("hidden".into());
+    }
+    let more = f.table.location_count.unwrap_or(1).saturating_sub(1);
+    if more > 0 {
+        words.push(format!("+{more} more"));
+    }
+    format!(" ({})", words.join(", "))
+}
+
+/// The file of a table and, in a workbook, the sheet.
+fn format_table_name(table: &TableReport) -> String {
+    let mut name = table.file.clone();
+    if let Some(number) = table.sheet_index {
+        name.push_str(&format!(", sheet {number}"));
+    }
+    if table.hidden {
+        name.push_str(" (hidden)");
+    }
+    name
 }
 
 /// Column letters listed per line of [`format_tables`].
@@ -68,7 +104,11 @@ const MAX_LISTED_COLUMNS: usize = 20;
 /// columns themselves are findings.
 pub fn format_tables(tables: &[TableReport], scanned_paths: &[String]) -> String {
     let mut s = String::new();
-    for table in tables.iter().filter(|t| t.not_classified.is_none()) {
+    let is_empty_sheet = |t: &TableReport| t.sheet_index.is_some() && t.columns_total == 0;
+    for table in tables
+        .iter()
+        .filter(|t| t.not_classified.is_none() && !is_empty_sheet(t))
+    {
         let header = match table.header {
             Some(HeaderKind::Confirmed) => "with a header",
             Some(HeaderKind::Assumed) => "first row taken as a header",
@@ -76,7 +116,9 @@ pub fn format_tables(tables: &[TableReport], scanned_paths: &[String]) -> String
         };
         s.push_str(&format!(
             "Table {}: {} records, {} columns, {header}\n",
-            table.file, table.records, table.columns_total
+            format_table_name(table),
+            table.records,
+            table.columns_total
         ));
         let mut list = |label: &str, wanted: &dyn Fn(&ColumnReport) -> bool| {
             let letters: Vec<&str> = table
@@ -108,23 +150,31 @@ pub fn format_tables(tables: &[TableReport], scanned_paths: &[String]) -> String
     }
     for table in tables {
         if let Some(reason) = &table.not_classified {
-            s.push_str(&format!("Columns not checked: {} ({reason})\n", table.file));
+            s.push_str(&format!(
+                "Columns not checked: {} ({reason})\n",
+                format_table_name(table)
+            ));
         }
+    }
+    if tables.iter().any(|t| t.sheet_index.is_some()) {
+        s.push_str("Not read in Excel files: comments, shapes and text boxes, sheet names\n");
     }
     let workbooks = scanned_paths
         .iter()
         .filter(|path| {
             let path = path.to_ascii_lowercase();
-            path.ends_with(".xlsx") || path.ends_with(".xlsm")
+            [".xls", ".xlsm", ".xlsb"]
+                .iter()
+                .any(|ext| path.ends_with(ext))
         })
         .count();
     if workbooks > 0 {
         s.push_str(&format!(
-            "Columns not checked: {workbooks} Excel file(s); --table reads CSV and TSV only\n"
+            "Columns not checked: {workbooks} Excel file(s) in another format; --table reads .xlsx only\n"
         ));
     }
     if tables.is_empty() {
-        s.push_str("--table found no CSV or TSV files.\n");
+        s.push_str("--table found no CSV, TSV or .xlsx files.\n");
     }
     s.push('\n');
     s
@@ -315,6 +365,39 @@ mod tests {
         assert!(line(&f).contains("demo.txt:7 (E12)    demo"));
         f.table.location_count = Some(4);
         assert!(line(&f).contains("demo.txt:7 (E12, +3 more)    demo"));
+
+        f.table = serde_json::from_str(
+            r#"{"location": {"type": "cell", "cell": "E12", "row": 12, "column": 5,
+                "sheet_index": 2, "part": "formula", "hidden": true}, "location_count": 2}"#,
+        )
+        .unwrap();
+        assert!(line(&f).contains("(sheet 2, E12, formula, hidden, +1 more)"));
+        f.table = serde_json::from_str(r#"{"location_count": 1, "unreferenced": true}"#).unwrap();
+        assert!(line(&f).contains("demo.txt:7 (in no cell)    demo"));
+    }
+
+    #[test]
+    fn sheets_are_listed_by_number() {
+        let tables: Vec<TableReport> = serde_json::from_str(
+            r#"[
+                {"file": "b.xlsx", "sheet_index": 1, "header": "none", "records": 0,
+                 "columns_total": 0, "columns": []},
+                {"file": "b.xlsx", "sheet_index": 2, "hidden": true, "header": "confirmed",
+                 "records": 3, "columns_total": 1, "columns": [{"column": 4, "letters": "D"}]},
+                {"file": "b.xlsx", "sheet_index": 3, "not_classified": "table.ambiguous_structure",
+                 "records": 0, "columns_total": 0, "columns": []}
+            ]"#,
+        )
+        .unwrap();
+        let out = format_tables(&tables, &["b.xlsx".into(), "old.XLS".into()]);
+        assert_eq!(
+            out,
+            "Table b.xlsx, sheet 2 (hidden): 3 records, 1 columns, with a header\n  \
+             Unknown, check by eye or name them in [table.columns]: D\n\
+             Columns not checked: b.xlsx, sheet 3 (table.ambiguous_structure)\n\
+             Not read in Excel files: comments, shapes and text boxes, sheet names\n\
+             Columns not checked: 1 Excel file(s) in another format; --table reads .xlsx only\n\n"
+        );
     }
 
     #[test]

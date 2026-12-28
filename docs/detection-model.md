@@ -355,7 +355,7 @@ Example report:
 
 JSON scans include redacted surrounding context when context lines are available. CSV, TSV, Excel, Word, PowerPoint, PDF, and clipboard findings never include it, because the neighboring lines can be other records whose contents may not match any rule. Files are recognized by an extension anywhere in the file name (`.csv`, `.tsv`, `.tab`, `.psv`, `.xlsx`, `.xlsm`, `.xls`, `.docx`, `.pptx`, `.pdf`), so copies such as `rows.csv.bak` are covered. Other record data still gets context lines, such as a table saved as `.txt`, HTML, or RTF, JSON Lines, or a SQL dump. Empty context fields are omitted from the serialized report, and a `policy_path` field is added when a `shk.toml` was resolved. Repeated findings with the same rule and value in a single scanned file are emitted once and counted in `deduplicated`.
 
-### Cells In CSV And TSV Files
+### Cells In Tables
 
 In a `.csv` or `.tsv` file, a finding also says which cell of the table it is in, as a spreadsheet shows it (`customers.csv:12 (E10)` in human-readable output):
 
@@ -374,9 +374,24 @@ In a `.csv` or `.tsv` file, a finding also says which cell of the table it is in
 - `location_count` is how often the value occurs, and `additional_locations` lists the other cells (up to 1,000; `locations_truncated` is `true` beyond that).
 - `location` is missing when no occurrence lies in a single certain cell: a match can span cells, and stray or unclosed quotes can make it uncertain where cells end. Occurrences without a certain cell still count in `location_count`.
 - With `shk scan --table`, `record` is the number of the row without the header and blank lines, and a finding about a whole column has the location `{ "type": "column", "column": 4, "letters": "D" }`.
-- Findings outside `.csv` and `.tsv` files, in files that had to be read with invalid bytes replaced, and in AI hook scans have none of these fields.
+- Findings outside `.csv`, `.tsv`, and `.xlsx` files, in files that had to be read with invalid bytes replaced, and in AI hook scans have none of these fields.
 
-`table_diagnostics` lists what limits the positions: `table.ambiguous_structure` (low) for lines whose cells are uncertain, and `table.irregular_row` (info) for rows with another number of fields than the first. They are not findings, are not counted in `summary`, and never change the exit code. Human-readable output shows them with `--verbose`. With `--table` they are findings instead.
+In an `.xlsx` file, `file`, `line`, and `column` still name the part of the workbook and the place in its extracted text. The location is the cell that shows the value (`book.xlsx:xl/sharedStrings.xml:13 (sheet 1, D5, +2 more)`):
+
+```json
+"location": {
+  "type": "cell", "cell": "D5", "row": 5, "column": 4,
+  "sheet_index": 1, "part": "value", "hidden": true
+}
+```
+
+- `sheet_index` counts the sheets of the workbook from 1, hidden ones included. Sheet names are not reported. `hidden` is given when the sheet, the row, or the column is hidden.
+- `part` is `value` (also the saved result of a formula), `formula`, or `phonetic` (the reading of Japanese text).
+- Excel stores a text once and lets any number of cells show it. All of them are locations, in the order of sheet, row, and column, and count in `location_count`. At most 100,000 additional locations are listed per part of the workbook.
+- `unreferenced` is `true` when no cell shows the text any more. It is still in the file.
+- `location` is missing for text outside cells, such as page headers, for matches across cells, and in sheets that contradict themselves, for example with an index that points at no text.
+
+`table_diagnostics` lists what limits the positions: `table.ambiguous_structure` (low) for lines or worksheets whose cells are uncertain, and `table.irregular_row` (info) for rows with another number of fields than the first. They are not findings, are not counted in `summary`, and never change the exit code. Human-readable output shows them with `--verbose`. With `--table` they are findings instead.
 
 When `--with-value-hash` is passed, each content finding also includes `value_hash`, which is `HMAC-SHA256(raw_value, rule_id)` formatted as `sha256-hmac:<hex>`. It supports value-specific `[[allowlist]]` entries and `shk allowlist suggest --value-hash` without printing raw matched values.
 

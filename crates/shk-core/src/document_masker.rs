@@ -2,6 +2,8 @@ use crate::finding::Finding;
 use crate::fs_atomic::persist_named_temp_file;
 use crate::masker;
 use crate::policy::Policy;
+use crate::table::workbook::{CellTracker, PartMap, WorkbookSheet};
+use crate::table::xlsx::workbook_sheets;
 use anyhow::{Context, Result, bail};
 use quick_xml::escape::unescape;
 use quick_xml::events::{BytesCData, BytesRef, BytesText, Event};
@@ -46,13 +48,28 @@ pub struct DocumentMaskResult {
 pub struct DocumentTextEntry {
     pub entry_path: String,
     pub text: String,
+    /// The cells the text comes from, for the parts of a workbook.
+    pub(crate) map: Option<PartMap>,
+}
+
+/// The text of a document, by part.
+pub(crate) struct DocumentText {
+    pub(crate) entries: Vec<DocumentTextEntry>,
+    pub(crate) workbook: Option<WorkbookText>,
+}
+
+/// What [`DocumentText`] knows about an Excel workbook.
+pub(crate) struct WorkbookText {
+    /// `None` when the workbook's list of sheets could not be read.
+    pub(crate) sheets: Option<Vec<WorkbookSheet>>,
 }
 
 impl DocumentTextEntry {
-    fn new(entry_path: impl Into<String>, text: String) -> Self {
+    fn new(entry_path: impl Into<String>, text: String, map: Option<PartMap>) -> Self {
         Self {
             entry_path: entry_path.into(),
             text,
+            map,
         }
     }
 }
@@ -83,6 +100,8 @@ struct OoxmlFormat {
     /// Text parts found by reading the document rather than by name; see
     /// `discover_text_parts`.
     discovered_parts: BTreeSet<String>,
+    /// The sheets of a workbook, if it lists them.
+    sheets: Option<Vec<WorkbookSheet>>,
 }
 
 impl OoxmlFormat {
@@ -93,6 +112,7 @@ impl OoxmlFormat {
             should_mask_entry: is_docx_mask_target,
             text_group: TextGroupKind::Docx,
             discovered_parts: BTreeSet::new(),
+            sheets: None,
         }
     }
 
@@ -103,6 +123,7 @@ impl OoxmlFormat {
             should_mask_entry: is_xlsx_mask_target,
             text_group: TextGroupKind::Xlsx,
             discovered_parts: BTreeSet::new(),
+            sheets: None,
         }
     }
 
@@ -113,6 +134,7 @@ impl OoxmlFormat {
             should_mask_entry: is_pptx_mask_target,
             text_group: TextGroupKind::Pptx,
             discovered_parts: BTreeSet::new(),
+            sheets: None,
         }
     }
 
@@ -158,8 +180,15 @@ impl OoxmlFormat {
         ) else {
             return Ok(());
         };
-        if let Ok(parts) = crate::pseudonymize::worksheet_parts(&workbook, &rels) {
-            self.discovered_parts = parts;
+        if let Ok(mut sheets) = workbook_sheets(&workbook, &rels) {
+            self.discovered_parts = sheets.iter().filter_map(|s| s.part.clone()).collect();
+            for sheet in &mut sheets {
+                sheet.part = sheet
+                    .part
+                    .take()
+                    .filter(|part| archive.by_name(part).is_ok());
+            }
+            self.sheets = Some(sheets);
         }
         Ok(())
     }
@@ -287,6 +316,14 @@ pub fn extract_ooxml_text_entries(
     bytes: &[u8],
     max_file_size_bytes: u64,
 ) -> Result<Option<Vec<DocumentTextEntry>>> {
+    Ok(extract_ooxml_text(scan_rel, bytes, max_file_size_bytes)?.map(|text| text.entries))
+}
+
+fn extract_ooxml_text(
+    scan_rel: &str,
+    bytes: &[u8],
+    max_file_size_bytes: u64,
+) -> Result<Option<DocumentText>> {
     let Some(mut format) = OoxmlFormat::from_path(scan_rel) else {
         return Ok(None);
     };
@@ -325,14 +362,17 @@ pub fn extract_ooxml_text_entries(
         let text_result = extract_xml_text(&entry_bytes, format.text_group)
             .with_context(|| format!("extract XML text from {name}"));
         entry_bytes.zeroize();
-        let mut text = text_result?;
+        let (text, map) = text_result?;
         if text.is_empty() {
             continue;
         }
-        entries.push(DocumentTextEntry::new(name, std::mem::take(&mut text)));
+        entries.push(DocumentTextEntry::new(name, text, map));
     }
 
-    Ok(Some(entries))
+    let workbook = matches!(format.text_group, TextGroupKind::Xlsx).then_some(WorkbookText {
+        sheets: format.sheets,
+    });
+    Ok(Some(DocumentText { entries, workbook }))
 }
 
 pub fn extract_document_text_entries(
@@ -340,11 +380,22 @@ pub fn extract_document_text_entries(
     bytes: &[u8],
     max_file_size_bytes: u64,
 ) -> Result<Option<Vec<DocumentTextEntry>>> {
-    if let Some(entries) = extract_ooxml_text_entries(scan_rel, bytes, max_file_size_bytes)? {
-        return Ok(Some(entries));
+    Ok(extract_document_text(scan_rel, bytes, max_file_size_bytes)?.map(|text| text.entries))
+}
+
+pub(crate) fn extract_document_text(
+    scan_rel: &str,
+    bytes: &[u8],
+    max_file_size_bytes: u64,
+) -> Result<Option<DocumentText>> {
+    if let Some(text) = extract_ooxml_text(scan_rel, bytes, max_file_size_bytes)? {
+        return Ok(Some(text));
     }
     if is_pdf_path(scan_rel) {
-        return extract_pdf_text_entry(bytes).map(Some);
+        return Ok(Some(DocumentText {
+            entries: extract_pdf_text_entry(bytes)?,
+            workbook: None,
+        }));
     }
     Ok(None)
 }
@@ -426,7 +477,7 @@ fn extract_pdf_text_entry(bytes: &[u8]) -> Result<Vec<DocumentTextEntry>> {
         text.zeroize();
         return Ok(Vec::new());
     }
-    Ok(vec![DocumentTextEntry::new("", text)])
+    Ok(vec![DocumentTextEntry::new("", text, None)])
 }
 
 fn is_docx_mask_target(name: &str) -> bool {
@@ -867,7 +918,9 @@ fn mask_xml_text(
     Ok((writer.into_inner(), findings))
 }
 
-fn extract_xml_text(xml: &[u8], text_group: TextGroupKind) -> Result<String> {
+/// The text of a part and, in a workbook, the cells it comes from.
+fn extract_xml_text(xml: &[u8], text_group: TextGroupKind) -> Result<(String, Option<PartMap>)> {
+    let mut tracker = matches!(text_group, TextGroupKind::Xlsx).then(CellTracker::new);
     let mut reader = Reader::from_reader(Cursor::new(xml));
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
@@ -879,6 +932,9 @@ fn extract_xml_text(xml: &[u8], text_group: TextGroupKind) -> Result<String> {
         match reader.read_event_into(&mut buf).context("read XML event")? {
             Event::Eof => break,
             Event::Start(start) => {
+                if let Some(tracker) = &mut tracker {
+                    tracker.open(&start, false);
+                }
                 if let Some(depth) = group_depth.as_mut() {
                     *depth += 1;
                 } else if starts_text_group(start.name().as_ref(), text_group) {
@@ -886,7 +942,15 @@ fn extract_xml_text(xml: &[u8], text_group: TextGroupKind) -> Result<String> {
                     group_text.clear();
                 }
             }
-            Event::End(_) => {
+            Event::Empty(empty) => {
+                if let Some(tracker) = &mut tracker {
+                    tracker.open(&empty, true);
+                }
+            }
+            Event::End(end) => {
+                if let Some(tracker) = &mut tracker {
+                    tracker.close(end.name().as_ref());
+                }
                 if let Some(depth) = group_depth {
                     if depth == 1 {
                         out.push_str(&group_text);
@@ -900,6 +964,9 @@ fn extract_xml_text(xml: &[u8], text_group: TextGroupKind) -> Result<String> {
             }
             Event::Text(text) => {
                 let mut decoded = decode_xml_text(&text)?;
+                if let Some(tracker) = &mut tracker {
+                    tracker.text(&decoded, out.len() + group_text.len());
+                }
                 if group_depth.is_some() {
                     group_text.push_str(&decoded);
                 } else {
@@ -910,6 +977,9 @@ fn extract_xml_text(xml: &[u8], text_group: TextGroupKind) -> Result<String> {
             }
             Event::GeneralRef(reference) => {
                 if let Some(mut decoded) = mergeable_general_ref(&reference)? {
+                    if let Some(tracker) = &mut tracker {
+                        tracker.text(&decoded, out.len() + group_text.len());
+                    }
                     if group_depth.is_some() {
                         group_text.push_str(&decoded);
                     } else {
@@ -920,6 +990,9 @@ fn extract_xml_text(xml: &[u8], text_group: TextGroupKind) -> Result<String> {
             }
             Event::CData(cdata) => {
                 let mut decoded = cdata.as_ref().to_owned();
+                if let Some(tracker) = &mut tracker {
+                    tracker.text(&decoded, out.len() + group_text.len());
+                }
                 if group_depth.is_some() {
                     group_text.push_str(&decoded);
                 } else {
@@ -938,7 +1011,7 @@ fn extract_xml_text(xml: &[u8], text_group: TextGroupKind) -> Result<String> {
         out.push('\n');
         group_text.zeroize();
     }
-    Ok(out)
+    Ok((out, tracker.and_then(CellTracker::finish)))
 }
 
 fn push_text_item(
