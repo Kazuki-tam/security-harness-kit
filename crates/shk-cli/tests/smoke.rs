@@ -597,6 +597,102 @@ fn scan_target_excluded_fails_only_at_info_and_hooks_still_scan_contents() {
     );
 }
 
+fn scan_in(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = shk_cmd()
+        .arg("scan")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run scan");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn scan_table_reports_columns_without_their_names() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    std::fs::write(
+        dir.join("t.csv"),
+        "見本商事の担当者,取引先,備考\n見本,見本工業,来週\n",
+    )
+    .expect("write table");
+    let (code, stdout, _) = scan_in(dir, &["t.csv", "--table"]);
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(
+        stdout.contains("confidential.customer_name  t.csv:1 (column B)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Free text, check by eye: C"), "{stdout}");
+    assert!(stdout.contains("[table.columns]: A\n"), "{stdout}");
+    assert!(!stdout.contains("見本"), "{stdout}");
+
+    let (_, stdout, _) = scan_in(dir, &["t.csv", "--table", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(report["version"], 1);
+    let finding = &report["findings"][0];
+    assert_eq!(finding["engine"], "table");
+    assert_eq!(finding["classified_by"], "dictionary");
+    assert_eq!(finding["location"]["letters"], "B");
+    assert_eq!(report["tables"][0]["header"], "confirmed");
+    assert!(!stdout.contains("見本"), "{stdout}");
+
+    // Without the option nothing about columns is said.
+    let (_, stdout, _) = scan_in(dir, &["t.csv", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(report["summary"]["total"], 0);
+    assert!(report.get("tables").is_none());
+}
+
+#[test]
+fn scan_table_exit_codes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    std::fs::write(dir.join("t.csv"), "ログインPW,x\nabc,1\n").expect("write table");
+    assert_eq!(scan_in(dir, &["t.csv", "--table"]).0, Some(0));
+
+    let policy = |text: &str| std::fs::write(dir.join("shk.toml"), text).expect("write policy");
+    policy("[table.columns]\n\"ログインPW\" = \"secret.credential_column\"\n");
+    assert_eq!(scan_in(dir, &["t.csv", "--table"]).0, Some(1));
+    assert_eq!(scan_in(dir, &["t.csv", "--table", "--audit"]).0, Some(0));
+    assert_eq!(scan_in(dir, &["t.csv"]).0, Some(0));
+
+    // A mistake in [table] stops --table only.
+    policy("[table.columns]\n\"ログインPW\" = \"password\"\n");
+    let (code, _, stderr) = scan_in(dir, &["t.csv", "--table"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("secret.credential_column"), "{stderr}");
+    assert!(!stderr.contains("ログイン"), "{stderr}");
+    assert_eq!(scan_in(dir, &["t.csv"]).0, Some(0));
+}
+
+#[test]
+fn scan_table_rejects_options_it_does_not_support() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for flags in [
+        &["--table", "--git-history"][..],
+        &["--table", "--preview"],
+        &["--table", "--ref", "HEAD"],
+        &["--table", "--since", "1.day.ago"],
+        &["--table", "--max-commits", "1"],
+        &["--table", "--artifacts"],
+        &["--table", "--sarif"],
+        &["--table", "--hook-mode", "cursor"],
+        &["--table", "--delimiter", "ab"],
+        &["--table", "--delimiter", "a"],
+        &["--no-header"],
+        &["--no-header", "--sarif"],
+        &["--delimiter", ";"],
+        &["--delimiter", ";", "--sarif"],
+    ] {
+        let (code, _, stderr) = scan_in(tmp.path(), flags);
+        assert_eq!(code, Some(2), "{flags:?}: {stderr}");
+    }
+}
+
 #[test]
 fn scan_artifacts_rejects_git_modes() {
     // The history options only `require` --git-history, which clap waives

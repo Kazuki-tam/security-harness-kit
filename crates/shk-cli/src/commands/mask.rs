@@ -482,6 +482,7 @@ fn non_utf8_input_finding(file: &str) -> Finding {
         confidence: 1.0,
         context_before: vec![],
         context_after: vec![],
+        table: Default::default(),
     }
 }
 

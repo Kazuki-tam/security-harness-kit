@@ -1,5 +1,7 @@
 use crate::custom_rules::{CompiledCustomRule, CustomMatch};
 use crate::policy::Severity;
+use crate::table::analyze::TableReport;
+use crate::table::location::{TableDetails, TableDiagnostic};
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
 use shk_rules::{Kind, RuleEngineConfig, redact_line_untruncated, truncate_for_display};
@@ -21,6 +23,9 @@ pub struct Finding {
     pub context_before: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub context_after: Vec<String>,
+    /// Cells, for findings in delimited text.
+    #[serde(flatten)]
+    pub table: TableDetails,
 }
 
 impl Finding {
@@ -67,6 +72,7 @@ impl Finding {
             confidence: m.confidence,
             context_before,
             context_after,
+            table: TableDetails::default(),
         }
     }
 
@@ -96,6 +102,7 @@ impl Finding {
             confidence: m.confidence,
             context_before,
             context_after,
+            table: TableDetails::default(),
         }
     }
 }
@@ -352,6 +359,11 @@ pub struct ScanJsonReport {
     pub suppressed: u64,
     pub deduplicated: u64,
     pub color_mode: String,
+    #[serde(default)]
+    pub table_diagnostics: Vec<TableDiagnostic>,
+    /// The tables of a `--table` scan.
+    #[serde(default)]
+    pub tables: Option<Vec<TableReport>>,
 }
 
 impl Serialize for ScanJsonReport {
@@ -361,6 +373,12 @@ impl Serialize for ScanJsonReport {
     {
         let mut len = 8;
         if self.policy_path.is_some() {
+            len += 1;
+        }
+        if !self.table_diagnostics.is_empty() {
+            len += 1;
+        }
+        if self.tables.is_some() {
             len += 1;
         }
         let mut state = serializer.serialize_struct("ScanJsonReport", len)?;
@@ -375,6 +393,12 @@ impl Serialize for ScanJsonReport {
         state.serialize_field("suppressed", &self.suppressed)?;
         state.serialize_field("deduplicated", &self.deduplicated)?;
         state.serialize_field("color_mode", &self.color_mode)?;
+        if !self.table_diagnostics.is_empty() {
+            state.serialize_field("table_diagnostics", &self.table_diagnostics)?;
+        }
+        if let Some(tables) = &self.tables {
+            state.serialize_field("tables", tables)?;
+        }
         state.end()
     }
 }
@@ -412,6 +436,13 @@ impl Serialize for ReportFinding<'_> {
         if !finding.context_after.is_empty() {
             len += 1;
         }
+        let table = &finding.table;
+        len += usize::from(table.location.is_some())
+            + usize::from(table.location_count.is_some())
+            + usize::from(!table.additional_locations.is_empty())
+            + usize::from(table.locations_truncated)
+            + usize::from(table.engine.is_some())
+            + usize::from(table.classified_by.is_some());
         let mut state = serializer.serialize_struct("Finding", len)?;
         state.serialize_field("rule_id", &finding.rule_id)?;
         state.serialize_field("severity", &finding.severity)?;
@@ -430,6 +461,24 @@ impl Serialize for ReportFinding<'_> {
         }
         if !finding.context_after.is_empty() {
             state.serialize_field("context_after", &finding.context_after)?;
+        }
+        if let Some(location) = &table.location {
+            state.serialize_field("location", location)?;
+        }
+        if let Some(count) = &table.location_count {
+            state.serialize_field("location_count", count)?;
+        }
+        if !table.additional_locations.is_empty() {
+            state.serialize_field("additional_locations", &table.additional_locations)?;
+        }
+        if table.locations_truncated {
+            state.serialize_field("locations_truncated", &true)?;
+        }
+        if let Some(engine) = &table.engine {
+            state.serialize_field("engine", engine)?;
+        }
+        if let Some(classified_by) = &table.classified_by {
+            state.serialize_field("classified_by", classified_by)?;
         }
         state.end()
     }

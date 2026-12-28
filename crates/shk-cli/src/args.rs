@@ -128,6 +128,21 @@ pub enum Commands {
             "hook_mode",
         ])]
         artifacts: bool,
+        /// Also report which columns of CSV and TSV files look sensitive.
+        ///
+        /// Columns are classified by [table.columns] in shk.toml, by their
+        /// name, or by their values; names are never printed. The per-file
+        /// size limit of these files is the larger of [scan] and [table]
+        /// max_file_size_bytes (16 MiB by default).
+        #[arg(long, conflicts_with_all = NOT_WITH_TABLE)]
+        table: bool,
+        /// With --table: treat the first row as data, not as a header.
+        #[arg(long, requires = "table", conflicts_with_all = NOT_WITH_TABLE)]
+        no_header: bool,
+        /// With --table: the delimiter of every CSV and TSV file, as one ASCII
+        /// character or `tab`. By default a comma, or a tab in .tsv files.
+        #[arg(long, value_name = "CHAR", requires = "table", conflicts_with_all = NOT_WITH_TABLE, value_parser = parse_delimiter)]
+        delimiter: Option<u8>,
         /// Interpret stdin as AI tool hook JSON and emit tool-specific hook output.
         #[arg(long, value_enum)]
         hook_mode: Option<AiTool>,
@@ -1056,6 +1071,34 @@ fn scan_path_parser() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
             PathBuf::from(raw)
         }
     })
+}
+
+/// Options of `shk scan` that `--table` and its own options reject. The
+/// history options only `require` --git-history, and clap waives a requirement
+/// when the required flag conflicts, so each one is listed.
+const NOT_WITH_TABLE: [&str; 8] = [
+    "git_history",
+    "preview",
+    "git_history_ref",
+    "since",
+    "max_commits",
+    "artifacts",
+    "sarif",
+    "hook_mode",
+];
+
+fn parse_delimiter(value: &str) -> Result<u8, String> {
+    match value.as_bytes() {
+        b"tab" | b"\\t" => Ok(b'\t'),
+        [byte]
+            if *byte == b'\t'
+                || *byte == b' '
+                || (byte.is_ascii_punctuation() && *byte != b'"') =>
+        {
+            Ok(*byte)
+        }
+        _ => Err("expected `tab` or one ASCII punctuation character other than `\"`".into()),
+    }
 }
 
 #[cfg(test)]

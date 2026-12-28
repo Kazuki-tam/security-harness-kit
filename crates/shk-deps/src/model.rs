@@ -269,6 +269,7 @@ mod tests {
             confidence: 1.0,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         };
         let plain = serde_json::to_value(DepsFinding {
             finding: finding.clone(),

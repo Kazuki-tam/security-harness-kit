@@ -918,6 +918,7 @@ fn finding(
         confidence,
         context_before: Vec::new(),
         context_after: Vec::new(),
+        table: Default::default(),
     }
 }
 

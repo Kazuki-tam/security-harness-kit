@@ -327,6 +327,7 @@ pub fn expired_allowlist_warnings(entries: &[AllowlistEntry]) -> Vec<Finding> {
         confidence: 1.0,
         context_before: vec![],
         context_after: vec![],
+        table: Default::default(),
     };
     let mut out = Vec::new();
     for (idx, e) in entries.iter().enumerate() {

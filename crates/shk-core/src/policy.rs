@@ -623,6 +623,10 @@ pub struct Policy {
     /// scans or AI hooks; the `deps` commands interpret and validate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps: Option<toml::Value>,
+    /// Raw `[table]` settings for `shk scan --table`, kept like `deps`: only
+    /// that option interprets and validates them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<toml::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

@@ -10,9 +10,11 @@ mod table;
 mod text;
 mod xlsx;
 
+pub use crate::table::reader::delimiter_for_path;
 pub use apply::{
     CellAction, MapCollector, RestoreMapDocument, apply_cell, replacement_text, resolve_rule_kind,
 };
+pub(crate) use columns::first_cell_matches_data;
 pub use columns::{
     ColumnOverrides, ColumnSource, ResolvedColumn, infer_header, parse_columns_spec,
     resolve_columns,
@@ -21,9 +23,7 @@ pub use derive::{KeyMaterial, fingerprint, parse_stored_material, token};
 pub use kind::{Kind, ParseKindError};
 pub use map::{RestoreOutcome, TokenIndex, decrypt_map, encrypt_map, restore_table, restore_text};
 pub use normalize::{NormalizeOutcome, NormalizeSettings, is_missing_raw, normalize_value};
-pub use table::{
-    MetaColumn, PseudonymizeMeta, TableOptions, TableResult, delimiter_for_path, run_table,
-};
+pub use table::{MetaColumn, PseudonymizeMeta, TableOptions, TableResult, run_table};
 pub use text::{TextOptions, TextResult, run_office_text, run_text};
 pub(crate) use xlsx::worksheet_parts;
 pub use xlsx::{cached_formula_error, formula_cell_error, list_sheets, run_xlsx};

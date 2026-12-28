@@ -46,7 +46,7 @@ cargo build --release
 |------|---------|----------|
 | `0` | No findings above threshold / success | `shk scan`, `shk scan --staged`, `shk mcp audit`, `shk mask`, `shk clipboard scan`, `shk clipboard mask`, `shk doctor`, `shk audit`, `shk scan --audit`, `shk deps audit` (also when no `Cargo.lock` is found), `shk deps update` |
 | `1` | Findings at or above the fail threshold / strict doctor warnings | `shk scan`, `shk scan --staged`, `shk mcp audit`, `shk deps audit`, `shk clipboard scan`, `shk doctor --strict`, `shk mask --pseudonymize --check-remaining` |
-| `2` | Blocking AI pre-hook triggered / runtime or config error | `shk scan --hook-mode <tool>` (block), `shk scan --staged` outside a Git repo, invalid `shk mcp audit` arguments/path, invalid `shk doctor --strict` usage, `shk clipboard …` when the OS clipboard is unavailable, any usage / I/O / key-store / policy error in `shk mask --pseudonymize` and `shk pseudonymize …` (exit 1 there means leftovers only), `shk deps audit` when the path is not a directory, `[deps]` / `deps_fail_on` or an option is invalid, or packages need an advisory index and none is usable, `shk deps update` when the download, its validation or the write fails (the existing index stays in use) |
+| `2` | Blocking AI pre-hook triggered / runtime or config error | `shk scan --hook-mode <tool>` (block), `shk scan --staged` outside a Git repo, invalid `shk mcp audit` arguments/path, a mistake in `[table]` with `shk scan --table`, invalid `shk doctor --strict` usage, `shk clipboard …` when the OS clipboard is unavailable, any usage / I/O / key-store / policy error in `shk mask --pseudonymize` and `shk pseudonymize …` (exit 1 there means leftovers only), `shk deps audit` when the path is not a directory, `[deps]` / `deps_fail_on` or an option is invalid, or packages need an advisory index and none is usable, `shk deps update` when the download, its validation or the write fails (the existing index stays in use) |
 
 - `--audit` mode **always exits 0** (log-only; never blocks).
 - Plain `shk doctor` keeps advisory warnings non-blocking; `shk doctor --strict` exits 1 when one or more advisory warnings are reported.
@@ -83,6 +83,9 @@ When changing the desktop app under `apps/shk-desktop`, also keep the frontend c
 ```bash
 # Scan repo/path (default fail-on high → exit 1 when exceeded)
 cargo run -p shk-cli --bin shk -- scan .
+
+# Also classify the columns of CSV / TSV files (deterministic, by name or values)
+cargo run -p shk-cli --bin shk -- scan customers.csv --table
 
 # JSON only, relax threshold (similar to CI smoke)
 cargo run -p shk-cli --bin shk -- scan fixtures/basic --json --fail-on critical
@@ -277,6 +280,12 @@ required_patterns = [".env", ".env.*", "!.env.example", "secrets/**", "*.pem", "
 # Migrate keyring → 1Password (keep secret_store = "keyring" until migrate succeeds):
 # shk env key migrate --to 1password
 # Verify destination keys, then delete source copies explicitly.
+
+# `shk scan --table` only. Kept as raw TOML, so a mistake cannot stop other scans or hooks.
+# [table]
+# max_file_size_bytes = 16777216   # CSV / TSV limit with --table; the larger of this and [scan] applies, up to 128 MiB
+# [table.columns]
+# "得意先" = "confidential.customer_name"
 
 # Suppress a specific finding by path + rule
 [[allowlist]]

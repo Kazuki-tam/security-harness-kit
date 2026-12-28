@@ -1,5 +1,8 @@
 use shk_core::finding::Finding;
 use shk_core::policy::Severity;
+use shk_core::table::analyze::{ColumnReport, HeaderKind, TableReport};
+use shk_core::table::classify::ColumnCategory;
+use shk_core::table::location::{Location, TableDiagnostic};
 
 pub fn format_human_findings(
     findings: &[Finding],
@@ -22,8 +25,12 @@ pub fn format_human_findings(
         }
         let sev = format_severity_label(&f.severity, color);
         let line = format!(
-            "{sev}  {}  {}:{}    {}",
-            f.rule_id, f.file, f.line, f.message
+            "{sev}  {}  {}:{}{}    {}",
+            f.rule_id,
+            f.file,
+            f.line,
+            format_cell(f),
+            f.message
         );
         s.push_str(&line);
         s.push('\n');
@@ -37,6 +44,108 @@ pub fn format_human_findings(
         s.push_str(&format!(
             "\nDeduplicated {deduplicated} repeated finding(s).\n"
         ));
+    }
+    s
+}
+
+/// ` (E12)`, or ` (E12, +3 more)` for a value that occurs four times.
+fn format_cell(f: &Finding) -> String {
+    let location = match &f.table.location {
+        Some(Location::Cell(location)) => location,
+        Some(Location::Column { letters, .. }) => return format!(" (column {letters})"),
+        None => return String::new(),
+    };
+    match f.table.location_count.unwrap_or(1) - 1 {
+        0 => format!(" ({})", location.cell),
+        more => format!(" ({}, +{more} more)", location.cell),
+    }
+}
+
+/// Column letters listed per line of [`format_tables`].
+const MAX_LISTED_COLUMNS: usize = 20;
+
+/// What `--table` looked at, and what it could not judge. The sensitive
+/// columns themselves are findings.
+pub fn format_tables(tables: &[TableReport], scanned_paths: &[String]) -> String {
+    let mut s = String::new();
+    for table in tables.iter().filter(|t| t.not_classified.is_none()) {
+        let header = match table.header {
+            Some(HeaderKind::Confirmed) => "with a header",
+            Some(HeaderKind::Assumed) => "first row taken as a header",
+            _ => "no header",
+        };
+        s.push_str(&format!(
+            "Table {}: {} records, {} columns, {header}\n",
+            table.file, table.records, table.columns_total
+        ));
+        let mut list = |label: &str, wanted: &dyn Fn(&ColumnReport) -> bool| {
+            let letters: Vec<&str> = table
+                .columns
+                .iter()
+                .filter(|c| !c.empty && wanted(c))
+                .map(|c| c.letters.as_str())
+                .collect();
+            if letters.is_empty() {
+                return;
+            }
+            let shown = letters.len().min(MAX_LISTED_COLUMNS);
+            s.push_str(&format!("  {label}: {}", letters[..shown].join(", ")));
+            if letters.len() > shown {
+                s.push_str(&format!(" and {} more", letters.len() - shown));
+            }
+            s.push('\n');
+        };
+        list("Free text, check by eye", &|c| {
+            c.category == Some(ColumnCategory::FreeText)
+        });
+        list("Not sensitive according to shk.toml", &|c| {
+            c.category == Some(ColumnCategory::NotSensitive)
+        });
+        list(
+            "Unknown, check by eye or name them in [table.columns]",
+            &|c| c.category.is_none(),
+        );
+    }
+    for table in tables {
+        if let Some(reason) = &table.not_classified {
+            s.push_str(&format!("Columns not checked: {} ({reason})\n", table.file));
+        }
+    }
+    let workbooks = scanned_paths
+        .iter()
+        .filter(|path| {
+            let path = path.to_ascii_lowercase();
+            path.ends_with(".xlsx") || path.ends_with(".xlsm")
+        })
+        .count();
+    if workbooks > 0 {
+        s.push_str(&format!(
+            "Columns not checked: {workbooks} Excel file(s); --table reads CSV and TSV only\n"
+        ));
+    }
+    if tables.is_empty() {
+        s.push_str("--table found no CSV or TSV files.\n");
+    }
+    s.push('\n');
+    s
+}
+
+/// Notes on tables whose cells could not all be located.
+pub fn format_table_diagnostics(diagnostics: &[TableDiagnostic]) -> String {
+    let mut s = String::new();
+    for d in diagnostics {
+        let last = if d.line_end > d.line_start {
+            format!("-{}", d.line_end)
+        } else {
+            String::new()
+        };
+        s.push_str(&format!(
+            "NOTE  {}  {}:{}{last}    {}\n",
+            d.rule_id, d.file, d.line_start, d.message
+        ));
+    }
+    if !s.is_empty() {
+        s.push('\n');
     }
     s
 }
@@ -145,6 +254,7 @@ mod tests {
             confidence: 0.9,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         }
     }
 
@@ -162,6 +272,7 @@ mod tests {
             confidence: 1.0,
             context_before: vec![],
             context_after: vec![],
+            table: Default::default(),
         }
     }
 
@@ -190,6 +301,20 @@ mod tests {
 
         assert!(out.contains("HIGH  demo.rule  demo.txt:7"));
         assert!(!out.contains("\x1b["));
+    }
+
+    #[test]
+    fn findings_in_tables_name_their_cells() {
+        let mut f = finding("high");
+        f.table = serde_json::from_str(
+            r#"{"location": {"type": "cell", "cell": "E12", "row": 12, "column": 5,
+                "physical_line_start": 7, "physical_line_end": 7}, "location_count": 1}"#,
+        )
+        .unwrap();
+        let line = |f: &Finding| format_human_findings(std::slice::from_ref(f), false, false, 0);
+        assert!(line(&f).contains("demo.txt:7 (E12)    demo"));
+        f.table.location_count = Some(4);
+        assert!(line(&f).contains("demo.txt:7 (E12, +3 more)    demo"));
     }
 
     #[test]

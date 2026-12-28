@@ -1,5 +1,6 @@
 use super::apply::{RestoreMapDocument, RestoreMapEntry};
 use super::derive::{KeyMaterial, derive_info_key};
+use crate::table::reader::table_reader;
 use anyhow::{Context, Result, bail};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -165,11 +166,7 @@ pub fn restore_table(
     delimiter: u8,
 ) -> Result<RestoreOutcome> {
     let index = TokenIndex::new(document);
-    let mut reader = csv::ReaderBuilder::new()
-        .delimiter(delimiter)
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(input.as_bytes());
+    let mut reader = table_reader(input.as_bytes(), delimiter);
     let mut writer = csv::WriterBuilder::new()
         .delimiter(delimiter)
         .flexible(true)

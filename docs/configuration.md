@@ -485,6 +485,32 @@ How mistakes are handled:
 
 None of these affect other commands. `shk scan`, the Git hook and the AI hooks do not interpret `[deps]` or `deps_fail_on`, so a mistake there cannot stop a scan or make a hook deny, and `shk` 0.7.x ignores both.
 
+## Table Settings
+
+Used by [`shk scan --table`](commands.md#finding-sensitive-columns) only.
+
+```toml
+[table]
+max_file_size_bytes = 16777216
+
+[table.columns]
+"得意先" = "confidential.customer_name"
+"管理メモ" = "free_text"
+"商品コード" = "not_sensitive"
+"ログインPW" = "secret.credential_column"
+```
+
+| Key | Default | Behavior |
+|-----|---------|----------|
+| `[table].max_file_size_bytes` | `16777216` | Size limit of `.csv` and `.tsv` files with `--table`, from 1 to 134217728 (128 MiB). The larger of this and `[scan].max_file_size_bytes` applies. |
+| `[table.columns]` | none | Category of a column by its name. The categories are listed under [Finding sensitive columns](commands.md#finding-sensitive-columns), plus `not_sensitive` for a column that needs no attention. |
+
+Names are compared without regard to letter case, full or half width, spaces, `_`, and `-`.
+
+`shk.toml` is part of the scanned project, so it cannot hide what `shk` recognizes by itself: when a setting disagrees with the built-in dictionary about a sensitive column, both are reported, along with `table.classification_conflict` (low). Values that the detection rules find are reported in any case. Use `[[allowlist]]` to silence a column finding.
+
+An unknown key in `[table]` is reported as `policy.table_unknown_key` (low). Any other mistake makes `shk scan --table` exit `2`. Other scans and the AI hooks do not interpret `[table]`, so a mistake there cannot stop them.
+
 ## Suppression
 
 Inline suppression is available in files that support comments:
