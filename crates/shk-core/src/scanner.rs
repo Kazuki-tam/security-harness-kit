@@ -1,17 +1,22 @@
 use crate::custom_rules;
-use crate::document_masker;
+use crate::document_masker::{self, DocumentText, DocumentTextEntry};
 use crate::finding::{ContextGuard, Finding, ScanJsonReport, ScanSummary};
 use crate::git;
 use crate::policy::{ColorMode, Policy, Severity, normalize_artifact_max_file_size};
 use crate::suppression;
-use crate::table::analyze::{TableOptions, TableReport, analyze, diagnostic_finding};
+use crate::table::analyze::{
+    TableOptions, TableReport, analyze, analyze_sheet, diagnostic_finding,
+};
 use crate::table::config::TableConfig;
 use crate::table::decode::{self, TextEncoding, utf16_bom_encoding};
-use crate::table::index::{CellPosition, TableIndex};
+use crate::table::index::TableIndex;
 use crate::table::location::{
-    Engine, OffsetWalker, TableDiagnostic, cells_of_matches, table_diagnostics,
+    Engine, MatchCells, OffsetWalker, TableDiagnostic, TableText, table_diagnostics,
+    workbook_diagnostics,
 };
 use crate::table::reader::delimiter_for_path;
+use crate::table::workbook::Workbook;
+use crate::table::xlsx::is_workbook_path;
 use anyhow::{Context, Result, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -64,7 +69,7 @@ pub struct ScanOptions {
     /// a low `policy.artifact_max_file_size_bytes` finding.
     /// Filesystem scans only.
     pub artifacts: bool,
-    /// Classify the columns of CSV and TSV files (`shk scan --table`).
+    /// Classify the columns of CSV, TSV and Excel files (`shk scan --table`).
     /// Filesystem, staged and changed-since scans only. A mistake in
     /// `[table]` fails the scan with a
     /// [`TableConfigError`](crate::table::config::TableConfigError).
@@ -83,7 +88,8 @@ pub struct ScanResult {
     /// [`ScanResult::should_fail`]. Empty with [`ScanOptions::table`], which
     /// makes them findings.
     pub table_diagnostics: Vec<TableDiagnostic>,
-    /// One entry per CSV or TSV file, if [`ScanOptions::table`] was set.
+    /// One entry per CSV or TSV file and per sheet of an Excel file, if
+    /// [`ScanOptions::table`] was set.
     pub tables: Option<Vec<TableReport>>,
 }
 
@@ -646,12 +652,18 @@ impl<'a> PreparedScan<'a> {
             )
     }
 
+    /// Whether `--table` reads the file at `rel`.
+    fn reads_table(&self, rel: &str) -> bool {
+        let path = Path::new(rel);
+        self.table.is_some() && (decode::is_delimited_text_path(path) || is_workbook_path(path))
+    }
+
     /// The size limit of the file at `rel`, and the setting it comes from.
     fn size_limit(&self, rel: &str) -> (u64, &'static str) {
         match &self.table {
             Some(table)
                 if table.config.max_file_size_bytes > self.file_size_limit
-                    && decode::is_delimited_text_path(Path::new(rel)) =>
+                    && self.reads_table(rel) =>
             {
                 (
                     table.config.max_file_size_bytes,
@@ -659,6 +671,16 @@ impl<'a> PreparedScan<'a> {
                 )
             }
             _ => (self.file_size_limit, self.size_limit_key),
+        }
+    }
+
+    /// What a file of `size` bytes counts for in the read budget. With
+    /// `--table`, workbooks can be as large as text, and are compressed.
+    fn memory_weight(&self, rel: &str, size: u64) -> u64 {
+        if self.table.is_some() && is_workbook_path(Path::new(rel)) {
+            size.saturating_mul(16)
+        } else {
+            size
         }
     }
 
@@ -680,8 +702,7 @@ impl<'a> PreparedScan<'a> {
     /// `findings` says why.
     fn unread(&self, rel: &str, findings: Vec<Finding>) -> ScanChunk {
         let mut chunk = ScanChunk::skipped(findings);
-        if self.table.is_some()
-            && decode::is_delimited_text_path(Path::new(rel))
+        if self.reads_table(rel)
             && let Some(reason) = chunk.findings.last()
         {
             chunk
@@ -751,6 +772,25 @@ impl ScanChunk {
         }
     }
 
+    /// Adds what `--table` found out about a table.
+    fn add_table(
+        &mut self,
+        scan_rel: &str,
+        report: TableReport,
+        findings: impl IntoIterator<Item = Finding>,
+        prepared: &PreparedScan<'_>,
+    ) {
+        for finding in findings {
+            // There is no value, so entries with a hash do not apply.
+            if prepared.is_allowlisted(scan_rel, &finding.rule_id, "") {
+                self.suppressed += 1;
+            } else {
+                self.findings.push(finding);
+            }
+        }
+        self.tables.push(report);
+    }
+
     fn append(&mut self, mut other: Self) {
         self.findings.append(&mut other.findings);
         self.suppressed += other.suppressed;
@@ -810,7 +850,7 @@ fn omits_context(path: &str) -> bool {
         .any(|ext| EXTENSIONS.iter().any(|t| ext.eq_ignore_ascii_case(t)))
 }
 
-/// With `table`, the index of `content`, findings say which cells they are in.
+/// With `table`, which `content` is, findings say which cells they are in.
 fn scan_text_with_inline(
     rel: &str,
     content: &str,
@@ -818,7 +858,7 @@ fn scan_text_with_inline(
     include_context: bool,
     inline_ignores: InlineIgnores<'_>,
     allowlisted: &MatchPlaces,
-    table: Option<&TableIndex<'_>>,
+    table: Option<TableText<'_>>,
 ) -> Result<ScanChunk> {
     // A leading byte order mark is not part of the first line: left in place
     // it hides that line from line-anchored rules and shifts its columns.
@@ -854,20 +894,18 @@ fn scan_text_with_inline(
         guard
     });
     let context_guard = context_guard.as_ref();
-    let mut cells = table.map(|index| {
+    let mut cells = table.map(|table| {
         let rules = rule_matches
             .iter()
             .map(|m| (m.line, m.column, m.matched_text.as_str()));
         let custom = custom_matches
             .iter()
             .map(|m| (m.line, m.column, m.matched_text.as_str()));
-        cells_of_matches(index, rules.chain(custom)).into_iter()
+        MatchCells::find(table, rules.chain(custom))
     });
-    // Outer `None`: not a table.
-    let mut next_cell = || -> Option<Option<CellPosition>> { cells.as_mut()?.next() };
 
-    for mut m in rule_matches {
-        let cell = next_cell();
+    let rule_match_count = rule_matches.len();
+    for (index, mut m) in rule_matches.into_iter().enumerate() {
         if prepared.apply_suppressions && inline.is_suppressed(m.line, m.rule_id) {
             m.matched_text.zeroize();
             suppressed += 1;
@@ -882,28 +920,27 @@ fn scan_text_with_inline(
         }
         if let Some(first) = deduper.reported_by(m.rule_id, &m.matched_text, findings.len()) {
             m.matched_text.zeroize();
-            if let Some(cell) = cell {
-                findings[first].table.add(cell);
+            if let Some(cells) = &mut cells {
+                cells.add(index, &mut findings, first);
             }
             deduplicated += 1;
             continue;
         }
-        let mut finding = Finding::from_rule_match_with_custom_context(
+        findings.push(Finding::from_rule_match_with_custom_context(
             rel,
             &m,
             context_guard,
             content,
             &prepared.cfg,
             &prepared.custom,
-        );
-        if let Some(cell) = cell {
-            finding.table.add(cell);
+        ));
+        if let Some(cells) = &mut cells {
+            let last = findings.len() - 1;
+            cells.add(index, &mut findings, last);
         }
-        findings.push(finding);
         m.matched_text.zeroize();
     }
-    for mut m in custom_matches {
-        let cell = next_cell();
+    for (index, mut m) in (rule_match_count..).zip(custom_matches) {
         if prepared.apply_suppressions && inline.is_suppressed(m.line, &m.rule_id) {
             m.matched_text.zeroize();
             suppressed += 1;
@@ -918,25 +955,28 @@ fn scan_text_with_inline(
         }
         if let Some(first) = deduper.reported_by(&m.rule_id, &m.matched_text, findings.len()) {
             m.matched_text.zeroize();
-            if let Some(cell) = cell {
-                findings[first].table.add(cell);
+            if let Some(cells) = &mut cells {
+                cells.add(index, &mut findings, first);
             }
             deduplicated += 1;
             continue;
         }
-        let mut finding = Finding::from_custom_match(
+        findings.push(Finding::from_custom_match(
             rel,
             &m,
             context_guard,
             content,
             &prepared.cfg,
             &prepared.custom,
-        );
-        if let Some(cell) = cell {
-            finding.table.add(cell);
+        ));
+        if let Some(cells) = &mut cells {
+            let last = findings.len() - 1;
+            cells.add(index, &mut findings, last);
         }
-        findings.push(finding);
         m.matched_text.zeroize();
+    }
+    if let Some(cells) = cells {
+        cells.finish(&mut findings);
     }
     Ok(ScanChunk {
         findings,
@@ -967,7 +1007,9 @@ fn scan_one_path(
     if prepared.exceeds_size_limit(&rel, meta.len()) {
         return Ok(prepared.file_too_large(&rel, rel.clone()));
     }
-    let _permit = prepared.read_budget.acquire(meta.len());
+    let _permit = prepared
+        .read_budget
+        .acquire(prepared.memory_weight(&rel, meta.len()));
     // Never read more than one byte past the size limit: a file still being
     // written (or a pseudo file that reports size 0) must not be loaded
     // whole after it passed the size check above. `scan_bytes` reports one
@@ -1159,7 +1201,7 @@ fn scan_bytes_with_display(
         include_context,
         InlineIgnores::Honored,
         &allowlisted,
-        table.as_ref(),
+        table.as_ref().map(TableText::Delimited),
     );
     if let (Some(index), Ok(chunk)) = (&table, &mut result) {
         chunk.table_diagnostics = table_diagnostics(display_rel, index);
@@ -1167,18 +1209,13 @@ fn scan_bytes_with_display(
     drop(table);
     if let (Some((report, findings)), Ok(chunk)) = (columns, &mut result) {
         let structure = std::mem::take(&mut chunk.table_diagnostics);
-        for finding in findings
-            .into_iter()
-            .chain(structure.into_iter().map(diagnostic_finding))
-        {
-            // There is no value, so entries with a hash do not apply.
-            if prepared.is_allowlisted(scan_rel, &finding.rule_id, "") {
-                chunk.suppressed += 1;
-            } else {
-                chunk.findings.push(finding);
-            }
-        }
-        chunk.tables.push(report);
+        let structure = structure.into_iter().map(diagnostic_finding);
+        chunk.add_table(
+            scan_rel,
+            report,
+            findings.into_iter().chain(structure),
+            prepared,
+        );
     }
     if let Some(source) = cp932_source
         && let Ok(chunk) = &mut result
@@ -1192,6 +1229,13 @@ fn scan_bytes_with_display(
     }
     if let Ok(chunk) = &mut result {
         chunk.findings.append(&mut notes);
+        if prepared.table.is_some() && is_workbook_path(Path::new(scan_rel)) {
+            // Not the workbook its name says.
+            chunk.tables.push(TableReport::not_classified(
+                display_rel,
+                "scan.file_read_error",
+            ));
+        }
     }
     text.zeroize();
     result
@@ -1354,8 +1398,15 @@ fn scan_document_bytes(
     // `--artifacts` raised the limit for other files.
     // Above that limit, a file without a document header is not handed to
     // extraction at all and is scanned as raw bytes instead.
-    let regular_limit = prepared.policy.scan.max_file_size_bytes;
-    if bytes.len() as u64 > regular_limit {
+    let (limit, limit_key) = if prepared.reads_table(scan_rel) {
+        prepared.size_limit(scan_rel)
+    } else {
+        (
+            prepared.policy.scan.max_file_size_bytes,
+            "max_file_size_bytes",
+        )
+    };
+    if bytes.len() as u64 > limit {
         if !document_masker::looks_like_document(scan_rel, bytes) {
             return Ok(None);
         }
@@ -1363,16 +1414,13 @@ fn scan_document_bytes(
             "scan.file_too_large",
             display_rel.to_string(),
             format!(
-                "Skipped: document exceeds max_file_size_bytes ({regular_limit}), which \
+                "Skipped: document exceeds {limit_key} ({limit}), which \
                  limits text extraction"
             ),
         )])));
     }
-    let Some(entries) = document_masker::extract_document_text_entries(
-        scan_rel,
-        bytes,
-        prepared.policy.scan.max_file_size_bytes,
-    )?
+    let Some(DocumentText { entries, workbook }) =
+        document_masker::extract_document_text(scan_rel, bytes, limit)?
     else {
         return Ok(None);
     };
@@ -1382,26 +1430,89 @@ fn scan_document_bytes(
             display_rel.to_string(),
             "Skipped: document contains no extractable text".into(),
         )];
-        return Ok(Some(ScanChunk::skipped(f)));
+        return Ok(Some(prepared.unread(scan_rel, f)));
     }
 
     let mut combined = ScanChunk::empty();
-    for mut entry in entries {
+    let mut tables = ScanChunk::empty();
+    let mut workbook = workbook.map(|text| Workbook::new(&entries, text.sheets.as_deref()));
+    if let Some(workbook) = &mut workbook {
+        read_workbook_tables(
+            &mut tables,
+            scan_rel,
+            display_rel,
+            &entries,
+            workbook,
+            prepared,
+        );
+    }
+    for (i, entry) in entries.iter().enumerate() {
         let scan_label = document_entry_label(scan_rel, &entry.entry_path);
         let display_label = document_entry_label(display_rel, &entry.entry_path);
         // Decided here because the entry's label ends in its part name, which
         // `omits_context` does not recognize. Extraction puts every table
         // cell on a line of its own (or, for PDF, loses the table).
-        let chunk_result = scan_text_prepared(&scan_label, &entry.text, prepared, false);
-        entry.text.zeroize();
-        let mut chunk = chunk_result?;
+        let mut chunk = scan_text_with_inline(
+            &scan_label,
+            &entry.text,
+            prepared,
+            false,
+            InlineIgnores::Honored,
+            &MatchPlaces::new(),
+            workbook
+                .as_ref()
+                .map(|workbook| TableText::Workbook(workbook.part(i))),
+        )?;
         if scan_label != display_label {
             rewrite_finding_paths(&mut chunk.findings, &display_label);
         }
         combined.append(chunk);
     }
+    combined.append(tables);
 
     Ok(Some(combined))
+}
+
+/// Says which sheets of `workbook` have no certain cells and, for `--table`,
+/// classifies the columns of the others.
+fn read_workbook_tables(
+    chunk: &mut ScanChunk,
+    scan_rel: &str,
+    display_rel: &str,
+    entries: &[DocumentTextEntry],
+    workbook: &mut Workbook<'_>,
+    prepared: &PreparedScan<'_>,
+) {
+    let label = |base: &str, entry: Option<usize>| {
+        document_entry_label(base, entry.map_or("", |i| &entries[i].entry_path))
+    };
+    let diagnostics = workbook_diagnostics(workbook, |entry| label(display_rel, entry));
+    let Some(settings) = &prepared.table else {
+        chunk.table_diagnostics = diagnostics;
+        return;
+    };
+    for sheet in workbook.sheets() {
+        let (report, findings) = analyze_sheet(
+            display_rel,
+            workbook,
+            sheet,
+            &settings.config,
+            settings.options,
+        );
+        chunk.add_table(scan_rel, report, findings, prepared);
+    }
+    for (sheet, diagnostic) in workbook.uncertain_sheets().iter().zip(diagnostics) {
+        let report = TableReport {
+            sheet_index: sheet.number,
+            ..TableReport::not_classified(display_rel, &diagnostic.rule_id)
+        };
+        chunk.add_table(
+            &label(scan_rel, sheet.entry),
+            report,
+            vec![diagnostic_finding(diagnostic)],
+            prepared,
+        );
+    }
 }
 
 fn document_entry_label(base: &str, entry_path: &str) -> String {
@@ -4461,7 +4572,7 @@ mod tests {
             };
             assert_eq!(
                 (location.physical_line_start, location.physical_line_end),
-                (3, 4)
+                (Some(3), Some(4))
             );
             assert_eq!(emails[1].line, 4);
             assert_eq!(chunk.deduplicated, 1);
@@ -4508,7 +4619,7 @@ mod tests {
             false,
             InlineIgnores::Honored,
             &MatchPlaces::new(),
-            Some(&index),
+            Some(TableText::Delimited(&index)),
         )
         .unwrap();
         assert_eq!(chunk.suppressed, 1);

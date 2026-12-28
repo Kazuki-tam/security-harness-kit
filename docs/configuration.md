@@ -502,7 +502,7 @@ max_file_size_bytes = 16777216
 
 | Key | Default | Behavior |
 |-----|---------|----------|
-| `[table].max_file_size_bytes` | `16777216` | Size limit of `.csv` and `.tsv` files with `--table`, from 1 to 134217728 (128 MiB). The larger of this and `[scan].max_file_size_bytes` applies. |
+| `[table].max_file_size_bytes` | `16777216` | Size limit of `.csv`, `.tsv`, and `.xlsx` files with `--table`, from 1 to 134217728 (128 MiB). The larger of this and `[scan].max_file_size_bytes` applies. |
 | `[table.columns]` | none | Category of a column by its name. The categories are listed under [Finding sensitive columns](commands.md#finding-sensitive-columns), plus `not_sensitive` for a column that needs no attention. |
 
 Names are compared without regard to letter case, full or half width, spaces, `_`, and `-`.

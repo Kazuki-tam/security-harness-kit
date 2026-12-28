@@ -19,7 +19,7 @@ pub struct TableConfigError(String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableConfig {
-    /// Size limit of CSV and TSV files with `--table`.
+    /// Size limit of CSV, TSV and Excel files with `--table`.
     pub max_file_size_bytes: u64,
     /// Categories by normalized column name.
     pub(crate) columns: HashMap<String, ColumnCategory>,

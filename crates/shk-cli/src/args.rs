@@ -128,7 +128,7 @@ pub enum Commands {
             "hook_mode",
         ])]
         artifacts: bool,
-        /// Also report which columns of CSV and TSV files look sensitive.
+        /// Also report which columns of CSV, TSV and Excel (.xlsx) files look sensitive.
         ///
         /// Columns are classified by [table.columns] in shk.toml, by their
         /// name, or by their values; names are never printed. The per-file

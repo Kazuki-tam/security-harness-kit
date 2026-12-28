@@ -84,7 +84,7 @@ When changing the desktop app under `apps/shk-desktop`, also keep the frontend c
 # Scan repo/path (default fail-on high → exit 1 when exceeded)
 cargo run -p shk-cli --bin shk -- scan .
 
-# Also classify the columns of CSV / TSV files (deterministic, by name or values)
+# Also classify the columns of CSV / TSV / xlsx files (deterministic, by name or values)
 cargo run -p shk-cli --bin shk -- scan customers.csv --table
 
 # JSON only, relax threshold (similar to CI smoke)
@@ -283,7 +283,7 @@ required_patterns = [".env", ".env.*", "!.env.example", "secrets/**", "*.pem", "
 
 # `shk scan --table` only. Kept as raw TOML, so a mistake cannot stop other scans or hooks.
 # [table]
-# max_file_size_bytes = 16777216   # CSV / TSV limit with --table; the larger of this and [scan] applies, up to 128 MiB
+# max_file_size_bytes = 16777216   # CSV / TSV / xlsx limit with --table; the larger of this and [scan] applies, up to 128 MiB
 # [table.columns]
 # "得意先" = "confidential.customer_name"
 

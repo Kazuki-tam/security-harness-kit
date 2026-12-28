@@ -9,6 +9,7 @@ use crate::document_masker::{
     copy_entry_bounded, decode_general_ref, decode_xml_text as decode_text, local_name,
     read_entry_bounded, zip_entry_name,
 };
+use crate::table::xlsx::{CellCursor, SheetInfo, attr, parse_workbook_sheets, resolve_sheet_path};
 use anyhow::{Context, Result, bail};
 use quick_xml::Reader;
 use quick_xml::escape::unescape;
@@ -23,8 +24,6 @@ use zip::write::ZipWriter;
 const MAX_ARCHIVE_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_XML_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GRID_CELLS: usize = 1_000_000;
-const MAX_XLSX_ROWS: usize = 1_048_576;
-const MAX_XLSX_COLS: usize = 16_384;
 
 pub fn run_xlsx(
     input: &Path,
@@ -502,16 +501,6 @@ fn cached_copy_content_types(xml: &str) -> Result<Vec<(String, &'static str)>> {
     Ok(found)
 }
 
-/// Worksheet parts the workbook's relationships point at. A part does not
-/// have to be called `xl/worksheets/sheetN.xml`, so readers that look for
-/// cell text must ask the workbook rather than guess from the name.
-pub(crate) fn worksheet_parts(workbook_xml: &str, rels_xml: &str) -> Result<BTreeSet<String>> {
-    Ok(parse_workbook_sheets(workbook_xml)?
-        .iter()
-        .filter_map(|sheet| resolve_sheet_path(rels_xml, &sheet.rel_id))
-        .collect())
-}
-
 /// Sheet names in workbook order. The position (1-based) is the number that
 /// `run_xlsx` accepts as a sheet selector.
 pub fn list_sheets(input: &Path) -> Result<Vec<String>> {
@@ -545,11 +534,6 @@ fn read_workbook_sheets(archive: &mut ZipArchive<File>) -> Result<Vec<SheetInfo>
     Ok(sheets)
 }
 
-struct SheetInfo {
-    name: String,
-    rel_id: String,
-}
-
 fn select_sheet<'a>(sheets: &'a [SheetInfo], spec: Option<&str>) -> Result<&'a SheetInfo> {
     let Some(spec) = spec else {
         return Ok(&sheets[0]);
@@ -564,80 +548,6 @@ fn select_sheet<'a>(sheets: &'a [SheetInfo], spec: Option<&str>) -> Result<&'a S
         .iter()
         .find(|sheet| sheet.name == spec)
         .ok_or_else(|| anyhow::anyhow!("sheet `{spec}` not found"))
-}
-
-fn parse_workbook_sheets(xml: &str) -> Result<Vec<SheetInfo>> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut sheets = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf)? {
-            Event::Empty(tag) | Event::Start(tag) if local_name(tag.name().as_ref()) == "sheet" => {
-                let name = attr(&tag, "name").unwrap_or_default();
-                let rel_id = attr(&tag, "id").unwrap_or_default();
-                sheets.push(SheetInfo { name, rel_id });
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    Ok(sheets)
-}
-
-fn resolve_sheet_path(rels: &str, rel_id: &str) -> Option<String> {
-    if rels.is_empty() || rel_id.is_empty() {
-        return None;
-    }
-    let mut reader = Reader::from_str(rels);
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf).ok()? {
-            Event::Empty(tag) | Event::Start(tag)
-                if local_name(tag.name().as_ref()) == "Relationship" =>
-            {
-                if attr(&tag, "Id").as_deref() == Some(rel_id) {
-                    if attr(&tag, "TargetMode")
-                        .is_some_and(|mode| mode.eq_ignore_ascii_case("external"))
-                    {
-                        return None;
-                    }
-                    let target = attr(&tag, "Target")?;
-                    return normalize_sheet_target(&target);
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    None
-}
-
-fn normalize_sheet_target(target: &str) -> Option<String> {
-    if target.contains("://") || target.starts_with("//") || target.contains('\\') {
-        return None;
-    }
-    let raw = if target.starts_with('/') {
-        target.trim_start_matches('/').to_string()
-    } else if target.starts_with("xl/") {
-        target.to_string()
-    } else {
-        format!("xl/{target}")
-    };
-    let mut parts = Vec::new();
-    for part in raw.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            value => parts.push(value),
-        }
-    }
-    let path = parts.join("/");
-    (!path.is_empty()).then_some(path)
 }
 
 fn parse_shared_strings(xml: &str) -> Result<Vec<String>> {
@@ -692,42 +602,6 @@ fn parse_shared_strings(xml: &str) -> Result<Vec<String>> {
 fn resolve_cell_ref_entity(reference: &BytesRef<'_>) -> Result<String> {
     decode_general_ref(reference)?
         .ok_or_else(|| anyhow::anyhow!("unsupported XML entity reference in worksheet"))
-}
-
-/// Tracks the coordinate of the cell being read. `<row r>` and `<c r>` are
-/// optional in OOXML: without them a row follows the previous row and a cell
-/// follows the previous cell.
-#[derive(Default)]
-struct CellCursor {
-    row: Option<usize>,
-    next_col: usize,
-}
-
-impl CellCursor {
-    fn enter_row(&mut self, tag: &BytesStart<'_>) -> Result<()> {
-        let explicit = attr(tag, "r")
-            .map(|raw| {
-                raw.parse::<usize>()
-                    .ok()
-                    .and_then(|n| n.checked_sub(1))
-                    .filter(|row| *row < MAX_XLSX_ROWS)
-                    .context("invalid xlsx row number")
-            })
-            .transpose()?;
-        self.row = Some(explicit.unwrap_or_else(|| self.row.map_or(0, |row| row + 1)));
-        self.next_col = 0;
-        Ok(())
-    }
-
-    fn enter_cell(&mut self, tag: &BytesStart<'_>) -> Result<(usize, usize)> {
-        let coord = match attr(tag, "r") {
-            Some(raw) => parse_cell_ref(&raw).context("invalid xlsx cell reference")?,
-            None => (self.row.context("xlsx cell outside a row")?, self.next_col),
-        };
-        self.row = Some(coord.0);
-        self.next_col = coord.1 + 1;
-        Ok(coord)
-    }
 }
 
 fn parse_sheet_cells(xml: &str, shared: &[String]) -> Result<Vec<((usize, usize), String)>> {
@@ -1108,41 +982,12 @@ fn read_zip_string(archive: &mut ZipArchive<File>, name: &str) -> Result<String>
     String::from_utf8(bytes).with_context(|| format!("xlsx entry {name} is not UTF-8"))
 }
 
-fn parse_cell_ref(raw: &str) -> Option<(usize, usize)> {
-    let split = raw.find(|ch: char| ch.is_ascii_digit())?;
-    let (col_raw, row_raw) = raw.split_at(split);
-    let mut col = 0usize;
-    for byte in col_raw.bytes() {
-        if !byte.is_ascii_alphabetic() {
-            return None;
-        }
-        col = col
-            .checked_mul(26)?
-            .checked_add(usize::from(byte.to_ascii_uppercase() - b'A' + 1))?;
-    }
-    let row = row_raw.parse::<usize>().ok()?;
-    if row > MAX_XLSX_ROWS || col > MAX_XLSX_COLS {
-        return None;
-    }
-    Some((row.checked_sub(1)?, col.checked_sub(1)?))
-}
-
-fn attr(tag: &BytesStart<'_>, name: &str) -> Option<String> {
-    tag.attributes()
-        .flatten()
-        .find(|attr| local_name(attr.key.as_ref()) == name)
-        .and_then(|attr| {
-            quick_xml::escape::unescape(attr.value.as_ref())
-                .ok()
-                .map(|value| value.into_owned())
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pseudonymize::NormalizeSettings;
     use crate::pseudonymize::parse_columns_spec;
+    use crate::table::xlsx::parse_cell_ref;
     use std::io::{Read, Write};
     use tempfile::tempdir;
     use zip::CompressionMethod;

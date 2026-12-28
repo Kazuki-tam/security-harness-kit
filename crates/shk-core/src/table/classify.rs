@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 use shk_rules::{RuleEngineConfig, scan_content};
+use std::collections::HashMap;
+use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::policy::Severity;
@@ -428,16 +430,20 @@ pub fn normalize_name(name: &str) -> String {
 
 /// Looks a name in the form of [`normalize_name`] up in the dictionary.
 pub(crate) fn by_name(normalized: &str) -> Option<ColumnCategory> {
-    if normalized.is_empty() {
-        return None;
-    }
-    let shared = |names: &[&str]| names.iter().any(|name| normalize_name(name) == normalized);
-    DICTIONARY
-        .iter()
-        .find(|(_, names)| names.contains(&normalized))
-        .map(|(category, _)| *category)
-        .or_else(|| shared(EMAIL_NAMES).then_some(ColumnCategory::Email))
-        .or_else(|| shared(PHONE_NAMES).then_some(ColumnCategory::Phone))
+    static CATEGORIES: LazyLock<HashMap<String, ColumnCategory>> = LazyLock::new(|| {
+        let contacts = [
+            (ColumnCategory::Email, EMAIL_NAMES),
+            (ColumnCategory::Phone, PHONE_NAMES),
+        ];
+        let mut categories = HashMap::new();
+        for (category, names) in DICTIONARY.iter().copied().chain(contacts) {
+            for name in names {
+                categories.entry(normalize_name(name)).or_insert(category);
+            }
+        }
+        categories
+    });
+    CATEGORIES.get(normalized).copied()
 }
 
 /// The category most of `values` show by themselves, with their share.
