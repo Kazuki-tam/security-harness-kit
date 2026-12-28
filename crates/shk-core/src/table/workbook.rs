@@ -23,6 +23,9 @@ const SHARED_STRINGS_PART: &str = "xl/sharedStrings.xml";
 /// thousands of values and be shown by thousands of cells, so the limit per
 /// finding alone would let a small file produce a huge report.
 const MAX_ADDITIONAL_LOCATIONS_PER_PART: usize = 100_000;
+/// Sheets without a part that are listed. More are not the work of a
+/// spreadsheet program, and there is nothing in the file to say about them.
+const MAX_MISSING_SHEETS: usize = 100;
 /// The owner of text that is in no cell, such as a page header, and of the
 /// index a cell uses to point at a shared string.
 const NO_OWNER: u32 = u32::MAX;
@@ -385,6 +388,7 @@ impl<'e> Workbook<'e> {
             .iter()
             .enumerate()
             .filter(|(_, sheet)| sheet.part.is_none())
+            .take(MAX_MISSING_SHEETS)
             .map(|(i, _)| UncertainSheet {
                 entry: None,
                 number: Some(i + 1),
@@ -598,6 +602,7 @@ impl<'w> WorkbookPart<'w> {
         details.location_count = Some(origins.iter().map(|o| shown(o).unwrap_or(1).max(1)).sum());
         details.unreferenced = workbook.complete && origins.iter().all(|o| shown(o) == Some(0));
 
+        let limit = MAX_ADDITIONAL_LOCATIONS.min(*budget);
         // A value can occur more than once in the same text.
         origins.sort_unstable();
         origins.dedup();
@@ -608,7 +613,7 @@ impl<'w> WorkbookPart<'w> {
                 TextOrigin::Shared { string, part } => {
                     let all = workbook.cells_of(string);
                     // One more than is listed, to see that some are missing.
-                    let kept = all.len().min(MAX_ADDITIONAL_LOCATIONS + 2);
+                    let kept = all.len().min(limit + 2);
                     cells.extend(all[..kept].iter().map(|&(_, id)| (id, part)));
                 }
             }
@@ -618,7 +623,6 @@ impl<'w> WorkbookPart<'w> {
             .into_iter()
             .map(|(id, part)| workbook.location(id, part));
         details.location = locations.next();
-        let limit = MAX_ADDITIONAL_LOCATIONS.min(*budget);
         details.additional_locations = locations.by_ref().take(limit).collect();
         details.locations_truncated = locations.next().is_some();
         *budget -= details.additional_locations.len();

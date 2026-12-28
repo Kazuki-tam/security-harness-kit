@@ -449,7 +449,7 @@ Everything is local and deterministic; no model is involved. A column is classif
 | `free_text` | not a finding | `備考`, `メモ`, `notes` |
 
 - **A clean result is not proof.** It means that no column was recognized. Look at the free text and unknown columns yourself.
-- **Column findings count.** They are judged by `--fail-on` like any other finding, so a high column makes the scan exit `1` by default. Path and rule `[[allowlist]]` entries apply to them; entries with a `value_hash` do not.
+- **Column findings count.** They are judged by `--fail-on` like any other finding, so a high column makes the scan exit `1` by default. Path and rule `[[allowlist]]` entries apply to them; entries with a `value_hash` do not. In Excel files their path is that of the workbook, without the internal part.
 - **Column names are never printed**, because a name such as "review of <person>" can itself be personal data. Reports give the column's letter.
 - The first row that is not blank is taken as the header, unless it holds an email address or phone number or looks like the rows below it. In CSV and TSV files a title above the header therefore hides the names. In Excel sheets, the first ten rows that are not blank are searched for the one with the most known names (at least two, below the first row), and the rows above it are left out.
 - Columns without any value are not reported.

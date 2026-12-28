@@ -186,7 +186,7 @@ impl OoxmlFormat {
                 sheet.part = sheet
                     .part
                     .take()
-                    .filter(|part| archive.by_name(part).is_ok());
+                    .filter(|part| archive.index_for_name(part).is_some());
             }
             self.sheets = Some(sheets);
         }

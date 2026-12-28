@@ -524,3 +524,58 @@ fn table_scan_raises_the_size_limit_of_workbooks() {
                 && t.not_classified.as_deref() == Some("scan.file_too_large"))
     );
 }
+
+#[test]
+fn column_findings_are_allowlisted_by_the_path_of_the_workbook() {
+    let dir = tempfile::tempdir().unwrap();
+    let sheet = inline_rows(&[
+        &[Some("氏名"), Some("連絡先")],
+        &[Some("見本"), Some("first@example.com")],
+    ]);
+    write_zip(
+        &dir.path().join("b.xlsx"),
+        &workbook(&["<t>x</t>"], &[("visible", &sheet)]),
+    );
+    let scan = |path: &str| {
+        let entry = |rule| {
+            format!("[[allowlist]]\nrule_id = \"{rule}\"\npath = \"{path}\"\nreason = \"x\"\n")
+        };
+        let policy = entry("pii.person_name") + &entry("pii.email");
+        fs::write(dir.path().join("shk.toml"), policy).unwrap();
+        let options = ScanOptions {
+            table: Some(TableOptions::default()),
+            ..ScanOptions::default()
+        };
+        let result = scan_path(&dir.path().join("b.xlsx"), options).unwrap();
+        let rules = result.findings.into_iter().map(|f| f.rule_id);
+        // Reads the header and the value below it as one text.
+        rules
+            .filter(|rule| rule != "pii.ja.name")
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(scan("b.xlsx"), ["pii.email"]);
+    assert_eq!(scan("b.xlsx:xl/worksheets/*"), ["pii.person_name"]);
+}
+
+#[test]
+fn a_workbook_that_lists_countless_missing_sheets_is_read_quickly() {
+    let mut parts = workbook(&["<t>first@example.com</t>"], &[]);
+    let numbers = 0..40_000;
+    parts[0].1 = format!(
+        "<workbook><sheets>{}</sheets></workbook>",
+        numbers
+            .clone()
+            .map(|i| format!(r#"<sheet name="s" id="r{i}"/>"#))
+            .collect::<String>()
+    );
+    parts[1].1 = format!(
+        "<Relationships>{}</Relationships>",
+        numbers
+            .map(|i| format!(r#"<Relationship Id="r{i}" Target="x{i}.xml"/>"#))
+            .collect::<String>()
+    );
+    let result = scan_parts(&parts, false);
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.table_diagnostics.len(), 100);
+    assert!(!result.findings[0].table.unreferenced);
+}

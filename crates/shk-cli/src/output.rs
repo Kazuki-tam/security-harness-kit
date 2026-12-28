@@ -51,38 +51,31 @@ pub fn format_human_findings(
 /// ` (E12)`, or ` (E12, +3 more)` for a value that occurs four times. In a
 /// workbook, ` (sheet 2, E12)`.
 fn format_cell(f: &Finding) -> String {
-    let mut words = Vec::new();
-    let (sheet_index, hidden) = match &f.table.location {
-        Some(Location::Cell(cell)) => (cell.sheet_index, cell.hidden),
+    let (sheet_index, place, hidden) = match &f.table.location {
+        Some(Location::Cell(cell)) => {
+            let place = match cell.part {
+                Some(CellPart::Formula) => format!("{}, formula", cell.cell),
+                Some(CellPart::Phonetic) => format!("{}, phonetic guide", cell.cell),
+                Some(CellPart::Value) | None => cell.cell.clone(),
+            };
+            (cell.sheet_index, place, cell.hidden)
+        }
         Some(Location::Column {
+            letters,
             sheet_index,
             hidden,
             ..
-        }) => (*sheet_index, *hidden),
+        }) => (*sheet_index, format!("column {letters}"), *hidden),
         None if f.table.unreferenced => return " (in no cell)".into(),
         None => return String::new(),
     };
-    words.extend(sheet_index.map(|number| format!("sheet {number}")));
-    match &f.table.location {
-        Some(Location::Cell(cell)) => {
-            words.push(cell.cell.clone());
-            match cell.part {
-                Some(CellPart::Formula) => words.push("formula".into()),
-                Some(CellPart::Phonetic) => words.push("phonetic guide".into()),
-                Some(CellPart::Value) | None => {}
-            }
-        }
-        Some(Location::Column { letters, .. }) => words.push(format!("column {letters}")),
-        None => {}
-    }
-    if hidden {
-        words.push("hidden".into());
-    }
-    let more = f.table.location_count.unwrap_or(1).saturating_sub(1);
-    if more > 0 {
-        words.push(format!("+{more} more"));
-    }
-    format!(" ({})", words.join(", "))
+    let sheet = sheet_index.map_or(String::new(), |number| format!("sheet {number}, "));
+    let hidden = if hidden { ", hidden" } else { "" };
+    let more = match f.table.location_count.unwrap_or(1).saturating_sub(1) {
+        0 => String::new(),
+        more => format!(", +{more} more"),
+    };
+    format!(" ({sheet}{place}{hidden}{more})")
 }
 
 /// The file of a table and, in a workbook, the sheet.

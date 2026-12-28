@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use std::collections::HashMap;
 use std::path::Path;
 
 use super::workbook::WorkbookSheet;
@@ -28,10 +29,11 @@ pub(crate) struct SheetInfo {
 /// have to be called `xl/worksheets/sheetN.xml`, so readers that look for
 /// cell text must ask the workbook rather than guess from the name.
 pub(crate) fn workbook_sheets(workbook_xml: &str, rels_xml: &str) -> Result<Vec<WorkbookSheet>> {
+    let targets = relationship_targets(rels_xml);
     Ok(parse_workbook_sheets(workbook_xml)?
         .iter()
         .map(|sheet| WorkbookSheet {
-            part: resolve_sheet_path(rels_xml, &sheet.rel_id),
+            part: targets.get(&sheet.rel_id).cloned().flatten(),
             hidden: sheet.hidden,
         })
         .collect())
@@ -63,25 +65,31 @@ pub(crate) fn parse_workbook_sheets(xml: &str) -> Result<Vec<SheetInfo>> {
     Ok(sheets)
 }
 
+/// The part that the relationship `rel_id` points at.
 pub(crate) fn resolve_sheet_path(rels: &str, rel_id: &str) -> Option<String> {
-    if rels.is_empty() || rel_id.is_empty() {
-        return None;
-    }
+    relationship_targets(rels).remove(rel_id).flatten()
+}
+
+/// The parts that relationships point at, by the ID of the relationship.
+/// `None` for one that points outside the workbook or at no valid path.
+fn relationship_targets(rels: &str) -> HashMap<String, Option<String>> {
+    let mut targets = HashMap::new();
     let mut reader = Reader::from_str(rels);
     let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf).ok()? {
+    // What comes before a syntax error still counts.
+    while let Ok(event) = reader.read_event_into(&mut buf) {
+        match event {
             Event::Empty(tag) | Event::Start(tag)
                 if local_name(tag.name().as_ref()) == "Relationship" =>
             {
-                if attr(&tag, "Id").as_deref() == Some(rel_id) {
-                    if attr(&tag, "TargetMode")
-                        .is_some_and(|mode| mode.eq_ignore_ascii_case("external"))
-                    {
-                        return None;
-                    }
-                    let target = attr(&tag, "Target")?;
-                    return normalize_sheet_target(&target);
+                let is_external = attr(&tag, "TargetMode")
+                    .is_some_and(|mode| mode.eq_ignore_ascii_case("external"));
+                if let Some(id) = attr(&tag, "Id").filter(|id| !id.is_empty()) {
+                    targets.entry(id).or_insert_with(|| {
+                        attr(&tag, "Target")
+                            .filter(|_| !is_external)
+                            .and_then(|target| normalize_sheet_target(&target))
+                    });
                 }
             }
             Event::Eof => break,
@@ -89,7 +97,7 @@ pub(crate) fn resolve_sheet_path(rels: &str, rel_id: &str) -> Option<String> {
         }
         buf.clear();
     }
-    None
+    targets
 }
 
 fn normalize_sheet_target(target: &str) -> Option<String> {

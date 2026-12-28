@@ -88,7 +88,8 @@ pub struct ScanResult {
     /// [`ScanResult::should_fail`]. Empty with [`ScanOptions::table`], which
     /// makes them findings.
     pub table_diagnostics: Vec<TableDiagnostic>,
-    /// One entry per CSV or TSV file and per sheet of an Excel file, if [`ScanOptions::table`] was set.
+    /// One entry per CSV or TSV file and per sheet of an Excel file, if
+    /// [`ScanOptions::table`] was set.
     pub tables: Option<Vec<TableReport>>,
 }
 
