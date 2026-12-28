@@ -105,12 +105,19 @@ required_patterns = [
   "*.shk-map"
 ]
 
-# Exceptions for `shk deps audit` (experimental); the same entry is in deny.toml.
+# Exceptions for `shk deps audit` (experimental); the same entries are in deny.toml.
 [[deps.ignore]]
 id = "RUSTSEC-2026-0543"
 reason = "unmaintained notice only, no vulnerability reported; used for UTC timestamps and date parsing"
 package = "chrono"
 expires = "2027-05-31"
+
+# Also in .cargo/audit.toml. deny.toml has the removal condition.
+[[deps.ignore]]
+id = "RUSTSEC-2026-0724"
+reason = "temporary: local D-Bus denial of service on Linux; dependencies cannot use zbus >= 6.9.0 yet"
+package = "zbus"
+expires = "2027-03-31"
 
 # Allowlist / inline suppressions (spec §5.3). Prefer path-scoped rows; use value_hash only as an equality fingerprint.
 # Inline: # shk-ignore-next-line <rule_id>
