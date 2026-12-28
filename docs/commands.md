@@ -1097,7 +1097,7 @@ shk ci init github --dry-run
 shk ci init github --mode audit
 shk ci init github --fail-on critical
 shk ci init github --upload-sarif
-shk ci init github --shk-version v0.8.4
+shk ci init github --shk-version v0.8.5
 shk ci init github --output .github/workflows/security.yml --force
 ```
 
