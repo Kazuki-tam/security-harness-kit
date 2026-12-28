@@ -1,3 +1,8 @@
 [advisories]
 # Keep advisories visible; compatible upstream updates removed the old XML exceptions.
-ignore = []
+# Exceptions are temporary and mirrored in deny.toml and shk.toml.
+ignore = [
+  # zbus < 6.9.0: local denial of service over D-Bus (Linux CLI and desktop app).
+  # Review by 2027-03-31; see deny.toml for the reason and removal condition.
+  "RUSTSEC-2026-0724",
+]
