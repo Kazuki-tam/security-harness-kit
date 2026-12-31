@@ -5,4 +5,8 @@ ignore = [
   # zbus < 6.9.0: local denial of service over D-Bus (Linux CLI and desktop app).
   # Review by 2027-03-31; see deny.toml for the reason and removal condition.
   "RUSTSEC-2026-0724",
+  # zbus 4.4.0 and zvariant 4.2.0 (through keyring 3): local denial of service
+  # over D-Bus. zbus 5 is on the fixed version. Same review date and removal.
+  "RUSTSEC-2026-0740",
+  "RUSTSEC-2026-0741",
 ]
