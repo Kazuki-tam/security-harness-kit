@@ -295,9 +295,11 @@ Use `--include-binary` or `scan.include_binary = true` to opt into scanning bina
 
 `shk scan` reads UTF-8, and UTF-16 with a byte order mark. A `.csv` or `.tsv` file that is not valid UTF-8 is read as CP932 (Shift_JIS), the usual encoding of CSV files saved by Japanese spreadsheet software, when the whole file is valid in it and does not look like damaged UTF-8. The scan then reports the info finding `scan.decoded_legacy_encoding`, because the encoding is a guess: a short EUC-JP file, for example, can also be valid CP932 and be read as the wrong characters. The file is also scanned without the guess, as described below, and what only that finds is reported too, so the guess never loses a match. A value that an `[[allowlist]]` `value_hash` covers without the guess stays silent when the guess cuts off its beginning. If the guess is wrong, convert the file to UTF-8 and scan again.
 
+A `.csv` or `.tsv` file that is CP932 except for a few bytes is read as CP932 too. Exports that cut fields to a number of bytes can leave half a character behind, and that does not hide the rest of the file. The bytes that are not part of a character are replaced, and the scan reports `scan.non_utf8_lossy` as well as `scan.decoded_legacy_encoding`.
+
 Any other input is scanned with invalid bytes replaced and reported as `scan.non_utf8_lossy` (info), since values in it may be missed. AI hooks and `shk mask` do not use the CP932 fallback.
 
-The desktop app's masking reads `.txt`, `.md`, `.json`, `.yaml`, `.yml`, `.csv` and `.log` files as CP932 under the same conditions. It also masks what only the file read without the guess shows, such as a key whose first letter was joined to a stray byte in front of it, and refuses a file that is valid in neither encoding.
+The desktop app's masking reads `.txt`, `.md`, `.json`, `.yaml`, `.yml`, `.csv` and `.log` files as CP932 under the same conditions. It also masks what only the file read without the guess shows, such as a key whose first letter was joined to a stray byte in front of it, and refuses a file that is not entirely valid in either encoding.
 
 ## Document Text Extraction
 
