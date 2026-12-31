@@ -18,6 +18,14 @@ ignore = [
   # entry, and the ones in .cargo/audit.toml and shk.toml, once Cargo.lock has
   # only zbus >= 6.9.0.
   { id = "RUSTSEC-2026-0724", reason = "temporary until 2027-03-31: local D-Bus denial of service on Linux; dependencies cannot use zbus >= 6.9.0 yet" },
+  # zbus and zvariant 4 can be made to use up memory, panic or drop the D-Bus
+  # connection by another local program: a denial of service on Linux, with no
+  # data exposure. The zbus 5 copy is on the fixed 5.19.2; the 4.4.0 copy comes
+  # in through keyring 3, and there is no 4.x fix. Review by 2027-03-31, when the
+  # shk.toml entries expire. Remove these entries, and the ones in
+  # .cargo/audit.toml and shk.toml, once zbus 4 is no longer in Cargo.lock.
+  { id = "RUSTSEC-2026-0740", reason = "temporary until 2027-03-31: local D-Bus denial of service on Linux; keyring 3 needs zbus 4, which has no fix" },
+  { id = "RUSTSEC-2026-0741", reason = "temporary until 2027-03-31: local D-Bus denial of service on Linux; keyring 3 needs zvariant 4, which has no fix" },
 ]
 
 [licenses]
