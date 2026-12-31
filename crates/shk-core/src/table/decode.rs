@@ -4,8 +4,8 @@
 use std::fmt;
 use std::path::Path;
 
-use encoding_rs::{Encoding, SHIFT_JIS, UTF_16BE, UTF_16LE};
-use zeroize::Zeroizing;
+use encoding_rs::{DecoderResult, Encoding, SHIFT_JIS, UTF_16BE, UTF_16LE};
+use zeroize::{Zeroize, Zeroizing};
 
 const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
 
@@ -67,6 +67,23 @@ impl UndecodableText {
         let (text, _) = encoding.codec().decode_with_bom_removal(&self.bytes);
         text.into_owned()
     }
+
+    /// The text read as CP932, with one replacement character for every byte
+    /// that is not part of a character, if the input is a CP932 file with some
+    /// damage. Systems that cut fields to a number of bytes leave half a
+    /// character behind, and one of those must not hide the rest of the file.
+    /// `None` if CP932 was not tried or is not what the input looks like.
+    pub fn to_damaged_cp932(&self) -> Option<String> {
+        if self.encoding != TextEncoding::Cp932 || is_mostly_utf8(&self.bytes) {
+            return None;
+        }
+        let mut text = decode_damaged_cp932(&self.bytes);
+        if !looks_like_cp932(&self.bytes, &text) {
+            text.zeroize();
+            return None;
+        }
+        Some(text)
+    }
 }
 
 /// UTF-16 encoding named by a leading byte order mark, if any.
@@ -107,10 +124,69 @@ fn is_damaged_utf8(bytes: &[u8]) -> bool {
     japanese * 5 >= non_ascii * 4
 }
 
-/// The number of CP932 bytes `ch` was decoded from.
+/// Whether at least half of the non-ASCII bytes are UTF-8 characters of any
+/// script. In CP932 text, such sequences are accidents and far fewer.
+fn is_mostly_utf8(bytes: &[u8]) -> bool {
+    let non_ascii = bytes.iter().filter(|b| !b.is_ascii()).count();
+    let valid: usize = bytes
+        .utf8_chunks()
+        .map(|chunk| chunk.valid().bytes().filter(|b| !b.is_ascii()).count())
+        .sum();
+    valid * 2 >= non_ascii
+}
+
+/// `bytes` read as CP932, with one replacement character for every byte that
+/// is not part of a character. An ASCII byte after half a character is kept,
+/// so delimiters, quotes and line breaks stay where they are.
+fn decode_damaged_cp932(bytes: &[u8]) -> String {
+    let mut decoder = SHIFT_JIS.new_decoder_without_bom_handling();
+    // Reserved in full: growing would leave copies of the text behind. No byte
+    // becomes more than three, and the decoder wants some room to spare.
+    let mut text = String::with_capacity(bytes.len() * 3 + 16);
+    let mut rest = bytes;
+    loop {
+        let (result, read) = decoder.decode_to_string_without_replacement(rest, &mut text, true);
+        rest = &rest[read..];
+        match result {
+            DecoderResult::InputEmpty => return text,
+            DecoderResult::OutputFull => text.reserve(rest.len() * 3 + 16),
+            DecoderResult::Malformed(len, _) => text.extend(std::iter::repeat_n(
+                char::REPLACEMENT_CHARACTER,
+                usize::from(len),
+            )),
+        }
+    }
+}
+
+/// Whether `text`, which is `bytes` read by [`decode_damaged_cp932`], is
+/// Japanese rather than another encoding that CP932 happens to accept in part.
+///
+/// The common characters (kana, punctuation, JIS level 1 kanji) start with
+/// 0x81 to 0x9F and have to make up 80% of the bytes that say something.
+/// EUC-JP, GBK, Big5 and Latin-1 use almost no such bytes. Half-width kana do
+/// not count either way, because any byte from 0xA1 to 0xDF is one.
+/// Windows-1252 has quotation marks in that range, but only in front of ASCII
+/// letters, so a quarter of the characters has to end in a non-ASCII byte.
+fn looks_like_cp932(bytes: &[u8], text: &str) -> bool {
+    let (mut offset, mut common, mut non_ascii_end, mut other) = (0, 0, 0, 0);
+    for ch in text.chars() {
+        let len = cp932_len(ch);
+        if len == 2 && matches!(bytes[offset], 0x81..=0x9f) {
+            common += 1;
+            non_ascii_end += usize::from(!bytes[offset + 1].is_ascii());
+        } else if !ch.is_ascii() && !matches!(ch, '\u{ff61}'..='\u{ff9f}') {
+            other += len;
+        }
+        offset += len;
+    }
+    common > 0 && common * 2 >= other * 4 && non_ascii_end * 4 >= common
+}
+
+/// The number of CP932 bytes `ch` was decoded from. A replacement character
+/// stands for one byte, since CP932 has none of its own.
 pub fn cp932_len(ch: char) -> usize {
     match ch {
-        '\0'..='\u{80}' | '\u{ff61}'..='\u{ff9f}' => 1,
+        '\0'..='\u{80}' | '\u{ff61}'..='\u{ff9f}' | char::REPLACEMENT_CHARACTER => 1,
         _ => 2,
     }
 }
@@ -297,6 +373,85 @@ mod tests {
             let (bytes, _, _) = SHIFT_JIS.encode(text);
             assert_eq!(decoded(&bytes, true), (text.into(), TextEncoding::Cp932));
         }
+    }
+
+    #[test]
+    fn half_a_character_does_not_hide_a_cp932_file() {
+        let sjis = |text: &str| SHIFT_JIS.encode(text).0.into_owned();
+        for (after, kept) in [
+            (&b",x\r\n"[..], ",x\r\n"),
+            (b"\"\r\n", "\"\r\n"),
+            (b"\t1\n", "\t1\n"),
+            (b"", ""),
+        ] {
+            let mut bytes = sjis("氏名,ｶﾅ\r\n見本,ﾐﾎﾝ\r\n備");
+            bytes.push(0x8d); // The first half of `考`.
+            bytes.extend_from_slice(after);
+            let err = failed(&bytes, true);
+            let text = err.to_damaged_cp932().unwrap();
+            assert_eq!(text, format!("氏名,ｶﾅ\r\n見本,ﾐﾎﾝ\r\n備\u{fffd}{kept}"));
+            assert_eq!(text.chars().map(cp932_len).sum::<usize>(), bytes.len());
+            // Only for callers that allow the guess.
+            assert!(failed(&bytes, false).to_damaged_cp932().is_none());
+        }
+        // Two bytes that are no character together.
+        let mut bytes = sjis("見本");
+        bytes.extend_from_slice(b"\x81\xad,");
+        bytes.extend_from_slice(&sjis("住所"));
+        let text = failed(&bytes, true).to_damaged_cp932().unwrap();
+        assert_eq!(text, "見本\u{fffd}\u{fffd},住所");
+    }
+
+    #[test]
+    fn other_encodings_are_not_damaged_cp932() {
+        let french = "nom,ville\nLefèvre,Orléans\nGérard,Besançon\nrenommé,é\n";
+        let russian = "имя,город\nПример,Москва\n";
+        let cases = [
+            ("latin-1", encoding_rs::WINDOWS_1252.encode(french).0),
+            (
+                "windows-1252 quotes",
+                encoding_rs::WINDOWS_1252
+                    .encode("a,“Hello” x\nb,it’s “Good” y\nc,“Best”\n")
+                    .0,
+            ),
+            ("windows-1251", encoding_rs::WINDOWS_1251.encode(russian).0),
+            (
+                "euc-jp",
+                encoding_rs::EUC_JP
+                    .encode("氏名,住所,電話番号\n見本太郎,東京都千代田区,なし\nサンプル花子,大阪府大阪市,あり\n")
+                    .0,
+            ),
+            (
+                "gbk",
+                encoding_rs::GBK
+                    .encode("姓名,地址,备注\n张三,北京市朝阳区,没有\n李四,上海市浦东新区,联系\n")
+                    .0,
+            ),
+            (
+                "big5",
+                encoding_rs::BIG5
+                    .encode("姓名,地址,備註\n陳小明,臺北市信義區,沒有\n林美麗,高雄市前鎮區,聯絡\n")
+                    .0,
+            ),
+            (
+                "euc-kr",
+                encoding_rs::EUC_KR
+                    .encode("이름,주소,비고\n홍길동,서울특별시 강남구,없음\n김철수,부산광역시,있음\n")
+                    .0,
+            ),
+        ];
+        for (name, bytes) in cases {
+            // A cut-off byte at the end rules out valid CP932 for all of them.
+            let mut bytes = bytes.into_owned();
+            bytes.extend_from_slice(b"\x81\n");
+            let err = failed(&bytes, true);
+            assert_eq!(err.encoding, TextEncoding::Cp932, "{name}");
+            assert_eq!(err.to_damaged_cp932(), None, "{name}");
+        }
+        // UTF-8 in another script, damaged.
+        let mut bytes = russian.as_bytes().to_vec();
+        bytes.extend_from_slice(b"\x81\n");
+        assert_eq!(failed(&bytes, true).to_damaged_cp932(), None);
     }
 
     #[test]

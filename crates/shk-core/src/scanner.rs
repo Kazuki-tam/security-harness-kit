@@ -1138,23 +1138,19 @@ fn scan_bytes_with_display(
     let mut text = match decode::decode_text(bytes, is_table) {
         Ok(decoded) => {
             if decoded.encoding == TextEncoding::Cp932 {
-                // The encoding is inferred, and a wrong guess garbles the
-                // text, so the guess is always reported.
-                notes.push(skipped_finding(
-                    "scan.decoded_legacy_encoding",
-                    display_rel.to_string(),
-                    "File is not valid UTF-8; scanned as CP932 (Shift_JIS), which is a guess — if it uses another encoding, convert it to UTF-8 and scan again"
-                        .into(),
-                ));
+                notes.push(cp932_guess_finding(display_rel));
                 cp932_source = decoded.source;
             }
             decoded.text
         }
         Err(undecodable) => {
+            let damaged_cp932 = undecodable.to_damaged_cp932();
             // Lossy decoding garbles legacy encodings, so pattern detection
             // on this file may be incomplete. Surface that instead of
             // silently reporting the file as clean.
-            let message = if undecodable.encoding.is_utf16() {
+            let message = if damaged_cp932.is_some() {
+                "Some bytes are not valid CP932 (Shift_JIS), such as a character that was cut in half; scanned without them — detection may be incomplete"
+            } else if undecodable.encoding.is_utf16() {
                 "File has a UTF-16 byte order mark but is not valid UTF-16; scanned with lossy decoding — detection may be incomplete"
             } else {
                 "File is not valid UTF-8; scanned with lossy decoding — detection may be incomplete"
@@ -1164,8 +1160,18 @@ fn scan_bytes_with_display(
                 display_rel.to_string(),
                 message.into(),
             ));
-            decoded_exactly = false;
-            undecodable.to_lossy()
+            match damaged_cp932 {
+                // Delimiters and line breaks are intact, so cells are too.
+                Some(text) => {
+                    notes.push(cp932_guess_finding(display_rel));
+                    cp932_source = Some(undecodable.bytes);
+                    text
+                }
+                None => {
+                    decoded_exactly = false;
+                    undecodable.to_lossy()
+                }
+            }
         }
     };
     let allowlisted = match &cp932_source {
@@ -1239,6 +1245,17 @@ fn scan_bytes_with_display(
     }
     text.zeroize();
     result
+}
+
+/// The encoding is inferred, and a wrong guess garbles the text, so the guess
+/// is always reported.
+fn cp932_guess_finding(display_rel: &str) -> Finding {
+    skipped_finding(
+        "scan.decoded_legacy_encoding",
+        display_rel.to_string(),
+        "File is not valid UTF-8; scanned as CP932 (Shift_JIS), which is a guess — if it uses another encoding, convert it to UTF-8 and scan again"
+            .into(),
+    )
 }
 
 /// Matches in `decoded` that are the rest of an allowlisted value. If the CP932
@@ -4075,6 +4092,43 @@ mod tests {
             res.findings
         );
         assert!(has_rule(&res.findings, "scan.non_utf8_lossy"));
+    }
+
+    #[test]
+    fn half_a_character_does_not_hide_a_cp932_table() {
+        // The note is cut in the middle of `考`, as in fixed-width exports.
+        let mut bytes = b"\x94\xf5\x8d,x\r\n".to_vec();
+        bytes.extend_from_slice(&cp932(&synthetic_japanese_table()));
+        // A stray byte still does not hide a key.
+        bytes.extend_from_slice(b"k,\x81");
+        bytes.extend_from_slice(synthetic_openai_key().as_bytes());
+        bytes.extend_from_slice(b",x\r\n");
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.csv"), &bytes).unwrap();
+        let res = scan_path(root.path(), ScanOptions::default()).unwrap();
+        let positions = rule_positions(&res.findings);
+        for expected in [
+            ("pii.ja.address", 3, 4),
+            ("pii.email", 3, 20),
+            ("secret.openai_api_key", 4, 4),
+        ] {
+            assert!(positions.contains(&expected), "{positions:?}");
+        }
+        // Both the guess and the loss are reported.
+        assert!(has_rule(&res.findings, "scan.decoded_legacy_encoding"));
+        assert!(has_rule(&res.findings, "scan.non_utf8_lossy"));
+
+        // `--table` classifies the columns.
+        let opts = ScanOptions {
+            table: Some(TableOptions::default()),
+            ..ScanOptions::default()
+        };
+        let mut bytes = cp932(&synthetic_japanese_table());
+        bytes.extend_from_slice(b"\x94\xf5\x8d,x,y\r\n");
+        fs::write(root.path().join("a.csv"), &bytes).unwrap();
+        let tables = scan_path(root.path(), opts).unwrap().tables.unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].not_classified, None);
     }
 
     #[test]
