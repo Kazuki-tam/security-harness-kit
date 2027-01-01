@@ -9,4 +9,7 @@ ignore = [
   # over D-Bus. zbus 5 is on the fixed version. Same review date and removal.
   "RUSTSEC-2026-0740",
   "RUSTSEC-2026-0741",
+  # zbus 4.4.0: deadlock in D-Bus services, which shk does not offer. Same review
+  # date and removal.
+  "RUSTSEC-2026-0752",
 ]

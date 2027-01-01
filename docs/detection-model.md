@@ -238,7 +238,7 @@ Findings tied to an advisory point at the `name` line of the package in the lock
 
 **Severity of `deps.vulnerable`.** The highest CVSS base score among the matching records decides (CVSS v4 is preferred over v3 within a record): 9.0 and above is `critical`, 7.0 `high`, 4.0 `medium`, 0.1 `low`, 0.0 `info`. Only the base metrics of a vector are scored. When no record has a usable score, the severity is `high`: about half of the RustSec vulnerability advisories carry no CVSS, and `cargo audit` and `cargo deny` fail on all of them too.
 
-**Messages.** `<package> <version>: <id> <summary>`, with ` (fixed: >=X)` for `deps.vulnerable` and `deps.unsound` when the matched range ends in a fix. The summary is cut at 80 characters, and control characters in anything taken from the lockfile, the advisory or `shk.toml` are shown escaped.
+**Messages.** `<package> <version>: <id> <summary>`, with ` (fixed: >=X)` for `deps.vulnerable` and `deps.unsound` when the matched range ends in a fix. When `X` is not a compatible update of the installed version but a fixed version in the same release line exists, that version comes first: ` (fixed: 5.19.3, or >=6.12.0)`. The summary is cut at 80 characters, and control characters in anything taken from the lockfile, the advisory or `shk.toml` are shown escaped.
 
 **Freshness.** The audit never fetches data on its own. The first line of human output and `data` in the JSON report say when the index was last fetched; `deps.data_stale` is reported when that is longer ago than `[deps].stale_after_hours`. An advisory reaches the OSV dump some time after RustSec or GitHub publish it, which no update interval can shorten.
 

@@ -563,8 +563,45 @@ pub struct AdvisoryMatch {
     pub summary: Option<String>,
     /// `X` of the `(fixed: >=X)` message suffix.
     pub fixed_label: Option<String>,
+    /// A fixed version the installed one can move to within its own release
+    /// line, when `fixed_label` is on a later line.
+    pub fixed_in_line: Option<String>,
     /// `fixed` versions above the installed one, ascending.
     pub fixed: Vec<String>,
+}
+
+/// Most fixed versions of one finding that are checked as an upgrade within
+/// the release line, so that a hostile record cannot make this quadratic.
+const MAX_IN_LINE_CANDIDATES: usize = 8;
+
+/// Whether Cargo takes `to` as a compatible update of `from`.
+fn same_release_line(from: &Version, to: &Version) -> bool {
+    from.major == to.major
+        && (from.major > 0 || from.minor == to.minor && (from.minor > 0 || from.patch == to.patch))
+}
+
+/// The lowest release among `hit`'s fixed versions that is in the release
+/// line of `version` and that none of `records` affects. `None` when the last
+/// fixed version, which the message names anyway, is in that line itself.
+fn fixed_in_line(version: &str, hit: &EntryHit, records: &[&IndexEntry]) -> Option<String> {
+    let installed = Version::parse(version).ok()?;
+    let last = Version::parse(hit.fixed_label.as_deref()?).ok()?;
+    if same_release_line(&installed, &last) {
+        return None;
+    }
+    hit.fixed_after
+        .iter()
+        .filter(|fixed| {
+            Version::parse(fixed)
+                .is_ok_and(|fixed| fixed.pre.is_empty() && same_release_line(&installed, &fixed))
+        })
+        .take(MAX_IN_LINE_CANDIDATES)
+        .find(|fixed| {
+            records
+                .iter()
+                .all(|record| entry_hit(record, fixed).is_none())
+        })
+        .cloned()
 }
 
 fn representative_rank(id: &str) -> u8 {
@@ -618,8 +655,13 @@ fn match_package(
         return Vec::new();
     };
     let mut by_group: BTreeMap<usize, Vec<(&IndexEntry, EntryHit)>> = BTreeMap::new();
+    // Every record of a group that names the package, matching or not.
+    let mut records: BTreeMap<usize, Vec<&IndexEntry>> = BTreeMap::new();
     let mut ungrouped = usize::MAX;
     for entry in entries {
+        if let Some(group) = groups.group(&entry.id) {
+            records.entry(group).or_default().push(entry);
+        }
         if let Some(hit) = entry_hit(entry, version) {
             // Every indexed id has a group; a stray one stands alone.
             let group = groups.group(&entry.id).unwrap_or_else(|| {
@@ -631,8 +673,8 @@ fn match_package(
     }
 
     let mut matches: Vec<AdvisoryMatch> = by_group
-        .into_values()
-        .map(|mut members| {
+        .into_iter()
+        .map(|(group, mut members)| {
             members.sort_by(|(a, _), (b, _)| {
                 (representative_rank(&a.id), &a.id).cmp(&(representative_rank(&b.id), &b.id))
             });
@@ -659,6 +701,9 @@ fn match_package(
                 .find(|(_, hit)| hit.fixed_label.is_some())
                 .map(|(_, hit)| hit)
                 .unwrap_or(representative_hit);
+            // A record of the group that does not match the installed version
+            // can still affect a fixed one.
+            let records = records.get(&group).map_or(&[][..], Vec::as_slice);
             // Bounded by what the matching records themselves hold: the ids
             // of a whole group can be far more than one finding should carry.
             let mut aliases: Vec<String> = members
@@ -676,6 +721,7 @@ fn match_package(
                 aliases,
                 summary: fallback.iter().find_map(|(entry, _)| entry.summary.clone()),
                 fixed_label: fixed_source.fixed_label.clone(),
+                fixed_in_line: fixed_in_line(version, fixed_source, records),
                 fixed: fixed_source.fixed_after.clone(),
             }
         })
@@ -898,6 +944,60 @@ mod tests {
             Some("Segmentation fault in time")
         );
         assert_eq!(ghsa_only.fixed_label.as_deref(), Some("0.2.23"));
+    }
+
+    #[test]
+    fn a_fix_in_the_installed_release_line_is_named() {
+        let entry = |id: &str, aliases: &[&str], events: &[Event]| IndexEntry {
+            id: id.into(),
+            aliases: aliases.iter().map(|alias| alias.to_string()).collect(),
+            summary: None,
+            severity: vec![],
+            informational: None,
+            categories: vec![],
+            versions: vec![],
+            ranges: vec![range("SEMVER", events)],
+        };
+        let in_line = |entries: Vec<IndexEntry>, version: &str| {
+            let db = AdvisoryDb::new(Index {
+                schema_version: crate::model::INDEX_SCHEMA_VERSION,
+                source: crate::model::SOURCE_OSV_CRATES_IO.into(),
+                packages: BTreeMap::from([("fx".to_string(), entries)]),
+            });
+            let mut matches = db.matches("fx", version);
+            assert_eq!(matches.len(), 1, "{version}");
+            matches.remove(0).fixed_in_line
+        };
+        // The shape of RUSTSEC-2026-0752: fixed on two release lines.
+        let two_lines = [
+            introduced("2.0.0"),
+            fixed("5.19.3"),
+            introduced("6.0.0-0"),
+            fixed("6.12.0"),
+        ];
+        let record = || entry("RUSTSEC-9999-0100", &["GHSA-fx"], &two_lines);
+        assert_eq!(in_line(vec![record()], "5.19.2").as_deref(), Some("5.19.3"));
+        // No fix in the line of 4.x; 6.x is already covered by `>=6.12.0`.
+        assert_eq!(in_line(vec![record()], "4.4.0"), None);
+        assert_eq!(in_line(vec![record()], "6.11.0"), None);
+
+        // Another record of the group still affects 5.19.3.
+        let wider = entry("GHSA-fx", &[], &[introduced("5.19.3"), fixed("5.19.4")]);
+        assert_eq!(in_line(vec![record(), wider], "5.19.2"), None);
+
+        // Below 1.0.0 the minor version is the line, and a pre-release is
+        // not an upgrade to suggest.
+        let zero = [
+            introduced("0"),
+            fixed("0.1.5-rc.1"),
+            introduced("0.1.5-rc.2"),
+            fixed("0.1.6"),
+            introduced("0.2.0"),
+            fixed("0.2.3"),
+        ];
+        let record = || entry("RUSTSEC-9999-0101", &[], &zero);
+        assert_eq!(in_line(vec![record()], "0.1.0").as_deref(), Some("0.1.6"));
+        assert_eq!(in_line(vec![record()], "0.0.9"), None);
     }
 
     #[test]
