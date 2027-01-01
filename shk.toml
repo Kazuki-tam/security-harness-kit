@@ -131,6 +131,12 @@ reason = "temporary: local D-Bus denial of service on Linux; keyring 3 needs zva
 package = "zvariant"
 expires = "2027-03-31"
 
+[[deps.ignore]]
+id = "RUSTSEC-2026-0752"
+reason = "temporary: deadlock in D-Bus services, which shk does not offer; keyring 3 needs zbus 4, which has no fix"
+package = "zbus"
+expires = "2027-03-31"
+
 # Allowlist / inline suppressions (spec §5.3). Prefer path-scoped rows; use value_hash only as an equality fingerprint.
 # Inline: # shk-ignore-next-line <rule_id>
 # Markdown: <!-- shk-ignore-next-line <rule_id> -->
