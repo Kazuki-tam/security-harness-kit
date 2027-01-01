@@ -29,11 +29,12 @@ jobs:
           new="$PWD/target/debug/shk$EXE"
           dl="$(mktemp -d)"; cd "$dl"
           curl -fsSLO "https://github.com/Kazuki-tam/security-harness-kit/releases/download/v0.8.5/$ASSET"
-          case "$ASSET" in *.zip) unzip -q "$ASSET" ;; *) tar xf "$ASSET" ;; esac
+          case "$ASSET" in *.zip) 7z x -y "$ASSET" >/dev/null ;; *) tar xf "$ASSET" ;; esac
           old="$dl/$(find . -name "shk$EXE" -type f | head -1)"
           "$old" --version; "$new" --version
           fail=0
           check() { if "${@:2}"; then echo "ok: $1"; else echo "FAIL: $1"; fail=1; fi; }
+          fails() { ! "$@"; }
           round() {
             w="$1"; r="$2"; n="$3"; d="$(mktemp -d)"; cd "$d"; git init -q .; "$w" init --yes >/dev/null
             echo 'SAMPLE_VALUE=placeholder' > p.txt
@@ -42,7 +43,7 @@ jobs:
             check "$n value" grep -q placeholder b.txt
             check "$n list" "$r" env key list
             check "$n delete" "$r" env key delete --all
-            check "$n gone" bash -c '! "$0" env decrypt e.txt -o z.txt --force' "$w"
+            check "$n gone" fails "$w" env decrypt e.txt -o z.txt --force
           }
           round "$old" "$new" old-to-new
           round "$new" "$old" new-to-old
