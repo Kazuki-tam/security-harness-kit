@@ -46,9 +46,20 @@ tempfile.workspace = true
 libc.workspace = true
 dotenvx.workspace = true
 arboard.workspace = true
-keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "linux-native-async-persistent", "async-io", "crypto-rust"] }
+keyring-core = "1.1"
 fs2 = "0.4.3"
 wait-timeout = "0.2.1"
+
+# The stores that `keyring` 4 uses, without its process-wide connection: see
+# `os_credential` in src/env_store.rs.
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = { version = "1", default-features = false }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [dev-dependencies]
 encoding_rs.workspace = true

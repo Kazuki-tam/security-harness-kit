@@ -902,7 +902,7 @@ shk env dotenvx delete --key DOTENV_PRIVATE_KEY_PRODUCTION
 shk env dotenvx delete --all
 ```
 
-This command group stores dotenvx private keys in the env secret store configured by `[env].secret_store` in `shk.toml`. The default backend is the OS keyring (macOS Keychain, Windows Credential Manager, or Linux Secret Service / keyutils depending on platform support). When `secret_store = "1password"`, the same keys are stored as tagged 1Password items in the configured vault.
+This command group stores dotenvx private keys in the env secret store configured by `[env].secret_store` in `shk.toml`. The default backend is the OS keyring (macOS Keychain, Windows Credential Manager, or the Linux Secret Service). When `secret_store = "1password"`, the same keys are stored as tagged 1Password items in the configured vault.
 
 `import-keys` reads only `DOTENV_PRIVATE_KEY` and `DOTENV_PRIVATE_KEY_<ENV>` entries from a `.env.keys`-style file. Raw key values are never printed. `run` reads the stored keys for the current project and invokes `dotenvx run -- <command>` with those values present only in the child process environment. Its output is not redacted; [`shk env run`](#output-redaction) redacts decrypted values. `delete` requires an explicit target: `--all`, `--key <DOTENV_PRIVATE_KEY*>`, or `--env <name>`.
 

@@ -19,6 +19,8 @@ use shk_core::policy::SecretStoreBackend;
 const DOTENVX_SERVICE: &str = "security-harness-kit/dotenvx";
 const DOTENVX_INDEX_KEY: &str = "__index";
 const KEYRING_TRANSACTION_KEY: &str = "__transaction_v1";
+/// What a journal holds when it is done but could not be deleted.
+const CLEARED_TRANSACTION: &str = "{}";
 const SHK_ENV_SERVICE: &str = "security-harness-kit/env";
 const SHK_PSEUDONYMIZE_SERVICE: &str = "security-harness-kit/pseudonymize";
 const SHK_OP_PATH_ENV: &str = "SHK_OP_PATH";
@@ -361,14 +363,18 @@ pub fn open_env_stores(project: &ProjectIdentity, policy: &Policy) -> Result<Env
 
 pub fn is_secret_store_unavailable(err: &anyhow::Error) -> bool {
     err.chain().any(|source| {
-        source.downcast_ref::<keyring::Error>().is_some_and(|err| {
-            matches!(
-                err,
-                keyring::Error::PlatformFailure(_) | keyring::Error::NoStorageAccess(_)
-            )
-        }) || source
-            .downcast_ref::<OnePasswordError>()
-            .is_some_and(|err| err.unavailable)
+        source
+            .downcast_ref::<keyring_core::Error>()
+            .is_some_and(|err| {
+                matches!(
+                    err,
+                    keyring_core::Error::PlatformFailure(_)
+                        | keyring_core::Error::NoStorageAccess(_)
+                )
+            })
+            || source
+                .downcast_ref::<OnePasswordError>()
+                .is_some_and(|err| err.unavailable)
     })
 }
 
@@ -407,6 +413,40 @@ struct KeyringTransaction {
 
 struct KeyringSecretStore {
     service: &'static str,
+    open_entry: fn(&str, &str) -> Result<keyring_core::Entry>,
+}
+
+/// Whether the OS credential store refused the operation, rather than failed.
+fn is_refused(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref(),
+        Some(keyring_core::Error::NoStorageAccess(_))
+    )
+}
+
+/// Returns the OS credential store entry for `service` and `account`.
+///
+/// It opens the store for each entry. A store that is kept for the life of the
+/// process, as `keyring` 4 does, stops working in the desktop app when the Linux
+/// Secret Service restarts, and never recovers from a failed first connection.
+fn os_credential(service: &str, account: &str) -> Result<keyring_core::Entry> {
+    #[cfg(target_os = "macos")]
+    use apple_native_keyring_store::keychain::Store;
+    use keyring_core::api::CredentialStoreApi;
+    #[cfg(windows)]
+    use windows_native_keyring_store::Store;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    use zbus_secret_service_keyring_store::Store;
+
+    // shk 0.8.5 and earlier (`keyring` 3) search for this attribute first, and
+    // can only unlock an item that has it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let modifiers = Some(&std::collections::HashMap::from([("target", "default")]));
+    #[cfg(any(windows, target_os = "macos"))]
+    let modifiers = None;
+
+    let store = Store::new().context("open OS credential store")?;
+    Ok(store.build(service, account, modifiers)?)
 }
 
 impl KeyringSecretStore {
@@ -416,7 +456,10 @@ impl KeyringSecretStore {
             StoreKind::Dotenvx => DOTENVX_SERVICE,
             StoreKind::Pseudonymize => SHK_PSEUDONYMIZE_SERVICE,
         };
-        Self { service }
+        Self {
+            service,
+            open_entry: os_credential,
+        }
     }
 
     pub(crate) fn account(project: &ProjectIdentity, key: &str) -> String {
@@ -442,7 +485,7 @@ impl KeyringSecretStore {
 
     fn write_index(&self, project: &ProjectIdentity, index: &BTreeSet<String>) -> Result<()> {
         if index.is_empty() {
-            return self.delete_raw(&Self::index_account(project));
+            return self.delete_or_overwrite(&Self::index_account(project), r#"{"keys":[]}"#);
         }
         let body = serde_json::to_string(&KeyIndex {
             keys: index.iter().cloned().collect(),
@@ -465,10 +508,9 @@ impl KeyringSecretStore {
     }
 
     fn recover_transaction(&self, project: &ProjectIdentity) -> Result<()> {
-        let Some(raw) = self.get_raw(&Self::transaction_account(project))? else {
+        let Some(raw) = self.read_transaction(project)? else {
             return Ok(());
         };
-        let raw = Zeroizing::new(raw);
         let mut transaction = match serde_json::from_str::<KeyringTransaction>(&raw) {
             Ok(transaction) => transaction,
             Err(err) => {
@@ -476,16 +518,22 @@ impl KeyringSecretStore {
                     "warning: ignoring corrupt keyring transaction journal for {}: {err}",
                     project.root.display()
                 );
-                return self
-                    .delete_raw(&Self::transaction_account(project))
-                    .context("clear corrupt keyring transaction journal");
+                return self.clear_transaction(project);
             }
         };
         let result = self.apply_transaction(project, &mut transaction);
         if let Some(value) = transaction.value.as_mut() {
             value.zeroize();
         }
-        result
+        match result {
+            // The OS refused the change and the journal is gone, so the store is
+            // consistent and the caller's own operation can go on.
+            Err(err) if is_refused(&err) && self.read_transaction(project)?.is_none() => {
+                eprintln!("warning: could not finish an interrupted keyring change: {err:#}");
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     fn recover_transaction_before_read(&self, project: &ProjectIdentity) -> Result<()> {
@@ -493,7 +541,7 @@ impl KeyringSecretStore {
         // the same lock as writers and replay it before observing the value or
         // index. A writer that starts after the journal check linearizes after
         // this read, so no lock is needed when the journal is absent.
-        if self.get_raw(&Self::transaction_account(project))?.is_some() {
+        if self.read_transaction(project)?.is_some() {
             with_secret_store_lock(project, self.service, || self.recover_transaction(project))?;
         }
         Ok(())
@@ -504,48 +552,98 @@ impl KeyringSecretStore {
         project: &ProjectIdentity,
         transaction: &mut KeyringTransaction,
     ) -> Result<()> {
-        let account = Self::account(project, &transaction.key);
+        let key = &transaction.key;
+        let account = Self::account(project, key);
         let mut index = self.read_index(project)?;
-        match transaction.operation {
+        let applied = match transaction.operation {
             KeyringTransactionOperation::Put => {
                 let value = transaction
                     .value
                     .as_deref()
                     .ok_or_else(|| anyhow!("keyring put transaction has no value"))?;
+                index.insert(key.clone());
                 self.put_raw(&account, value)
-                    .with_context(|| format!("store {} in OS credential store", transaction.key))?;
-                index.insert(transaction.key.clone());
+                    .with_context(|| format!("store {key} in OS credential store"))
             }
             KeyringTransactionOperation::Delete => {
-                self.delete_raw(&account).with_context(|| {
-                    format!("delete {} from OS credential store", transaction.key)
-                })?;
-                index.remove(&transaction.key);
+                index.remove(key);
+                self.delete_raw(&account)
+                    .with_context(|| format!("delete {key} from OS credential store"))
             }
+        };
+        let applied = applied.and_then(|()| {
+            self.write_index(project, &index)
+                .context("update keyring index during transaction")
+        });
+        if let Err(err) = applied {
+            // macOS can refuse to change an item that another app created. Drop the
+            // journal then: replaying it would fail every later read and write of
+            // this project's keys. After any other error the outcome is unknown, so
+            // the next access replays the journal.
+            if is_refused(&err) {
+                // Best effort: the OS may refuse these too.
+                let _ = self.index_as_stored(project, key);
+                self.clear_transaction(project)?;
+            }
+            return Err(err);
         }
-        self.write_index(project, &index)
-            .context("update keyring index during transaction")?;
-        self.delete_raw(&Self::transaction_account(project))
+        self.clear_transaction(project)
+    }
+
+    /// Lists `key` in the index if the store holds it, and only then.
+    fn index_as_stored(&self, project: &ProjectIdentity, key: &str) -> Result<()> {
+        let stored = self
+            .get_raw(&Self::account(project, key))?
+            .map(Zeroizing::new)
+            .is_some();
+        let mut index = self.read_index(project)?;
+        let changed = if stored {
+            index.insert(key.to_string())
+        } else {
+            index.remove(key)
+        };
+        if changed {
+            self.write_index(project, &index)?;
+        }
+        Ok(())
+    }
+
+    fn read_transaction(&self, project: &ProjectIdentity) -> Result<Option<Zeroizing<String>>> {
+        let raw = self.get_raw(&Self::transaction_account(project))?;
+        Ok(raw
+            .filter(|raw| raw != CLEARED_TRANSACTION)
+            .map(Zeroizing::new))
+    }
+
+    fn clear_transaction(&self, project: &ProjectIdentity) -> Result<()> {
+        self.delete_or_overwrite(&Self::transaction_account(project), CLEARED_TRANSACTION)
             .context("clear keyring transaction journal")
     }
 
+    /// Deletes one of shk's own records, or sets it to `empty` when the OS refuses
+    /// to delete it (see `apply_transaction`).
+    fn delete_or_overwrite(&self, account: &str, empty: &str) -> Result<()> {
+        self.delete_raw(account)
+            .or_else(|err| self.put_raw(account, empty).map_err(|_| err))
+    }
+
     fn put_raw(&self, account: &str, value: &str) -> Result<()> {
-        keyring::Entry::new(self.service, account)?
+        (self.open_entry)(self.service, account)?
             .set_password(value)
             .map_err(Into::into)
     }
 
     fn get_raw(&self, account: &str) -> Result<Option<String>> {
-        match keyring::Entry::new(self.service, account)?.get_password() {
+        match (self.open_entry)(self.service, account)?.get_password() {
             Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(err.into()),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(err) => Err(err).context("read from OS credential store"),
         }
     }
 
     fn delete_raw(&self, account: &str) -> Result<()> {
-        match keyring::Entry::new(self.service, account)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        match (self.open_entry)(self.service, account)?.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(err) => Err(err.into()),
         }
     }
@@ -2617,6 +2715,203 @@ mod tests {
             store.list_keys(&sample_project()).unwrap(),
             BTreeSet::from(["DOTENV_PRIVATE_KEY".to_string()])
         );
+    }
+
+    thread_local! {
+        static MOCK_KEYRING: Arc<keyring_core::mock::Store> =
+            keyring_core::mock::Store::new().unwrap();
+        /// Accounts that refuse changes, and whether they can be read.
+        static REFUSED: std::cell::RefCell<BTreeMap<String, bool>> = Default::default();
+    }
+
+    /// An item that the OS does not let shk change.
+    struct RefusedCredential {
+        entry: keyring_core::Entry,
+        readable: bool,
+    }
+
+    impl keyring_core::api::CredentialApi for RefusedCredential {
+        fn set_secret(&self, _secret: &[u8]) -> keyring_core::Result<()> {
+            Err(keyring_core::Error::NoStorageAccess("refused".into()))
+        }
+
+        fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+            if !self.readable {
+                return Err(keyring_core::Error::PlatformFailure("cancelled".into()));
+            }
+            self.entry.get_secret()
+        }
+
+        fn delete_credential(&self) -> keyring_core::Result<()> {
+            self.entry.get_secret()?;
+            self.set_secret(&[])
+        }
+
+        fn get_credential(&self) -> keyring_core::Result<Option<Arc<keyring_core::Credential>>> {
+            Ok(None)
+        }
+
+        fn get_specifiers(&self) -> Option<(String, String)> {
+            None
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn mock_credential(service: &str, account: &str) -> Result<keyring_core::Entry> {
+        use keyring_core::api::CredentialStoreApi;
+        let entry = MOCK_KEYRING.with(|store| store.build(service, account, None))?;
+        if let Some(readable) = REFUSED.with_borrow(|accounts| accounts.get(account).copied()) {
+            let entry = Arc::new(RefusedCredential { entry, readable });
+            return Ok(keyring_core::Entry::new_with_credential(entry));
+        }
+        Ok(entry)
+    }
+
+    fn refuse_changes(account: &str, readable: bool) {
+        REFUSED.with_borrow_mut(|accounts| accounts.insert(account.to_string(), readable));
+    }
+
+    fn mock_store_with_two_keys() -> (KeyringSecretStore, ProjectIdentity) {
+        let store = KeyringSecretStore {
+            service: SHK_ENV_SERVICE,
+            open_entry: mock_credential,
+        };
+        let project = sample_project();
+        store.put(&project, "A", "one").unwrap();
+        store.put(&project, "B", "two").unwrap();
+        (store, project)
+    }
+
+    fn fail_next_call(account: &str, error: keyring_core::Error) {
+        let entry = mock_credential(SHK_ENV_SERVICE, account).unwrap();
+        let credential: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
+        credential.set_error(error);
+    }
+
+    fn write_journal(
+        store: &KeyringSecretStore,
+        project: &ProjectIdentity,
+        operation: KeyringTransactionOperation,
+        key: &str,
+        value: Option<&str>,
+    ) {
+        let journal = KeyringTransaction {
+            operation,
+            key: key.to_string(),
+            value: value.map(str::to_string),
+        };
+        store.write_transaction(project, &journal).unwrap();
+    }
+
+    fn keys(keys: &[&str]) -> BTreeSet<String> {
+        keys.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn a_refused_change_does_not_block_other_keys() {
+        let (store, project) = mock_store_with_two_keys();
+        refuse_changes(&KeyringSecretStore::account(&project, "A"), true);
+        for result in [store.put(&project, "A", "new"), store.delete(&project, "A")] {
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("refused"), "{err}");
+            assert!(store.read_transaction(&project).unwrap().is_none());
+        }
+        assert_eq!(store.get(&project, "A").unwrap().as_deref(), Some("one"));
+        assert_eq!(store.list_keys(&project).unwrap(), keys(&["A", "B"]));
+        store.delete(&project, "B").unwrap();
+        assert_eq!(store.list_keys(&project).unwrap(), keys(&["A"]));
+    }
+
+    #[test]
+    fn an_item_that_cannot_be_read_or_changed_does_not_block_other_keys() {
+        let (store, project) = mock_store_with_two_keys();
+        refuse_changes(&KeyringSecretStore::account(&project, "A"), false);
+        assert!(store.delete(&project, "A").is_err());
+        assert!(store.put(&project, "A", "new").is_err());
+        assert_eq!(store.get(&project, "B").unwrap().as_deref(), Some("two"));
+        assert_eq!(store.list_keys(&project).unwrap(), keys(&["A", "B"]));
+    }
+
+    #[test]
+    fn a_refused_index_change_does_not_block_the_keys() {
+        let (store, project) = mock_store_with_two_keys();
+        refuse_changes(&KeyringSecretStore::index_account(&project), true);
+        assert!(store.delete(&project, "A").is_err());
+        assert_eq!(store.get(&project, "A").unwrap(), None);
+        assert_eq!(store.get(&project, "B").unwrap().as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn a_refused_replay_does_not_fail_the_read_that_found_it() {
+        let (store, project) = mock_store_with_two_keys();
+        refuse_changes(&KeyringSecretStore::account(&project, "A"), true);
+        let delete = KeyringTransactionOperation::Delete;
+        write_journal(&store, &project, delete, "A", None);
+        assert_eq!(store.get(&project, "B").unwrap().as_deref(), Some("two"));
+        assert_eq!(store.list_keys(&project).unwrap(), keys(&["A", "B"]));
+    }
+
+    #[test]
+    fn a_refused_replay_lists_a_key_that_was_already_stored() {
+        let (store, project) = mock_store_with_two_keys();
+        let account = KeyringSecretStore::account(&project, "C");
+        store.put_raw(&account, "three").unwrap();
+        refuse_changes(&account, true);
+        let put = KeyringTransactionOperation::Put;
+        write_journal(&store, &project, put, "C", Some("three"));
+        assert_eq!(store.list_keys(&project).unwrap(), keys(&["A", "B", "C"]));
+    }
+
+    #[test]
+    fn a_change_with_an_unknown_outcome_is_replayed() {
+        let (store, project) = mock_store_with_two_keys();
+        let account = KeyringSecretStore::account(&project, "A");
+        let error = keyring_core::Error::PlatformFailure("connection lost".into());
+        fail_next_call(&account, error);
+        assert!(store.put(&project, "A", "new").is_err());
+        assert!(store.read_transaction(&project).unwrap().is_some());
+        assert_eq!(store.get(&project, "A").unwrap().as_deref(), Some("new"));
+        assert!(store.read_transaction(&project).unwrap().is_none());
+    }
+
+    #[test]
+    fn records_that_cannot_be_deleted_are_emptied() {
+        let (store, project) = mock_store_with_two_keys();
+        let refuse_next_call = |account: &str| {
+            let error = keyring_core::Error::NoStorageAccess("refused".into());
+            fail_next_call(account, error);
+        };
+        refuse_next_call(&KeyringSecretStore::index_account(&project));
+        store.write_index(&project, &BTreeSet::new()).unwrap();
+        assert!(store.list_keys(&project).unwrap().is_empty());
+
+        let delete = KeyringTransactionOperation::Delete;
+        write_journal(&store, &project, delete, "A", None);
+        let journal = KeyringSecretStore::transaction_account(&project);
+        refuse_next_call(&journal);
+        store.clear_transaction(&project).unwrap();
+        assert_eq!(
+            store.get_raw(&journal).unwrap().as_deref(),
+            Some(CLEARED_TRANSACTION)
+        );
+        assert_eq!(store.get(&project, "A").unwrap().as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn store_failures_are_unavailable_but_a_missing_entry_is_not() {
+        let locked = || Box::new(std::io::Error::other("locked"));
+        for err in [
+            keyring_core::Error::PlatformFailure(locked()),
+            keyring_core::Error::NoStorageAccess(locked()),
+        ] {
+            let err = anyhow::Error::new(err).context("open OS credential store");
+            assert!(is_secret_store_unavailable(&err), "{err:#}");
+        }
+        let missing = anyhow::Error::new(keyring_core::Error::NoEntry);
+        assert!(!is_secret_store_unavailable(&missing));
     }
 }
 

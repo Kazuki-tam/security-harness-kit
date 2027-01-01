@@ -90,7 +90,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y dbus gnome-keyring
-          dbus-run-session -- ./.github/scripts/ci/test-linux-env-store.sh target/release/shk
+          dbus-run-session -- ./.github/scripts/ci/test-env-store.sh target/release/shk
+
+      - name: env store end-to-end (macOS, Windows)
+        if: runner.os != 'Linux'
+        # An unexpected keychain prompt would wait forever.
+        timeout-minutes: 5
+        shell: bash
+        run: ./.github/scripts/ci/test-env-store.sh "target/release/shk${{ runner.os == 'Windows' && '.exe' || '' }}"
 
       - name: version (Unix)
         if: runner.os != 'Windows'
