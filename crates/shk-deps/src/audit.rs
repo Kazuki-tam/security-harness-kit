@@ -299,7 +299,13 @@ fn advisory_finding(
     if matches!(advisory.rule, Rule::Vulnerable | Rule::Unsound)
         && let Some(fixed) = &advisory.fixed_label
     {
-        message.push_str(&format!(" (fixed: >={})", escape_control(fixed)));
+        // `>=X` alone would hide a fix that needs no major upgrade.
+        let in_line = advisory
+            .fixed_in_line
+            .as_deref()
+            .map(|version| format!("{}, or ", escape_control(version)))
+            .unwrap_or_default();
+        message.push_str(&format!(" (fixed: {in_line}>={})", escape_control(fixed)));
     }
     DepsFinding {
         finding: Finding {
@@ -622,6 +628,46 @@ mod tests {
                     .is_some_and(|dependency| dependency.package == package)
             })
             .unwrap()
+    }
+
+    #[test]
+    fn the_message_names_a_fix_in_the_installed_release_line_first() {
+        let message = |fixed_in_line: Option<&str>| {
+            advisory_finding(
+                &LockfileRef {
+                    path: "Cargo.lock".into(),
+                    display: "Cargo.lock".into(),
+                    unfollowed_symlink: false,
+                },
+                &LockedPackage {
+                    name: "fx".into(),
+                    version: "5.19.2".into(),
+                    source: PackageSource::CratesIo,
+                    line: 1,
+                    column: 1,
+                },
+                AdvisoryMatch {
+                    rule: Rule::Vulnerable,
+                    severity: Severity::Medium,
+                    advisory_id: "RUSTSEC-9999-0100".into(),
+                    aliases: vec![],
+                    summary: None,
+                    fixed_label: Some("6.12.0".into()),
+                    fixed_in_line: fixed_in_line.map(str::to_owned),
+                    fixed: vec![],
+                },
+            )
+            .finding
+            .message
+        };
+        assert_eq!(
+            message(Some("5.19.3")),
+            "fx 5.19.2: RUSTSEC-9999-0100 (fixed: 5.19.3, or >=6.12.0)"
+        );
+        assert_eq!(
+            message(None),
+            "fx 5.19.2: RUSTSEC-9999-0100 (fixed: >=6.12.0)"
+        );
     }
 
     #[test]
