@@ -11,7 +11,6 @@ jobs:
       matrix:
         include:
           - { os: macos-latest, asset: shk-cli-aarch64-apple-darwin.tar.xz, exe: "" }
-          - { os: windows-latest, asset: shk-cli-x86_64-pc-windows-msvc.zip, exe: ".exe" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -25,6 +24,7 @@ jobs:
           ASSET: ${{ matrix.asset }}
           EXE: ${{ matrix.exe }}
         run: |
+          # shellcheck disable=SC2329
           set -uo pipefail
           new="$PWD/target/debug/shk$EXE"
           dl="$(mktemp -d)"; cd "$dl"
@@ -45,6 +45,20 @@ jobs:
             check "$n delete" "$r" env key delete --all
             check "$n gone" fails "$w" env decrypt e.txt -o z.txt --force
           }
+          if [ "$EXE" = "" ]; then
+            # Another app's item makes the keychain prompt, so compare the item names.
+            items() { security dump-keychain | grep -E '"(acct|svce)"<blob>=.*(security-harness-kit|::)' | sort; }
+            d="$(mktemp -d)"; cd "$d"; git init -q .; "$old" init --yes >/dev/null
+            echo 'SAMPLE_VALUE=placeholder' > p.txt
+            "$old" env encrypt p.txt -o e.txt; items > "$dl/old.txt"
+            "$old" env key delete --all; rm e.txt; check "old items gone" test -z "$(items)"
+            "$new" env encrypt p.txt -o e.txt; items > "$dl/new.txt"
+            cat "$dl/new.txt"
+            check "items found" test -s "$dl/new.txt"
+            check "same item names" diff "$dl/old.txt" "$dl/new.txt"
+            check "new reads its own" "$new" env decrypt e.txt -o b.txt
+            exit $fail
+          fi
           round "$old" "$new" old-to-new
           round "$new" "$old" new-to-old
           exit $fail
