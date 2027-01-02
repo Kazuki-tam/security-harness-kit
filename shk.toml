@@ -112,31 +112,6 @@ reason = "unmaintained notice only, no vulnerability reported; used for UTC time
 package = "chrono"
 expires = "2027-05-31"
 
-# Also in .cargo/audit.toml. deny.toml has the removal condition.
-[[deps.ignore]]
-id = "RUSTSEC-2026-0724"
-reason = "temporary: local D-Bus denial of service on Linux; dependencies cannot use zbus >= 6.9.0 yet"
-package = "zbus"
-expires = "2027-03-31"
-
-[[deps.ignore]]
-id = "RUSTSEC-2026-0740"
-reason = "temporary: local D-Bus denial of service on Linux; keyring 3 needs zbus 4, which has no fix"
-package = "zbus"
-expires = "2027-03-31"
-
-[[deps.ignore]]
-id = "RUSTSEC-2026-0741"
-reason = "temporary: local D-Bus denial of service on Linux; keyring 3 needs zvariant 4, which has no fix"
-package = "zvariant"
-expires = "2027-03-31"
-
-[[deps.ignore]]
-id = "RUSTSEC-2026-0752"
-reason = "temporary: deadlock in D-Bus services, which shk does not offer; keyring 3 needs zbus 4, which has no fix"
-package = "zbus"
-expires = "2027-03-31"
-
 # Allowlist / inline suppressions (spec §5.3). Prefer path-scoped rows; use value_hash only as an equality fingerprint.
 # Inline: # shk-ignore-next-line <rule_id>
 # Markdown: <!-- shk-ignore-next-line <rule_id> -->

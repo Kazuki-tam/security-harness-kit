@@ -308,7 +308,7 @@ The project key lives in the same backend as env keys (`[env].secret_store`); se
 
 ## Env Secret Store
 
-`shk env` stores dotenv private keys outside the repository. By default it uses the **OS keyring** (macOS Keychain, Windows Credential Manager, or Linux Secret Service / keyutils). Teams can opt in to **1Password** for shared vault distribution, centralized revocation, and Business audit logs.
+`shk env` stores dotenv private keys outside the repository. By default it uses the **OS keyring** (macOS Keychain, Windows Credential Manager, or the Linux Secret Service). Teams can opt in to **1Password** for shared vault distribution, centralized revocation, and Business audit logs.
 
 The 1Password backend requires the [1Password CLI (`op`)](https://www.1password.dev/cli/get-started), version `2.24.0` or later. Install and sign in to `op` before enabling the backend. Confirm the setup with:
 

@@ -5949,7 +5949,7 @@ mod tests {
             assert!(pseudonymize_key_status_with(root, &failing).is_err());
 
             let unavailable = |_: &crate::env_store::ProjectIdentity, _: &Policy| {
-                Err(anyhow::Error::new(keyring::Error::NoStorageAccess(
+                Err(anyhow::Error::new(keyring_core::Error::NoStorageAccess(
                     Box::new(std::io::Error::other("locked")),
                 )))
             };

@@ -978,16 +978,38 @@ fn key_delete_with_store(
         return Ok(());
     }
 
-    for key in &targets {
-        store
-            .delete(project, key)
-            .with_context(|| format!("delete {key}"))?;
-    }
-    println!("Deleted {} native env private key(s)", targets.len());
-    for note in dotenvx_readoption_notes(dotenvx_store, project, &targets) {
+    let (deleted, result) = delete_keys(store, project, targets);
+    println!("Deleted {} native env private key(s)", deleted.len());
+    for note in dotenvx_readoption_notes(dotenvx_store, project, &deleted) {
         println!("{note}");
     }
-    Ok(())
+    result
+}
+
+/// Deletes every key it can, so that one refused deletion does not keep the
+/// others stored. Returns the deleted keys, and the first error if any failed.
+fn delete_keys(
+    store: &dyn SecretStore,
+    project: &ProjectIdentity,
+    keys: Vec<String>,
+) -> (Vec<String>, Result<()>) {
+    let mut deleted = Vec::new();
+    let mut failed = Vec::new();
+    let mut first_error = None;
+    for key in keys {
+        match store.delete(project, &key) {
+            Ok(()) => deleted.push(key),
+            Err(err) => {
+                failed.push(key);
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    let result = match first_error {
+        Some(err) => Err(err.context(format!("delete {}", failed.join(", ")))),
+        None => Ok(()),
+    };
+    (deleted, result)
 }
 
 /// After native keys were deleted, describe imported dotenvx copies that are
@@ -1108,13 +1130,9 @@ fn dotenvx_delete_with_store(
         return Ok(());
     }
 
-    for key in &targets {
-        store
-            .delete(project, key)
-            .with_context(|| format!("delete {key}"))?;
-    }
-    println!("Deleted {} dotenvx private key(s)", targets.len());
-    Ok(())
+    let (deleted, result) = delete_keys(store, project, targets);
+    println!("Deleted {} dotenvx private key(s)", deleted.len());
+    result
 }
 
 pub fn dotenvx_run(cwd: &Path, args: DotenvxRunArgs) -> Result<()> {
@@ -2308,6 +2326,9 @@ mod tests {
         }
 
         fn delete(&self, project: &ProjectIdentity, key: &str) -> Result<()> {
+            if key == self.fail_key {
+                bail!("simulated deletion failure for {key}");
+            }
             self.inner.delete(project, key)
         }
 
@@ -2466,6 +2487,25 @@ mod tests {
             store.list_keys(&project).unwrap(),
             BTreeSet::from(["DOTENV_PRIVATE_KEY".to_string()])
         );
+    }
+
+    #[test]
+    fn a_failed_deletion_does_not_keep_the_other_keys() {
+        let project = ProjectIdentity {
+            root: PathBuf::from("/repo/app"),
+            project_id: None,
+        };
+        let store = FailingRollbackSecretStore::new("A");
+        for key in ["A", "B"] {
+            store.put(&project, key, "value").unwrap();
+        }
+        let keys = vec!["A".to_string(), "B".to_string()];
+        let (deleted, result) = delete_keys(&store, &project, keys);
+        assert_eq!(deleted, ["B"]);
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.starts_with("delete A: simulated"), "{err}");
+        assert!(store.get(&project, "A").unwrap().is_some());
+        assert!(store.get(&project, "B").unwrap().is_none());
     }
 
     #[test]
@@ -4619,7 +4659,7 @@ mod tests {
 
         fn get(&self, _project: &ProjectIdentity, _key: &str) -> Result<Option<String>> {
             if self.unavailable {
-                Err(anyhow::Error::new(keyring::Error::NoStorageAccess(
+                Err(anyhow::Error::new(keyring_core::Error::NoStorageAccess(
                     Box::new(std::io::Error::other("locked")),
                 )))
             } else {
