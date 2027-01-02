@@ -35,6 +35,14 @@ echo "ok: env run injects the decrypted value"
 "$shk" env key list | grep -q 'DOTENV_PRIVATE_KEY'
 echo "ok: key list shows the stored key"
 
+if [[ "$os" == Darwin ]]; then
+  security delete-generic-password -s security-harness-kit/env -a "$(pwd -P)::__index" >/dev/null
+  "$shk" env key list >"$project/list.txt"
+  grep -q 'no indexed private keys' "$project/list.txt"
+  grep -q '  - DOTENV_PRIVATE_KEY' "$project/list.txt"
+  echo "ok: key list shows a key that the index misses"
+fi
+
 "$shk" env key delete --all >/dev/null
 if "$shk" env decrypt enc.txt -o back2.txt --force >/dev/null 2>"$project/err.txt"; then
   echo "FAIL: decrypt succeeded after the key was deleted" >&2

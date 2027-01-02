@@ -362,7 +362,27 @@ fn key_list_with(cwd: &Path, open_stores: EnvStoreOpener<'_>) -> Result<()> {
             println!("  - {key}");
         }
     }
+    print_unindexed_keys(stores.native.as_ref(), &project)
+}
+
+/// Shows stored keys that the index lacks. They may still be in use: native
+/// commands read a key by its name.
+fn print_unindexed_keys(store: &dyn SecretStore, project: &ProjectIdentity) -> Result<()> {
+    let keys = unindexed_keys(store, project)?;
+    if !keys.is_empty() {
+        println!("Also stored, but missing from the index:");
+        for key in keys {
+            println!("  - {key}");
+        }
+        println!("They may still be in use. `--all` deletes them too; `--key` deletes only one.");
+    }
     Ok(())
+}
+
+fn unindexed_keys(store: &dyn SecretStore, project: &ProjectIdentity) -> Result<BTreeSet<String>> {
+    let mut keys = store.list_unindexed_keys(project)?;
+    keys.retain(|key| is_dotenvx_private_key_name(key));
+    Ok(keys)
 }
 
 pub fn key_delete(cwd: &Path, args: EnvKeyDeleteArgs) -> Result<()> {
@@ -1097,7 +1117,7 @@ fn dotenvx_list_with(cwd: &Path, open_stores: EnvStoreOpener<'_>) -> Result<()> 
             println!("  - {key}");
         }
     }
-    Ok(())
+    print_unindexed_keys(stores.dotenvx.as_ref(), &project)
 }
 
 pub fn dotenvx_delete(cwd: &Path, args: DotenvxDeleteArgs) -> Result<()> {
@@ -1121,7 +1141,7 @@ fn dotenvx_delete_with_store(
     args: DotenvxDeleteArgs,
 ) -> Result<()> {
     let index = store.list_keys(project)?;
-    let targets = delete_targets(args, &index)?;
+    let targets = delete_targets(store, project, args, &index)?;
     if targets.is_empty() {
         println!(
             "dotenvx: no matching private keys for {}",
@@ -1607,9 +1627,17 @@ fn env_to_key(env: &str) -> String {
     }
 }
 
-fn delete_targets(args: DotenvxDeleteArgs, index: &BTreeSet<String>) -> Result<Vec<String>> {
+/// Returns the keys to delete. A named key is looked up in the store too, in case
+/// the index misses it.
+fn delete_targets(
+    store: &dyn SecretStore,
+    project: &ProjectIdentity,
+    args: DotenvxDeleteArgs,
+    index: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let listed = index | &unindexed_keys(store, project)?;
     if args.all {
-        return Ok(index.iter().cloned().collect());
+        return Ok(listed.into_iter().collect());
     }
     let key = match (args.key, args.env) {
         (Some(key), None) => key,
@@ -1618,7 +1646,8 @@ fn delete_targets(args: DotenvxDeleteArgs, index: &BTreeSet<String>) -> Result<V
         (Some(_), Some(_)) => bail!("pass only one of --key or --env"),
     };
     validate_private_key_name(&key)?;
-    Ok(index.contains(&key).then_some(key).into_iter().collect())
+    let stored = listed.contains(&key) || store_has_key(store, project, &key)?;
+    Ok(stored.then_some(key).into_iter().collect())
 }
 
 fn native_delete_targets(
@@ -1627,21 +1656,8 @@ fn native_delete_targets(
     args: EnvKeyDeleteArgs,
     index: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    if args.all {
-        return Ok(index.iter().cloned().collect());
-    }
-    let key = match (args.key, args.env) {
-        (Some(key), None) => key,
-        (None, Some(env)) => env_to_key(&env),
-        (None, None) => bail!("pass --all, --key, or --env to choose private keys to delete"),
-        (Some(_), Some(_)) => bail!("pass only one of --key or --env"),
-    };
-    validate_private_key_name(&key)?;
-    if index.contains(&key) || store_has_key(store, project, &key)? {
-        Ok(vec![key])
-    } else {
-        Ok(Vec::new())
-    }
+    let EnvKeyDeleteArgs { all, key, env } = args;
+    delete_targets(store, project, DotenvxDeleteArgs { all, key, env }, index)
 }
 
 fn run_targets(args: &DotenvxRunArgs, index: &BTreeSet<String>) -> Result<Vec<String>> {
@@ -2551,6 +2567,11 @@ mod tests {
     #[test]
     fn delete_targets_require_explicit_target() {
         let err = delete_targets(
+            &MockSecretStore::keyring(),
+            &ProjectIdentity {
+                root: PathBuf::from("/repo/app"),
+                project_id: None,
+            },
             DotenvxDeleteArgs {
                 all: false,
                 key: None,
@@ -2568,6 +2589,11 @@ mod tests {
     #[test]
     fn delete_targets_validate_explicit_key_names() {
         let err = delete_targets(
+            &MockSecretStore::keyring(),
+            &ProjectIdentity {
+                root: PathBuf::from("/repo/app"),
+                project_id: None,
+            },
             DotenvxDeleteArgs {
                 all: false,
                 key: Some("DOTENV_PUBLIC_KEY".to_string()),
@@ -3359,6 +3385,72 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn unindexed_keys_are_deleted_with_all_but_not_used() {
+        struct UnindexedKeyStore(MockSecretStore);
+
+        impl SecretStore for UnindexedKeyStore {
+            fn put(&self, project: &ProjectIdentity, key: &str, value: &str) -> Result<()> {
+                self.0.put(project, key, value)
+            }
+
+            fn get(&self, project: &ProjectIdentity, key: &str) -> Result<Option<String>> {
+                self.0.get(project, key)
+            }
+
+            fn delete(&self, project: &ProjectIdentity, key: &str) -> Result<()> {
+                self.0.delete(project, key)
+            }
+
+            fn list_keys(&self, _project: &ProjectIdentity) -> Result<BTreeSet<String>> {
+                Ok(BTreeSet::new())
+            }
+
+            fn list_unindexed_keys(&self, project: &ProjectIdentity) -> Result<BTreeSet<String>> {
+                self.0.list_keys(project)
+            }
+        }
+
+        let store = UnindexedKeyStore(MockSecretStore::keyring());
+        let project = test_project(Path::new("/repo"));
+        for key in ["DOTENV_PRIVATE_KEY", "NODE_OPTIONS"] {
+            store.put(&project, key, "value").unwrap();
+        }
+        let index = store.list_keys(&project).unwrap();
+        assert!(run_targets(&run_args(), &index).unwrap().is_empty());
+        let migrated = keys_for_migration(&store, &project, &BTreeSet::new()).unwrap();
+        assert!(migrated.is_empty());
+
+        let args = DotenvxDeleteArgs {
+            all: true,
+            key: None,
+            env: None,
+        };
+        dotenvx_delete_with_store(&store, &project, args).unwrap();
+        assert!(!store_has_key(&store, &project, "DOTENV_PRIVATE_KEY").unwrap());
+        assert!(store_has_key(&store, &project, "NODE_OPTIONS").unwrap());
+    }
+
+    #[test]
+    fn dotenvx_delete_can_remove_unindexed_explicit_key() {
+        let store = MockSecretStore::keyring();
+        let project = test_project(Path::new("/repo"));
+        store
+            .put(&project, "DOTENV_PRIVATE_KEY_STAGING", "value")
+            .unwrap();
+        // Lose the index.
+        store.delete(&project, "__index").unwrap();
+        assert!(store.list_keys(&project).unwrap().is_empty());
+
+        let args = DotenvxDeleteArgs {
+            all: false,
+            key: None,
+            env: Some("staging".to_string()),
+        };
+        dotenvx_delete_with_store(&store, &project, args).unwrap();
+        assert!(!store_has_key(&store, &project, "DOTENV_PRIVATE_KEY_STAGING").unwrap());
     }
 
     #[test]
@@ -5763,6 +5855,8 @@ mod tests {
         );
 
         let conflict_del = delete_targets(
+            &MockSecretStore::keyring(),
+            &project,
             DotenvxDeleteArgs {
                 all: false,
                 key: Some("DOTENV_PRIVATE_KEY".to_string()),
